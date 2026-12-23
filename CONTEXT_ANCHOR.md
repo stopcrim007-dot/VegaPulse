@@ -1,0 +1,46 @@
+# MASTER CONTEXT ANCHOR: `glimmer-gfx906` Engine Project
+
+## 1. Цель проекта
+Нативный C++20 / HIP инференс-движок (`glimmer-gfx906`) для **text-only / coding** запуска плотной модели **Muse-Glimmer-1.5-30B** + блочного диффузионного драфтера **DFlash-2** на двух **AMD Instinct MI50 (`gfx906`)**.
+* Целевая скорость: **~105–135 ток/с** на коде, **~85–105 ток/с** на тексте, контекст до 512K в чистой HBM2 (FP16).
+* Итог: OpenAI-совместимый HTTP-сервер (`/v1/chat/completions`) для **Hermes Agent** + релиз на GitHub и статья на Хабр.
+
+## 2. Аппаратный стенд и реальные замеры шины (проверено)
+* **CPU / RAM:** Intel i7-13700HX ES (16 потоков, E-cores off), 64 ГБ DDR4-2400, видеовывод на iGPU UHD 770 (все 32 ГиБ / 34.4 ГБ HBM2 свободны).
+* **Плата:** MSI PRO B760-P DDR4 II (`MS-7E29`), Linux `7.0.0-44-generic`.
+* **Топология GPU:** `GPU0` (`03:00.0`, `PCI_E1`) — **PCIe 4.0 x16 CPU** (~25 ГБ/с); `GPU1` (`09:00.0`, `PCI_E3`) — **PCIe 4.0 x4 Chipset/DMI** (~6.3 ГБ/с); `P2P = 0`.
+* **Окружение ROCm:** Podman + `ghcr.io/g0ldd1/ruby-gfx906:2.2.0` (`ROCm 7.14`, `hipcc --offload-arch=gfx906`).
+* **Утвержденный транспорт `AllReduce` (`src/comm_b760.hpp`):**
+  * Запрещен GPU spin-wait (дедлок когерентности L2 на `gfx906`).
+  * Используется Event-Driven Host-Mapped Zero-Copy (`hipHostMallocMapped` + `hipEventRecord` + `hipStreamWaitEvent`), замеры на 104 барьерах: `Batch=1` — **2.162 мс** (20.8 мкс/барьер), `Batch=8` — **4.724 мс**, `Batch=12` — **6.241 мс** (+ автопереключение на прямой P2P при `can_peer == 1`).
+
+## 3. Спецификация моделей и готовые сконвертированные веса (`~/glimmer-gfx906/weights/`)
+* **Основная модель (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL`):** `hidden=6656`, `inter=19968`, `52 слоя`, `GQA 32:2`, `head_dim=128`, `vocab=202048` (`bos=200000`, `eos=200001`), `rope_theta=500000.0`, `SSSG×13` (Global слои `i%4==3`, остальные 39 — `SWA=2048`), 4 нормы на слой + `attn_gate`, `logit_scale=0.19611613`, `softcap=20.0`.
+* **Драфтер (`DFlash-2`, целиком на `GPU0`):** `5 слоев`, `kv_heads=8`, `block_size=16`, `causal=0`, `mask_token=201818`, `target_layers=[2, 14, 26, 38, 50]`, `short-conv (k=2, g=16)`, `selector` (`rank=256`, `BF16 -> FP16`).
+* **Готовые файлы на диске (`~/glimmer-gfx906/weights/`):**
+  * `main_shard0.glim` (7.9 ГБ) и `main_shard1.glim` (7.9 ГБ) — полные 52 слоя + `token_embd` + `output.weight` в формате `BlockQ4W64` под `TP=2`.
+  * `dflash_gpu0.glim` (1.7 ГБ) — все 81 тензор драфтера `DFlash-2`.
+  * `vocab.bin` (3.2 МБ) — экспортированный словарь из 202 048 токенов.
+  * В `~/glimmer-gfx906/weights_test/` лежат срезы 1-го слоя и эталоны NumPy (`ref_layer0_in.npy`, `ref_layer0_out.npy`).
+
+## 4. Кодовая база (`~/glimmer-gfx906/`)
+* `src/model_spec.hpp` — константы моделей, `BlockQ4W64` (34 байта на 64 веса), структуры заголовка `.glim`.
+* `src/comm_b760.hpp` — двухрежимный `CommBackend` (`Event Host-Mapped` / `Direct P2P`).
+* `src/kv_cache.hpp` — `HybridKVCache` (`39 SWA × 2048` + `13 Global FP16` + `rollback()`).
+* `src/kernels_wave64.hip` — `gemm_q4_w64_kernel` (`bs=1..16`), `gemv_q4_w64_kernel`, `rmsnorm`, `fused_post_res_pre_norm`, `qk_norm_rope_kv_cache`, `gated_attn_decode`, `swiglu`, `apply_logit_scale_softcap`.
+* `src/kernels_dflash.hip` — `dflash_short_conv`, `dflash_noncausal_attn`, `dflash_selector_vocab_logits`.
+* `src/engine.hpp` и `src/main.cpp` — полный 52-слойный граф `GlimmerEngine` (`bs=1`) и CLI-раннер `glimmer-cli`.
+* `tools/convert_gguf_to_glim.py`, `tools/convert_dflash_to_glim.py`, `tools/export_vocab.py` — конвертеры GGUF -> `.glim` и `vocab.bin`.
+* `tests/bench_event_b760.cpp`, `tests/test_layer0.cpp` — тесты шины и точности/скорости Слоя 0.
+
+## 5. Дорожная карта и текущий статус
+* [x] **Этап 0:** Топология PCIe (`x16 + x4`), тест `Event-Driven Host-Mapped AllReduce` (2.16 мс), разбор шейпов GGUF.
+* [x] **Этап 1:** Инициализация репозитория `~/glimmer-gfx906` и инвентаризация моделей.
+* [x] **Этап 2:** Заголовки (`model_spec.hpp`, `comm_b760.hpp`, `kv_cache.hpp`) и полная конвертация весов (`main_shard0/1.glim`, `dflash_gpu0.glim`, `vocab.bin`).
+* [x] **Этап 3 (сборка на CPU завершена):** Ядра `kernels_wave64.hip`, граф 52 слоев (`engine.hpp`, `main.cpp`) и тесты (`test_layer0`, `glimmer-cli`) скомпилированы. **Ожидает освобождения GPU для прогона `./test_layer0` и `./glimmer-cli`!**
+* [ ] **Этап 4 (СЛЕДУЮЩИЙ после теста на GPU):** Реализация C++ класса `DFlashDrafter` поверх `kernels_dflash.hip`, снятие `hidden_states` со слоев `[2, 14, 26, 38, 50]`, батчевая верификация `bs=7..8` и откат KV-кэша.
+* [ ] **Этап 5:** BPE-токенизатор на вход (кодирование промпта), HTTP-сервер OpenAI API (`/v1/chat/completions`), холодная матрица замеров `16K -> 256K` и публикация на GitHub.
+
+---
+**Инструкция для LLM при восстановлении контекста:**
+Мы завершили сборку на CPU (Этапы 0–3). Как только MI50 свободны — первым делом прогоняем `build/test_layer0` (сверка `Cosine Similarity > 0.999` против `ref_layer0_out.npy`) и `build/glimmer-cli` (`bs=1` на 52 слоях), после чего переходим к **Этапу 4** (интеграция `DFlash-2`).

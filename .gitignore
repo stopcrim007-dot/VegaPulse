@@ -1,0 +1,9 @@
+build/
+.venv/
+weights/
+weights_test/
+*.o
+*.bin
+*.glim
+*.gguf
+*.npy

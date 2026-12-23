@@ -1,0 +1,243 @@
+#pragma once
+
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <vector>
+#include <string>
+#include <fstream>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include "model_spec.hpp"
+#include "comm_b760.hpp"
+#include "kv_cache.hpp"
+
+namespace glimmer {
+__global__ void gemv_q4_w64_kernel(const BlockQ4W64*, const __half*, __half*, int, int);
+__global__ void rmsnorm_f16_kernel(const __half*, const float*, __half*, int, float);
+__global__ void fused_post_res_pre_norm_f16_kernel(const __half*, const float*, __half*, const float*, __half*, int, float);
+__global__ void qk_norm_rope_kv_cache_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, int, int, int, int, float, float);
+__global__ void gated_attn_decode_f16_kernel(const __half*, const __half*, const __half*, const __half*, __half*, int, int, int, int);
+__global__ void swiglu_f16_kernel(const __half*, const __half*, __half*, int);
+__global__ void apply_logit_scale_softcap_kernel(__half*, int, float, float);
+
+struct LayerDevicePtrs {
+    const float* attn_norm = nullptr;
+    const float* post_attn_norm = nullptr;
+    const float* ffn_norm = nullptr;
+    const float* post_ffw_norm = nullptr;
+    const float* q_norm = nullptr;
+    const float* k_norm = nullptr;
+    const BlockQ4W64* attn_q = nullptr;
+    const BlockQ4W64* attn_k = nullptr;
+    const BlockQ4W64* attn_v = nullptr;
+    const BlockQ4W64* attn_gate = nullptr;
+    const BlockQ4W64* attn_out = nullptr;
+    const BlockQ4W64* ffn_gate = nullptr;
+    const BlockQ4W64* ffn_up = nullptr;
+    const BlockQ4W64* ffn_down = nullptr;
+};
+
+struct ShardWeights {
+    GlimHeader header{};
+    std::vector<LayerDevicePtrs> layers;
+    const __half* token_embd = nullptr;
+    const float* output_norm = nullptr;
+    const BlockQ4W64* output_head = nullptr;
+    std::vector<void*> all_allocs;
+};
+
+class GlimmerEngine {
+public:
+    int num_layers = NUM_LAYERS;
+    int vocab_per_shard = VOCAB_SIZE / 2;
+    ShardWeights shards[2];
+    HybridKVCache kv[2];
+    CommBackend comm;
+    hipStream_t streams[2]{};
+
+    __half *d_x[2]{}, *d_h[2]{}, *d_q[2]{}, *d_k[2]{}, *d_v[2]{}, *d_gate[2]{}, *d_attn_act[2]{};
+    __half *d_attn_part[2]{}, *d_attn_sum[2]{};
+    __half *d_fgate[2]{}, *d_fup[2]{}, *d_fact[2]{}, *d_ffn_part[2]{}, *d_ffn_sum[2]{};
+    __half *d_logits[2]{};
+    std::vector<__half> h_logits_all;
+
+    void load_shard(const std::string& path, int gpu_id) {
+        GLIM_HIP_CHECK(hipSetDevice(gpu_id));
+        std::ifstream f(path, std::ios::binary);
+        if (!f) { fprintf(stderr, "[engine] Cannot open %s\n", path.c_str()); std::exit(1); }
+
+        auto& sw = shards[gpu_id];
+        f.read(reinterpret_cast<char*>(&sw.header), sizeof(GlimHeader));
+        num_layers = sw.header.num_layers;
+        sw.layers.resize(num_layers);
+
+        std::vector<GlimTensorInfo> infos(sw.header.num_tensors);
+        f.read(reinterpret_cast<char*>(infos.data()), infos.size() * sizeof(GlimTensorInfo));
+
+        std::vector<uint8_t> buf;
+        for (const auto& info : infos) {
+            buf.resize(info.size_bytes);
+            f.seekg(info.offset, std::ios::beg);
+            f.read(reinterpret_cast<char*>(buf.data()), info.size_bytes);
+
+            void* d_ptr = nullptr;
+            GLIM_HIP_CHECK(hipMalloc(&d_ptr, info.size_bytes));
+            GLIM_HIP_CHECK(hipMemcpy(d_ptr, buf.data(), info.size_bytes, hipMemcpyHostToDevice));
+            sw.all_allocs.push_back(d_ptr);
+
+            std::string name(info.name);
+            if (name == "token_embd.weight") sw.token_embd = (const __half*)d_ptr;
+            else if (name == "output_norm.weight") sw.output_norm = (const float*)d_ptr;
+            else if (name == "output.weight") sw.output_head = (const BlockQ4W64*)d_ptr;
+            else if (name.rfind("blk.", 0) == 0) {
+                int dot2 = name.find('.', 4);
+                int lid = std::stoi(name.substr(4, dot2 - 4));
+                std::string suf = name.substr(dot2 + 1);
+                auto& L = sw.layers[lid];
+                if (suf == "attn_norm.weight") L.attn_norm = (const float*)d_ptr;
+                else if (suf == "post_attention_norm.weight") L.post_attn_norm = (const float*)d_ptr;
+                else if (suf == "ffn_norm.weight") L.ffn_norm = (const float*)d_ptr;
+                else if (suf == "post_ffw_norm.weight") L.post_ffw_norm = (const float*)d_ptr;
+                else if (suf == "attn_q_norm.weight") L.q_norm = (const float*)d_ptr;
+                else if (suf == "attn_k_norm.weight") L.k_norm = (const float*)d_ptr;
+                else if (suf == "attn_q.weight") L.attn_q = (const BlockQ4W64*)d_ptr;
+                else if (suf == "attn_k.weight") L.attn_k = (const BlockQ4W64*)d_ptr;
+                else if (suf == "attn_v.weight") L.attn_v = (const BlockQ4W64*)d_ptr;
+                else if (suf == "attn_gate.weight") L.attn_gate = (const BlockQ4W64*)d_ptr;
+                else if (suf == "attn_output.weight") L.attn_out = (const BlockQ4W64*)d_ptr;
+                else if (suf == "ffn_gate.weight") L.ffn_gate = (const BlockQ4W64*)d_ptr;
+                else if (suf == "ffn_up.weight") L.ffn_up = (const BlockQ4W64*)d_ptr;
+                else if (suf == "ffn_down.weight") L.ffn_down = (const BlockQ4W64*)d_ptr;
+            }
+        }
+        printf("[engine] Loaded %s onto GPU%d (%d layers)\n", path.c_str(), gpu_id, num_layers);
+    }
+
+    void init(const std::string& weights_dir, int global_ctx = 131072) {
+        load_shard(weights_dir + "/main_shard0.glim", 0);
+        load_shard(weights_dir + "/main_shard1.glim", 1);
+
+        comm.init(2, HIDDEN_SIZE);
+        h_logits_all.resize(VOCAB_SIZE);
+
+        for (int d = 0; d < 2; ++d) {
+            kv[d].init(d, num_layers, global_ctx);
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            GLIM_HIP_CHECK(hipStreamCreate(&streams[d]));
+            GLIM_HIP_CHECK(hipMalloc(&d_x[d], HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_h[d], HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_q[d], 2048 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_k[d], 128 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_v[d], 128 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_gate[d], 2048 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_attn_act[d], 2048 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_attn_part[d], HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_attn_sum[d], HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_fgate[d], 9984 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_fup[d], 9984 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_fact[d], 9984 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_ffn_part[d], HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_ffn_sum[d], HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_logits[d], vocab_per_shard * sizeof(__half)));
+        }
+    }
+
+    inline void gemv(const BlockQ4W64* w, const __half* x, __half* y, int rows, int cols, hipStream_t s) {
+        hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((rows + 3) / 4), dim3(256), cols * sizeof(float), s, w, x, y, rows, cols);
+    }
+
+    int forward_token(int token_id) {
+        int pos = kv[0].cur_seq_len;
+        int owner = (token_id < vocab_per_shard) ? 0 : 1;
+        int local_tok = (owner == 0) ? token_id : (token_id - vocab_per_shard);
+
+        std::vector<__half> emb_buf(HIDDEN_SIZE);
+        GLIM_HIP_CHECK(hipSetDevice(owner));
+        GLIM_HIP_CHECK(hipMemcpy(emb_buf.data(), shards[owner].token_embd + static_cast<size_t>(local_tok) * HIDDEN_SIZE,
+                                 HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToHost));
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            GLIM_HIP_CHECK(hipMemcpyAsync(d_x[d], emb_buf.data(), HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice, streams[d]));
+        }
+
+        for (int i = 0; i < num_layers; ++i) {
+            int attn_len = kv[0].get_attn_len(i) + 1;
+            int write_slot = kv[0].get_write_slot(i, pos);
+            int max_slots = kv[0].layers[i].max_slots;
+
+            for (int d = 0; d < 2; ++d) {
+                GLIM_HIP_CHECK(hipSetDevice(d));
+                const auto& L = shards[d].layers[i];
+                hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(1), dim3(256), 0, streams[d], d_x[d], L.attn_norm, d_h[d], HIDDEN_SIZE, RMS_EPS);
+                gemv(L.attn_q, d_h[d], d_q[d], 2048, HIDDEN_SIZE, streams[d]);
+                gemv(L.attn_k, d_h[d], d_k[d], 128, HIDDEN_SIZE, streams[d]);
+                gemv(L.attn_v, d_h[d], d_v[d], 128, HIDDEN_SIZE, streams[d]);
+                gemv(L.attn_gate, d_h[d], d_gate[d], 2048, HIDDEN_SIZE, streams[d]);
+
+                hipLaunchKernelGGL(qk_norm_rope_kv_cache_kernel, dim3(17), dim3(64), 0, streams[d],
+                    d_q[d], d_k[d], d_v[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v,
+                    16, 1, pos, write_slot, ROPE_THETA, RMS_EPS);
+
+                hipLaunchKernelGGL(gated_attn_decode_f16_kernel, dim3(16), dim3(64), 0, streams[d],
+                    d_q[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate[d], d_attn_act[d],
+                    16, 1, attn_len, max_slots);
+
+                gemv(L.attn_out, d_attn_act[d], d_attn_part[d], HIDDEN_SIZE, 2048, streams[d]);
+            }
+
+            comm.allreduce_fp16(d_attn_part, d_attn_sum, HIDDEN_SIZE, streams);
+
+            for (int d = 0; d < 2; ++d) {
+                GLIM_HIP_CHECK(hipSetDevice(d));
+                const auto& L = shards[d].layers[i];
+                hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(1), dim3(256), 0, streams[d],
+                    d_attn_sum[d], L.post_attn_norm, d_x[d], L.ffn_norm, d_h[d], HIDDEN_SIZE, RMS_EPS);
+
+                gemv(L.ffn_gate, d_h[d], d_fgate[d], 9984, HIDDEN_SIZE, streams[d]);
+                gemv(L.ffn_up, d_h[d], d_fup[d], 9984, HIDDEN_SIZE, streams[d]);
+                hipLaunchKernelGGL(swiglu_f16_kernel, dim3((9984 + 255) / 256), dim3(256), 0, streams[d],
+                    d_fgate[d], d_fup[d], d_fact[d], 9984);
+                gemv(L.ffn_down, d_fact[d], d_ffn_part[d], HIDDEN_SIZE, 9984, streams[d]);
+            }
+
+            comm.allreduce_fp16(d_ffn_part, d_ffn_sum, HIDDEN_SIZE, streams);
+
+            for (int d = 0; d < 2; ++d) {
+                GLIM_HIP_CHECK(hipSetDevice(d));
+                const auto& L = shards[d].layers[i];
+                hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(1), dim3(256), 0, streams[d],
+                    d_ffn_sum[d], L.post_ffw_norm, d_x[d], nullptr, nullptr, HIDDEN_SIZE, RMS_EPS);
+            }
+        }
+
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(1), dim3(256), 0, streams[d],
+                d_x[d], shards[d].output_norm, d_h[d], HIDDEN_SIZE, RMS_EPS);
+            gemv(shards[d].output_head, d_h[d], d_logits[d], vocab_per_shard, HIDDEN_SIZE, streams[d]);
+            hipLaunchKernelGGL(apply_logit_scale_softcap_kernel, dim3((vocab_per_shard + 255) / 256), dim3(256), 0, streams[d],
+                d_logits[d], vocab_per_shard, LOGIT_SCALE, LOGIT_SOFTCAP);
+            GLIM_HIP_CHECK(hipMemcpyAsync(h_logits_all.data() + d * vocab_per_shard, d_logits[d],
+                vocab_per_shard * sizeof(__half), hipMemcpyDeviceToHost, streams[d]));
+        }
+
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            GLIM_HIP_CHECK(hipStreamSynchronize(streams[d]));
+        }
+
+        kv[0].cur_seq_len++;
+        kv[1].cur_seq_len++;
+
+        int best_id = 0;
+        float best_val = -1e30f;
+        for (int v = 0; v < VOCAB_SIZE; ++v) {
+            float val = __half2float(h_logits_all[v]);
+            if (val > best_val) { best_val = val; best_id = v; }
+        }
+        return best_id;
+    }
+};
+
+} // namespace glimmer
