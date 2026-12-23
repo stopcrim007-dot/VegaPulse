@@ -38,9 +38,23 @@
 * [x] **Этап 1:** Инициализация репозитория `~/glimmer-gfx906` и инвентаризация моделей.
 * [x] **Этап 2:** Заголовки (`model_spec.hpp`, `comm_b760.hpp`, `kv_cache.hpp`) и полная конвертация весов (`main_shard0/1.glim`, `dflash_gpu0.glim`, `vocab.bin`).
 * [x] **Этап 3 (сборка на CPU завершена):** Ядра `kernels_wave64.hip`, граф 52 слоев (`engine.hpp`, `main.cpp`) и тесты (`test_layer0`, `glimmer-cli`) скомпилированы. **Ожидает освобождения GPU для прогона `./test_layer0` и `./glimmer-cli`!**
+* [x] **Этап 3.1 (Git commit 9642ad1):** Зафиксированы все 22 файла кодовой базы, весов и тестов в Git. Бинарники `build/test_layer0` (130 КБ) и `build/glimmer-cli` (114 КБ) собраны и готовы к запуску.
 * [ ] **Этап 4 (СЛЕДУЮЩИЙ после теста на GPU):** Реализация C++ класса `DFlashDrafter` поверх `kernels_dflash.hip`, снятие `hidden_states` со слоев `[2, 14, 26, 38, 50]`, батчевая верификация `bs=7..8` и откат KV-кэша.
 * [ ] **Этап 5:** BPE-токенизатор на вход (кодирование промпта), HTTP-сервер OpenAI API (`/v1/chat/completions`), холодная матрица замеров `16K -> 256K` и публикация на GitHub.
 
 ---
 **Инструкция для LLM при восстановлении контекста:**
 Мы завершили сборку на CPU (Этапы 0–3). Как только MI50 свободны — первым делом прогоняем `build/test_layer0` (сверка `Cosine Similarity > 0.999` против `ref_layer0_out.npy`) и `build/glimmer-cli` (`bs=1` на 52 слоях), после чего переходим к **Этапу 4** (интеграция `DFlash-2`).
+
+**Команды первого запуска на GPU (когда освободятся):**
+```bash
+# Тест Слоя 0 (сверка точности против NumPy-эталонов)
+podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
+  -v ~/glimmer-gfx906:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.0 \
+  timeout 30s /work/build/test_layer0
+
+# Полный прогон glimmer-cli (52 слоя, bs=1, 64 токена)
+podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
+  -v ~/glimmer-gfx906:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.0 \
+  timeout 60s /work/build/glimmer-cli --weights /work/weights --tokens 64
+```
