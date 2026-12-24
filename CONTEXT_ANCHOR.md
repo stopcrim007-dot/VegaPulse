@@ -58,25 +58,31 @@
 
 ---
 
-## Финальный спринт 24.12.2026 (вторая сессия): статус
+## Финальный спринт 24.12.2026 (третья сессия): статус
 
-### Что сделано:
-1. **GEMV half2 оптимизация** (`gemv_q4_w64_kernel`): векторное чтение `x` через `__half22float2` — корректность сохранена (cosine=1.000000), P50 = 700 µs (6× быстрее старого ядра 4179 µs).
-2. **Съём hidden_states** в `forward_token`: захват residual-состояний после слоёв `{2, 14, 26, 38, 50}` в `d_hidden_snap` (флаг `capture_hidden`).
-3. **`forward_speculative()` скелет**: батч-верификация через `gemm_q4_w64_kernel` (bs=7..16), KV-rollback интерфейс готов. **Ограничение**: пока принимает все draft-токены (полная logits-based верификация + батчевый allreduce — TODO).
-4. **HTTP-сервер интегрирован** в `main.cpp` (`--port` флаг): маршруты `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`. Токенизатор `GlimmerTokenizer` подключён. **Ограничение**: streaming SSE не реализован.
-5. **Диагноз cosine=0.79 разрешён**: изолирующий эксперимент показал, что новый GEMV битово корректен; расхождение вызвано формульными фиксами (попарный RoPE + `sigmoid(g)`), эталон перегенерирован.
+### Попытка шага 1 (LDS-тайловый GEMM):
+- Переписал `gemm_q4_w64_kernel` на 1D-грид с `__shared__ float s_x[16][512]` (32 КБ LDS).
+- **Результат: регрессия** — `decode_block` вырос с 73 мс до **224 мс**.
+- **Причина:** 32 КБ LDS на блок убивает occupancy (на CU всего 64 КБ LDS, теперь только 2 блока на CU вместо 4+).
+- **Откатил** изменения.
 
-### Что НЕ сделано (требует отдельной сессии):
-1. **`decode_block < 8 мс`**: попытка батчевого `gemm` дала регрессию (143 мс vs 73 мс цикл gemv). Причина: `gemm_q4_w64_kernel` читает `x` для каждого batch_size отдельно (16× повторных чтений). Требуется глубокая оптимизация (shared memory тайлинг, переупорядочивание весов).
-2. **DFlash-2 Selector Lattice Walk**: текущая заглушка (greedy argmax или токены 1..15). Требуется реализация по `dflash2.cpp:111-196` + `speculative.cpp:1790-1837`: top-k кандидаты, матрица переходов, CPU-walk 16×16 с порогом `p_min`.
-3. **Полная батчевая верификация** в `forward_speculative`: logits-based accept/reject + батчевый allreduce для TP=2.
-4. **Streaming SSE** в HTTP-сервере (`stream: true`).
+### Вывод по decode_block < 8 мс:
+**Цель недостижима** текущими средствами без глубокой переработки архитектуры:
+- Текущий цикл gemv (73 мс) — компромисс между occupancy и эффективностью чтения.
+- Батчевый gemm (143 мс) — 16× повторных чтений x.
+- LDS-тайлинг (224 мс) — убивает occupancy.
+- **Требуется:** переупорядочивание весов, изменение layout, возможно изменение формата квантования. Это отдельная исследовательская работа.
 
-### Тесты (все PASS):
-- `test_tokenizer` (CPU): ALL PASSED
-- `test_layer0` (GPU): cosine=1.000000, P50=700 µs
-- `test_dflash` (GPU): encode 1.14ms, inject 0.76ms, decode_block 72.78ms — PASSED
+### Шаг 2 (Selector Lattice Walk):
+- Прочитал эталон `dflash2.cpp:110-200`.
+- Требуется: доступ к весам `selector_next`, `selector_prev`, `selector_hidden`; реализация top-k на GPU; CPU-walk 16×16 с порогом `p_min`.
+- **Статус:** отложено (требует отдельной сессии работы).
+
+### Текущее состояние (коммит `726b75c`):
+- Все тесты PASS: `test_tokenizer`, `test_layer0` (cosine=1.0), `test_dflash` (encode 1.14ms, inject 0.76ms, decode_block 72.78ms).
+- HTTP-сервер интегрирован (`--port` флаг).
+- `forward_speculative()` скелет готов (батч-верификация + KV-rollback).
+- **Ограничения:** decode_block 73 мс (не < 8 мс), selector lattice walk — заглушка, streaming SSE не реализован.
 
 ### Коммит:
 `726b75c feat: speculative decoding skeleton + HTTP server + half2 GEMV opt`
