@@ -91,10 +91,12 @@ __global__ void dflash_qk_norm_kernel(
     const float* __restrict__ q_norm, const float* __restrict__ k_norm,
     int n_q_heads, int n_k_heads, int head_dim, float eps
 ) {
+    int b = blockIdx.y;
     int head = blockIdx.x;
     int lane = threadIdx.x;
     bool is_q = (head < n_q_heads);
-    __half* ptr = is_q ? q : k;
+    __half* ptr = is_q ? (q + static_cast<size_t>(b) * n_q_heads * head_dim)
+                       : (k + static_cast<size_t>(b) * n_k_heads * head_dim);
     const float* norm = is_q ? q_norm : k_norm;
     int h = is_q ? head : (head - n_q_heads);
     int off = h * head_dim;
@@ -114,7 +116,7 @@ __global__ void dflash_qk_norm_kernel(
 
     for (int i = lane; i < head_dim; i += 64) {
         float v = __half2float(ptr[off + i]);
-        ptr[off + i] = __float2half(v * rms * norm[i]);
+        ptr[off + i] = __float2half(v * rms * (norm ? norm[i] : 1.0f));
     }
 }
 
@@ -130,16 +132,19 @@ __global__ void dflash_f16_gemv_kernel(
     const __half* __restrict__ w, const __half* __restrict__ x,
     __half* __restrict__ y, int rows, int cols
 ) {
+    int b = blockIdx.y;
     int row = blockIdx.x * 4 + (threadIdx.x >> 6);
     int lane = threadIdx.x & 63;
     if (row >= rows) return;
+    const __half* x_b = x + static_cast<size_t>(b) * cols;
+    __half* y_b = y + static_cast<size_t>(b) * rows;
     const __half* wrow = w + static_cast<size_t>(row) * cols;
     float acc = 0.0f;
     for (int c = lane; c < cols; c += 64) {
-        acc += __half2float(wrow[c]) * __half2float(x[c]);
+        acc += __half2float(wrow[c]) * __half2float(x_b[c]);
     }
     for (int o = 32; o > 0; o >>= 1) acc += __shfl_down(acc, o, 64);
-    if (lane == 0) y[row] = __float2half(acc);
+    if (lane == 0) y_b[row] = __float2half(acc);
 }
 
 // Dynamic grouped short-conv (k=2, groups=16) для DFlash2.
@@ -160,47 +165,40 @@ __global__ void dflash_dyn_conv_f16_kernel(
     int group = c / 16;  // conv_group_size = 16
     float result = 0.0f;
 
-    // Tap 0 (текущий токен)
+    // В GGUF fastest-varying dim стоит первой: base[side][tap][c], dyn[t][side][tap][group]
     float x_cur = __half2float(x[t * dim + c]);
-    int base_off = side * dim * 2 + c * 2 + 0;  // base[side, c, tap=0]
-    int dyn_off = t * 1664 + (group * 2 + 0) * 2 + side;  // dyn[t, group, tap=0, side]
-    float w0 = base[base_off] + __half2float(dyn[dyn_off]);
-    result += w0 * x_cur;
+    int base_off0 = (side * 2 + 0) * dim + c;
+    int dyn_off0  = t * 1664 + (side * 2 + 0) * 416 + group;
+    result += (base[base_off0] + __half2float(dyn[dyn_off0])) * x_cur;
 
-    // Tap 1 (предыдущий токен)
     if (t > 0) {
         float x_prev = __half2float(x[(t - 1) * dim + c]);
-        int base_off1 = side * dim * 2 + c * 2 + 1;  // base[side, c, tap=1]
-        int dyn_off1 = t * 1664 + (group * 2 + 1) * 2 + side;  // dyn[t, group, tap=1, side]
-        float w1 = base[base_off1] + __half2float(dyn[dyn_off1]);
-        result += w1 * x_prev;
-    } else if (use_prev && prev_tok) {
-        // Для t=0 можно использовать prev_tok (опционально)
-        float x_prev = __half2float(prev_tok[c]);
-        int base_off1 = side * dim * 2 + c * 2 + 1;
-        int dyn_off1 = t * 1664 + (group * 2 + 1) * 2 + side;
-        float w1 = base[base_off1] + __half2float(dyn[dyn_off1]);
-        result += w1 * x_prev;
+        int base_off1 = (side * 2 + 1) * dim + c;
+        int dyn_off1  = t * 1664 + (side * 2 + 1) * 416 + group;
+        result += (base[base_off1] + __half2float(dyn[dyn_off1])) * x_prev;
     }
 
-    out[t * dim + c] = __float2half(result);
+    out[t * dim + c] = __float2half(fminf(fmaxf(result, -65000.0f), 65000.0f));
 }
 
 // RoPE для одного заголовка (позиция pos, theta)
 __global__ void dflash_rope_kernel(__half* __restrict__ vec, int pos, float theta) {
+    int b = blockIdx.y;
     int head = blockIdx.x;
+    int num_heads = gridDim.x;
     int lane = threadIdx.x;
-    if (lane >= 64) return;  // 64 пары (128 элементов)
+    if (lane >= 64) return;
 
+    size_t off = (static_cast<size_t>(b) * num_heads + head) * 128;
     int i0 = lane * 2, i1 = i0 + 1;
-    float v0 = __half2float(vec[head * 128 + i0]);
-    float v1 = __half2float(vec[head * 128 + i1]);
+    float v0 = __half2float(vec[off + i0]);
+    float v1 = __half2float(vec[off + i1]);
 
-    float angle = static_cast<float>(pos) / powf(theta, static_cast<float>(lane) / 64.0f);
+    float angle = static_cast<float>(pos + b) / powf(theta, static_cast<float>(lane) / 64.0f);
     float cos_a = cosf(angle), sin_a = sinf(angle);
 
-    vec[head * 128 + i0] = __float2half(v0 * cos_a - v1 * sin_a);
-    vec[head * 128 + i1] = __float2half(v1 * cos_a + v0 * sin_a);
+    vec[off + i0] = __float2half(v0 * cos_a - v1 * sin_a);
+    vec[off + i1] = __float2half(v1 * cos_a + v0 * sin_a);
 }
 
 // Top-k из unary logits (упрощённая версия для selector)

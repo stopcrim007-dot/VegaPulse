@@ -8,6 +8,7 @@
 #include <fstream>
 #include <chrono>
 #include "engine.hpp"
+#include "dflash.hpp"
 #include "server.hpp"
 #include "tokenizer.hpp"
 
@@ -92,6 +93,7 @@ int main(int argc, char** argv) {
     int gen_tokens = 128;
     int ctx_len = 32768;
     int port = 0;  // 0 = CLI mode, >0 = server mode
+    bool use_spec = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--weights") == 0 && i + 1 < argc) weights_dir = argv[++i];
@@ -99,6 +101,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) gen_tokens = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx_len = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--spec") == 0) use_spec = true;
     }
 
     Vocab vocab;
@@ -191,31 +194,100 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 1. Prefill промпта
-    int next_tok = static_cast<int>(vocab.bos_id);
-    for (size_t i = 0; i < prompt_ids.size(); ++i) {
-        next_tok = engine.forward_token(prompt_ids[i]);
+    glimmer::DFlashDrafter drafter;
+    std::vector<__half> mask_embd;
+    if (use_spec) {
+        drafter.init(0);
+        drafter.load(weights_dir + "/dflash_gpu0.glim");
+        engine.get_raw_token_embd(glimmer::DFLASH_MASK_TOKEN, mask_embd);
     }
 
-    // 2. Decode генерация
-    printf("\n=== Generating %d tokens (TP=2, 52 layers, bs=1) ===\n", gen_tokens);
+    // 1. Prefill промпта (при --spec заполняем KV-кэш драфтера на каждом токене промпта)
+    int next_tok = static_cast<int>(vocab.bos_id);
+    __half enc_out[glimmer::HIDDEN_SIZE];
+    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+        engine.capture_hidden = use_spec;
+        next_tok = engine.forward_token(prompt_ids[i]);
+        if (use_spec) {
+            drafter.encode(engine.h_hidden_snap.data(), enc_out);
+            drafter.inject(enc_out, static_cast<int>(i));
+        }
+    }
+    engine.capture_hidden = false;
+
+    // 2. Decode генерация (bs=1 или Speculative DFlash-2)
+    printf("\n=== Generating %d tokens (TP=2, 52 layers, %s) ===\n",
+           gen_tokens, use_spec ? "Speculative DFlash-2" : "bs=1");
     double decode_ms = 0.0;
     int generated = 0;
+    int spec_steps = 0;
 
-    for (int step = 0; step < gen_tokens; ++step) {
-        printf("%s", vocab.decode_token(next_tok).c_str());
-        if (static_cast<uint32_t>(next_tok) == vocab.eos_id || next_tok == 200008) break;
+    if (!use_spec) {
+        for (int step = 0; step < gen_tokens; ++step) {
+            printf("%s", vocab.decode_token(next_tok).c_str());
+            if (static_cast<uint32_t>(next_tok) == vocab.eos_id || next_tok == 200008) break;
 
-        auto t0 = std::chrono::high_resolution_clock::now();
-        next_tok = engine.forward_token(next_tok);
-        auto t1 = std::chrono::high_resolution_clock::now();
+            auto t0 = std::chrono::high_resolution_clock::now();
+            next_tok = engine.forward_token(next_tok);
+            auto t1 = std::chrono::high_resolution_clock::now();
 
-        decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        generated++;
+            decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            generated++;
+        }
+    } else {
+        auto lm_cb = [&engine](const __half* h_blk, int cnt, std::vector<__half>& out_l) {
+            engine.compute_batch_logits_from_hidden(h_blk, cnt, out_l);
+        };
+        std::vector<__half> anchor_embd;
+        std::vector<int> accepted;
+        int cur_tok = next_tok;
+
+        while (generated < gen_tokens) {
+            printf("%s", vocab.decode_token(cur_tok).c_str());
+            if (static_cast<uint32_t>(cur_tok) == vocab.eos_id || cur_tok == 200008) break;
+
+            auto t0 = std::chrono::high_resolution_clock::now();
+            int inject_pos = engine.kv[0].cur_seq_len;
+            engine.get_raw_token_embd(cur_tok, anchor_embd);
+
+            auto draft = drafter.draft_block(engine.h_hidden_snap.data(), anchor_embd.data(),
+                                             mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.0f, 3);
+            int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
+
+            for (int a = 0; a < n_acc - 1; ++a) {
+                const __half* snap_a = engine.h_hidden_snap.data() + static_cast<size_t>(a + 1) * 5 * glimmer::HIDDEN_SIZE;
+                drafter.encode(snap_a, enc_out);
+                drafter.inject(enc_out, inject_pos + 1 + a);
+            }
+            if (n_acc > 1) {
+                const __half* last_snap = engine.h_hidden_snap.data() + static_cast<size_t>(n_acc - 1) * 5 * glimmer::HIDDEN_SIZE;
+                std::memcpy(engine.h_hidden_snap.data(), last_snap, 5 * glimmer::HIDDEN_SIZE * sizeof(__half));
+            }
+            auto t1 = std::chrono::high_resolution_clock::now();
+
+            decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            spec_steps++;
+
+            for (int a = 0; a < n_acc - 1 && generated + 1 < gen_tokens; ++a) {
+                generated++;
+                printf("%s", vocab.decode_token(accepted[a]).c_str());
+                if (static_cast<uint32_t>(accepted[a]) == vocab.eos_id || accepted[a] == 200008) {
+                    cur_tok = accepted[a];
+                    break;
+                }
+            }
+            if (static_cast<uint32_t>(cur_tok) == vocab.eos_id || cur_tok == 200008) break;
+            cur_tok = accepted[n_acc - 1];
+            generated++;
+        }
     }
 
     double tok_s = (generated > 0 && decode_ms > 0.0) ? (generated * 1000.0 / decode_ms) : 0.0;
-    printf("\n\n[perf] Generated %d tokens in %.2f ms -> %.2f tok/s (avg %.2f ms/tok)\n",
+    printf("\n\n[perf] Generated %d tokens in %.2f ms -> %.2f tok/s (avg %.2f ms/tok",
            generated, decode_ms, tok_s, generated > 0 ? decode_ms / generated : 0.0);
+    if (use_spec && spec_steps > 0) {
+        printf(", avg %.2f tok/step", static_cast<double>(generated) / spec_steps);
+    }
+    printf(")\n");
     return 0;
 }

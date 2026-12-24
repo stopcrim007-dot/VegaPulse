@@ -141,7 +141,7 @@ public:
         load_shard(weights_dir + "/main_shard0.glim", 0);
         load_shard(weights_dir + "/main_shard1.glim", 1);
 
-        comm.init(2, HIDDEN_SIZE);
+        comm.init(2, MAX_VERIFY_BATCH * HIDDEN_SIZE);
         h_logits_all.resize(VOCAB_SIZE);
 
         for (int d = 0; d < 2; ++d) {
@@ -165,7 +165,7 @@ public:
             GLIM_HIP_CHECK(hipMalloc(&d_logits[d], vocab_per_shard * sizeof(__half)));
 
             // Speculative: hidden snapshot + batch buffers
-            GLIM_HIP_CHECK(hipMalloc(&d_hidden_snap[d], NUM_TARGET_LAYERS * HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_hidden_snap[d], MAX_VERIFY_BATCH * NUM_TARGET_LAYERS * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_x_batch[d], MAX_VERIFY_BATCH * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_h_batch[d], MAX_VERIFY_BATCH * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_q_batch[d], MAX_VERIFY_BATCH * 2048 * sizeof(__half)));
@@ -182,7 +182,7 @@ public:
             GLIM_HIP_CHECK(hipMalloc(&d_ffn_sum_batch[d], MAX_VERIFY_BATCH * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_logits_batch[d], MAX_VERIFY_BATCH * vocab_per_shard * sizeof(__half)));
         }
-        h_hidden_snap.resize(NUM_TARGET_LAYERS * HIDDEN_SIZE);
+        h_hidden_snap.resize(MAX_VERIFY_BATCH * NUM_TARGET_LAYERS * HIDDEN_SIZE);
         h_logits_batch.resize(MAX_VERIFY_BATCH * VOCAB_SIZE);
     }
 
@@ -214,6 +214,20 @@ public:
         }
 
         for (int i = 0; i < num_layers; ++i) {
+            // Съём hidden_states для драфтера DFlash (слои {2,14,26,38,50})
+            if (capture_hidden) {
+                for (int t = 0; t < NUM_TARGET_LAYERS; ++t) {
+                    if (TARGET_LAYERS[t] == i) {
+                        for (int d = 0; d < 2; ++d) {
+                            GLIM_HIP_CHECK(hipSetDevice(d));
+                            // Копируем d_x[d] (residual после слоя i) в d_hidden_snap[d][t*HIDDEN_SIZE]
+                            GLIM_HIP_CHECK(hipMemcpyAsync(
+                                d_hidden_snap[d] + t * HIDDEN_SIZE, d_x[d],
+                                HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice, streams[d]));
+                        }
+                    }
+                }
+            }
             int attn_len = kv[0].get_attn_len(i) + 1;
             int write_slot = kv[0].get_write_slot(i, pos);
             int max_slots = kv[0].layers[i].max_slots;
@@ -262,20 +276,6 @@ public:
                     d_ffn_sum[d], L.post_ffw_norm, d_x[d], nullptr, nullptr, HIDDEN_SIZE, RMS_EPS);
             }
 
-            // Съём hidden_states для драфтера DFlash (слои {2,14,26,38,50})
-            if (capture_hidden) {
-                for (int t = 0; t < NUM_TARGET_LAYERS; ++t) {
-                    if (TARGET_LAYERS[t] == i) {
-                        for (int d = 0; d < 2; ++d) {
-                            GLIM_HIP_CHECK(hipSetDevice(d));
-                            // Копируем d_x[d] (residual после слоя i) в d_hidden_snap[d][t*HIDDEN_SIZE]
-                            GLIM_HIP_CHECK(hipMemcpyAsync(
-                                d_hidden_snap[d] + t * HIDDEN_SIZE, d_x[d],
-                                HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice, streams[d]));
-                        }
-                    }
-                }
-            }
         }
 
         for (int d = 0; d < 2; ++d) {
@@ -287,6 +287,13 @@ public:
                 d_logits[d], vocab_per_shard, LOGIT_SCALE, LOGIT_SOFTCAP);
             GLIM_HIP_CHECK(hipMemcpyAsync(h_logits_all.data() + d * vocab_per_shard, d_logits[d],
                 vocab_per_shard * sizeof(__half), hipMemcpyDeviceToHost, streams[d]));
+        }
+
+        if (capture_hidden) {
+            h_hidden_snap.resize(NUM_TARGET_LAYERS * HIDDEN_SIZE);
+            GLIM_HIP_CHECK(hipSetDevice(0));
+            GLIM_HIP_CHECK(hipMemcpyAsync(h_hidden_snap.data(), d_hidden_snap[0],
+                NUM_TARGET_LAYERS * HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToHost, streams[0]));
         }
 
         for (int d = 0; d < 2; ++d) {
@@ -307,78 +314,93 @@ public:
     }
 
     // ------------------------------------------------------------------------
-    // Speculative decoding: draft (DFlash) -> verify (batch gemm) -> rollback
+    // Вспомогательные методы для DFlashDrafter (эмбеддинг без norm и LM Head TP=2)
     // ------------------------------------------------------------------------
-    // Возвращает количество принятых токенов (0 = только anchor, полный откат).
-    // draft_tokens: [num_draft] токенов от драфтера (обычно 15 для DFlash block=16).
-    // out_tokens: буфер для принятых токенов (включая anchor на позиции 0).
-    // Возвращает: число принятых токенов (1..num_draft+1).
-    int forward_speculative(const int anchor_token, const std::vector<int>& draft_tokens,
-                            std::vector<int>& out_tokens) {
-        int pos = kv[0].cur_seq_len;
-        int num_draft = static_cast<int>(draft_tokens.size());
-        if (num_draft == 0 || num_draft > MAX_VERIFY_BATCH - 1) {
-            // Fallback: обычный forward без спекуляции
-            out_tokens.clear();
-            out_tokens.push_back(forward_token(anchor_token));
-            return 1;
-        }
+    void get_raw_token_embd(int token_id, std::vector<__half>& out) {
+        out.resize(HIDDEN_SIZE);
+        int owner = (token_id < vocab_per_shard) ? 0 : 1;
+        int local_tok = (owner == 0) ? token_id : (token_id - vocab_per_shard);
+        GLIM_HIP_CHECK(hipSetDevice(owner));
+        GLIM_HIP_CHECK(hipMemcpy(out.data(), shards[owner].token_embd + static_cast<size_t>(local_tok) * HIDDEN_SIZE,
+                                 HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToHost));
+    }
 
-        // 1. Forward anchor с захватом hidden_states
-        capture_hidden = true;
-        int anchor_next = forward_token(anchor_token);  // также инкрементит cur_seq_len
-        capture_hidden = false;
-
-        // Копируем hidden snapshot с GPU на host (для драфтера, если нужен)
+    void compute_batch_logits_from_hidden(const __half* h_host, int count, std::vector<__half>& out_logits) {
+        out_logits.resize(static_cast<size_t>(count) * VOCAB_SIZE);
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));
-            GLIM_HIP_CHECK(hipMemcpyAsync(h_hidden_snap.data() + d * NUM_TARGET_LAYERS * HIDDEN_SIZE,
-                                          d_hidden_snap[d], NUM_TARGET_LAYERS * HIDDEN_SIZE * sizeof(__half),
-                                          hipMemcpyDeviceToHost, streams[d]));
+            GLIM_HIP_CHECK(hipMemcpyAsync(d_x_batch[d], h_host, static_cast<size_t>(count) * HIDDEN_SIZE * sizeof(__half),
+                                          hipMemcpyHostToDevice, streams[d]));
+            hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((vocab_per_shard + 3) / 4), dim3(256), 0, streams[d],
+                               shards[d].output_head, d_x_batch[d], d_logits_batch[d],
+                               vocab_per_shard, HIDDEN_SIZE, count);
+            hipLaunchKernelGGL(apply_logit_scale_softcap_kernel,
+                               dim3((count * vocab_per_shard + 255) / 256), dim3(256), 0, streams[d],
+                               d_logits_batch[d], count * vocab_per_shard, LOGIT_SCALE, LOGIT_SOFTCAP);
         }
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));
             GLIM_HIP_CHECK(hipStreamSynchronize(streams[d]));
+            std::vector<__half> shard_buf(static_cast<size_t>(count) * vocab_per_shard);
+            GLIM_HIP_CHECK(hipMemcpy(shard_buf.data(), d_logits_batch[d],
+                                     shard_buf.size() * sizeof(__half), hipMemcpyDeviceToHost));
+            for (int b = 0; b < count; ++b) {
+                std::memcpy(out_logits.data() + static_cast<size_t>(b) * VOCAB_SIZE + d * vocab_per_shard,
+                            shard_buf.data() + static_cast<size_t>(b) * vocab_per_shard,
+                            vocab_per_shard * sizeof(__half));
+            }
+        }
+    }
+
+    int forward_speculative(const int cur_tok, const std::vector<int>& draft_tokens,
+                            std::vector<int>& out_tokens) {
+        out_tokens.clear();
+        int verify_pos = kv[0].cur_seq_len;
+        int num_draft = static_cast<int>(draft_tokens.size());
+
+        if (num_draft == 0 || num_draft + 1 > MAX_VERIFY_BATCH) {
+            capture_hidden = true;
+            int next_tok = forward_token(cur_tok);
+            capture_hidden = false;
+            out_tokens.push_back(next_tok);
+            return 1;
         }
 
-        // 2. Батч-верификация: прогоняем draft_tokens через целевую модель батчем
-        //    (gemm_q4_w64_kernel с batch_size=num_draft+1, включая anchor)
-        int batch_size = num_draft + 1;  // anchor + drafts
-        int verify_pos = pos + 1;  // позиции для draft токенов
+        int batch_size = num_draft + 1;
+        std::vector<int> batch_toks(batch_size);
+        batch_toks[0] = cur_tok;
+        for (int i = 0; i < num_draft; ++i) batch_toks[i + 1] = draft_tokens[i];
 
-        // Копируем embeddings draft токенов в d_x_batch
+        std::vector<__half> emb_buf(HIDDEN_SIZE);
         for (int b = 0; b < batch_size; ++b) {
-            int tok = (b == 0) ? anchor_token : draft_tokens[b - 1];
-            int owner = (tok < vocab_per_shard) ? 0 : 1;
-            int local_tok = (owner == 0) ? tok : (tok - vocab_per_shard);
-
-            std::vector<__half> emb_buf(HIDDEN_SIZE);
-            GLIM_HIP_CHECK(hipSetDevice(owner));
-            GLIM_HIP_CHECK(hipMemcpy(emb_buf.data(),
-                shards[owner].token_embd + static_cast<size_t>(local_tok) * HIDDEN_SIZE,
-                HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToHost));
-
-            // RMSNorm без весов (eps=1e-5)
+            get_raw_token_embd(batch_toks[b], emb_buf);
             double sq_sum = 0.0;
             for (int k = 0; k < HIDDEN_SIZE; ++k) {
                 double v = __half2float(emb_buf[k]);
                 sq_sum += v * v;
             }
             float inv_rms = 1.0f / std::sqrt(static_cast<float>(sq_sum / HIDDEN_SIZE) + RMS_EPS);
-            for (int k = 0; k < HIDDEN_SIZE; ++k) {
-                emb_buf[k] = __float2half(__half2float(emb_buf[k]) * inv_rms);
-            }
+            for (int k = 0; k < HIDDEN_SIZE; ++k) emb_buf[k] = __float2half(__half2float(emb_buf[k]) * inv_rms);
 
             for (int d = 0; d < 2; ++d) {
                 GLIM_HIP_CHECK(hipSetDevice(d));
-                GLIM_HIP_CHECK(hipMemcpyAsync(d_x_batch[d] + b * HIDDEN_SIZE, emb_buf.data(),
+                GLIM_HIP_CHECK(hipMemcpyAsync(d_x_batch[d] + static_cast<size_t>(b) * HIDDEN_SIZE, emb_buf.data(),
                                               HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice, streams[d]));
             }
         }
 
-        // Прогоняем батч через все слои (gemm вместо gemv)
         for (int i = 0; i < num_layers; ++i) {
-            int attn_len = kv[0].get_attn_len(i) + batch_size;
+            for (int t = 0; t < NUM_TARGET_LAYERS; ++t) {
+                if (TARGET_LAYERS[t] == i) {
+                    GLIM_HIP_CHECK(hipSetDevice(0));
+                    for (int b = 0; b < batch_size; ++b) {
+                        size_t dst_off = (static_cast<size_t>(b) * NUM_TARGET_LAYERS + t) * HIDDEN_SIZE;
+                        size_t src_off = static_cast<size_t>(b) * HIDDEN_SIZE;
+                        GLIM_HIP_CHECK(hipMemcpyAsync(d_hidden_snap[0] + dst_off, d_x_batch[0] + src_off,
+                                                      HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice, streams[0]));
+                    }
+                }
+            }
             int write_slot_base = kv[0].get_write_slot(i, verify_pos);
             int max_slots = kv[0].layers[i].max_slots;
 
@@ -386,11 +408,8 @@ public:
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 const auto& L = shards[d].layers[i];
 
-                // RMSNorm батчем
                 hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
                     d_x_batch[d], L.attn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
-
-                // Gemm: [batch, HIDDEN] @ [HIDDEN, 2048] -> [batch, 2048]
                 hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((2048 + 3) / 4), dim3(256), 0, streams[d],
                     L.attn_q, d_h_batch[d], d_q_batch[d], 2048, HIDDEN_SIZE, batch_size);
                 hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((128 + 3) / 4), dim3(256), 0, streams[d],
@@ -400,18 +419,12 @@ public:
                 hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((2048 + 3) / 4), dim3(256), 0, streams[d],
                     L.attn_gate, d_h_batch[d], d_gate_batch[d], 2048, HIDDEN_SIZE, batch_size);
 
-                // QK-norm + RoPE + KV-cache write (по одному токену в слот)
-                for (int b = 0; b < batch_size; b++) {
+                for (int b = 0; b < batch_size; ++b) {
                     int slot = (write_slot_base + b) % max_slots;
                     hipLaunchKernelGGL(qk_norm_rope_kv_cache_kernel, dim3(17), dim3(64), 0, streams[d],
                         d_q_batch[d] + b * 2048, d_k_batch[d] + b * 128, d_v_batch[d] + b * 128,
                         L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v,
                         16, 1, verify_pos + b, slot, ROPE_THETA, RMS_EPS);
-                }
-
-                // Attention (по одному токену, упрощённо: каждый видит только кэш до verify_pos+b)
-                for (int b = 0; b < batch_size; b++) {
-                    int slot = (write_slot_base + b) % max_slots;
                     int local_attn_len = kv[0].get_attn_len(i) + b + 1;
                     hipLaunchKernelGGL(gated_attn_decode_f16_kernel, dim3(16), dim3(64), 0, streams[d],
                         d_q_batch[d] + b * 2048, kv[d].layers[i].d_k, kv[d].layers[i].d_v,
@@ -419,54 +432,85 @@ public:
                         16, 1, local_attn_len, max_slots);
                 }
 
-                // Gemm output projection
                 hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[d],
                     L.attn_out, d_attn_act_batch[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, batch_size);
             }
 
-            // AllReduce (упрощённо: только GPU0, для батча нужно модифицировать comm)
-            // TODO: батчевый allreduce
+            comm.allreduce_fp16(d_attn_part_batch, d_attn_sum_batch, batch_size * HIDDEN_SIZE, streams);
+
             for (int d = 0; d < 2; ++d) {
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 const auto& L = shards[d].layers[i];
                 hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
-                    d_attn_part_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
-
-                // FFN gemm
+                    d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
                 hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((9984 + 3) / 4), dim3(256), 0, streams[d],
                     L.ffn_gate, d_h_batch[d], d_fgate_batch[d], 9984, HIDDEN_SIZE, batch_size);
                 hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((9984 + 3) / 4), dim3(256), 0, streams[d],
                     L.ffn_up, d_h_batch[d], d_fup_batch[d], 9984, HIDDEN_SIZE, batch_size);
-                hipLaunchKernelGGL(swiglu_f16_kernel, dim3(batch_size * (9984 + 255) / 256), dim3(256), 0, streams[d],
+                hipLaunchKernelGGL(swiglu_f16_kernel, dim3((batch_size * 9984 + 255) / 256), dim3(256), 0, streams[d],
                     d_fgate_batch[d], d_fup_batch[d], d_fact_batch[d], batch_size * 9984);
                 hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[d],
                     L.ffn_down, d_fact_batch[d], d_ffn_part_batch[d], HIDDEN_SIZE, 9984, batch_size);
             }
 
+            comm.allreduce_fp16(d_ffn_part_batch, d_ffn_sum_batch, batch_size * HIDDEN_SIZE, streams);
+
             for (int d = 0; d < 2; ++d) {
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 const auto& L = shards[d].layers[i];
                 hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
-                    d_ffn_part_batch[d], L.post_ffw_norm, d_x_batch[d], nullptr, nullptr, HIDDEN_SIZE, RMS_EPS);
+                    d_ffn_sum_batch[d], L.post_ffw_norm, d_x_batch[d], nullptr, nullptr, HIDDEN_SIZE, RMS_EPS);
             }
         }
 
-        // Logits для последнего токена батча (anchor_next уже вычислен в forward_token)
-        // Здесь упрощённо: принимаем все draft токены (полная верификация требует logits)
-        // TODO: полная верификация через logits батча
-        out_tokens.clear();
-        out_tokens.push_back(anchor_token);
-        for (int i = 0; i < num_draft; ++i) {
-            out_tokens.push_back(draft_tokens[i]);
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                d_x_batch[d], shards[d].output_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
+            hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((vocab_per_shard + 3) / 4), dim3(256), 0, streams[d],
+                shards[d].output_head, d_h_batch[d], d_logits_batch[d], vocab_per_shard, HIDDEN_SIZE, batch_size);
+            hipLaunchKernelGGL(apply_logit_scale_softcap_kernel,
+                dim3((batch_size * vocab_per_shard + 255) / 256), dim3(256), 0, streams[d],
+                d_logits_batch[d], batch_size * vocab_per_shard, LOGIT_SCALE, LOGIT_SOFTCAP);
         }
 
-        // KV cache уже записан в forward_token (anchor) + батч-прогон (drafts)
-        // Если нужна откат — вызвать kv[d].rollback(pos + accepted_count)
-        // Пока: принимаем всё (упрощённая версия без отката)
-        kv[0].cur_seq_len = verify_pos + batch_size;
-        kv[1].cur_seq_len = verify_pos + batch_size;
+        h_hidden_snap.resize(static_cast<size_t>(batch_size) * NUM_TARGET_LAYERS * HIDDEN_SIZE);
+        GLIM_HIP_CHECK(hipSetDevice(0));
+        GLIM_HIP_CHECK(hipMemcpyAsync(h_hidden_snap.data(), d_hidden_snap[0],
+                                      h_hidden_snap.size() * sizeof(__half), hipMemcpyDeviceToHost, streams[0]));
 
-        return batch_size;  // все токены приняты (упрощённо)
+        h_logits_batch.resize(static_cast<size_t>(batch_size) * VOCAB_SIZE);
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            GLIM_HIP_CHECK(hipStreamSynchronize(streams[d]));
+            std::vector<__half> shard_buf(static_cast<size_t>(batch_size) * vocab_per_shard);
+            GLIM_HIP_CHECK(hipMemcpy(shard_buf.data(), d_logits_batch[d],
+                                     shard_buf.size() * sizeof(__half), hipMemcpyDeviceToHost));
+            for (int b = 0; b < batch_size; ++b) {
+                std::memcpy(h_logits_batch.data() + static_cast<size_t>(b) * VOCAB_SIZE + d * vocab_per_shard,
+                            shard_buf.data() + static_cast<size_t>(b) * vocab_per_shard,
+                            vocab_per_shard * sizeof(__half));
+            }
+        }
+
+        int n_acc = 0;
+        for (int b = 0; b < batch_size; ++b) {
+            const __half* row = h_logits_batch.data() + static_cast<size_t>(b) * VOCAB_SIZE;
+            int best_id = 0;
+            float best_val = -1e30f;
+            for (int v = 0; v < VOCAB_SIZE; ++v) {
+                float val = __half2float(row[v]);
+                if (val > best_val) { best_val = val; best_id = v; }
+            }
+            out_tokens.push_back(best_id);
+            n_acc++;
+            if (b >= num_draft || best_id != draft_tokens[b]) break;
+        }
+
+        int final_seq_len = verify_pos + n_acc;
+        kv[0].rollback(final_seq_len);
+        kv[1].rollback(final_seq_len);
+        return n_acc;
     }
 };
 

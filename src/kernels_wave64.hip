@@ -102,29 +102,85 @@ __global__ void gemm_q4_w64_kernel(
     int num_blocks = cols >> 6;
     const BlockQ4W64* row_ptr = weights + static_cast<size_t>(row) * num_blocks;
 
-    float acc[16];
-    for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
+    int sub_blk  = lane_id >> 3;
+    int sub_lane = lane_id & 7;
+    int byte_off = sub_lane * 4;
 
-    int byte_idx = lane_id & 31;
-    for (int b = 0; b < num_blocks; ++b) {
-        const BlockQ4W64* blk = row_ptr + b;
-        float d = __half2float(__ushort_as_half(blk->d_fp16));
-        uint8_t packed = blk->qs[byte_idx];
-        int q_val = (lane_id < 32) ? ((packed & 0x0F) - 8) : (((packed >> 4) & 0x0F) - 8);
-        float w_val = d * static_cast<float>(q_val);
+    // Обрабатываем батч по 4 токена за проход: всего 4 VGPR аккумулятора (acc0..acc3), 0 LDS!
+    for (int m_base = 0; m_base < batch_size; m_base += 4) {
+        int m_cnt = batch_size - m_base;
+        if (m_cnt > 4) m_cnt = 4;
 
-        int col_idx = (b << 6) + lane_id;
-        for (int m = 0; m < batch_size; ++m) {
-            acc[m] += w_val * __half2float(x[m * cols + col_idx]);
+        const __half* x0 = x + static_cast<size_t>(m_base + 0) * cols;
+        const __half* x1 = (m_cnt > 1) ? (x + static_cast<size_t>(m_base + 1) * cols) : x0;
+        const __half* x2 = (m_cnt > 2) ? (x + static_cast<size_t>(m_base + 2) * cols) : x0;
+        const __half* x3 = (m_cnt > 3) ? (x + static_cast<size_t>(m_base + 3) * cols) : x0;
+
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+        for (int b = sub_blk; b < num_blocks; b += 8) {
+            const BlockQ4W64* blk = row_ptr + b;
+            float d = __half2float(__ushort_as_half(blk->d_fp16));
+            const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs + byte_off);
+            uint32_t packed = static_cast<uint32_t>(q16[0]) | (static_cast<uint32_t>(q16[1]) << 16);
+
+            int col0 = (b << 6) + byte_off;
+            int col1 = col0 + 32;
+
+            float w_lo[4], w_hi[4];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint8_t bv = (packed >> (k * 8)) & 0xFF;
+                w_lo[k] = static_cast<float>((bv & 0x0F) - 8);
+                w_hi[k] = static_cast<float>(((bv >> 4) & 0x0F) - 8);
+            }
+
+            float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col0));
+            float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col0 + 2));
+            float2 c0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col1));
+            float2 d0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col1 + 2));
+            acc0 += d * (w_lo[0]*a0.x + w_lo[1]*a0.y + w_lo[2]*b0.x + w_lo[3]*b0.y +
+                         w_hi[0]*c0.x + w_hi[1]*c0.y + w_hi[2]*d0.x + w_hi[3]*d0.y);
+
+            if (m_cnt > 1) {
+                float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col0));
+                float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col0 + 2));
+                float2 c1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col1));
+                float2 d1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col1 + 2));
+                acc1 += d * (w_lo[0]*a1.x + w_lo[1]*a1.y + w_lo[2]*b1.x + w_lo[3]*b1.y +
+                             w_hi[0]*c1.x + w_hi[1]*c1.y + w_hi[2]*d1.x + w_hi[3]*d1.y);
+            }
+            if (m_cnt > 2) {
+                float2 a2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col0));
+                float2 b2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col0 + 2));
+                float2 c2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col1));
+                float2 d2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col1 + 2));
+                acc2 += d * (w_lo[0]*a2.x + w_lo[1]*a2.y + w_lo[2]*b2.x + w_lo[3]*b2.y +
+                             w_hi[0]*c2.x + w_hi[1]*c2.y + w_hi[2]*d2.x + w_hi[3]*d2.y);
+            }
+            if (m_cnt > 3) {
+                float2 a3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col0));
+                float2 b3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col0 + 2));
+                float2 c3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col1));
+                float2 d3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col1 + 2));
+                acc3 += d * (w_lo[0]*a3.x + w_lo[1]*a3.y + w_lo[2]*b3.x + w_lo[3]*b3.y +
+                             w_hi[0]*c3.x + w_hi[1]*c3.y + w_hi[2]*d3.x + w_hi[3]*d3.y);
+            }
         }
-    }
 
-    for (int m = 0; m < batch_size; ++m) {
-        float val = acc[m];
         for (int offset = 32; offset > 0; offset >>= 1) {
-            val += __shfl_down(val, offset, 64);
+            acc0 += __shfl_down(acc0, offset, 64);
+            if (m_cnt > 1) acc1 += __shfl_down(acc1, offset, 64);
+            if (m_cnt > 2) acc2 += __shfl_down(acc2, offset, 64);
+            if (m_cnt > 3) acc3 += __shfl_down(acc3, offset, 64);
         }
-        if (lane_id == 0) y[m * rows + row] = __float2half(val);
+
+        if (lane_id == 0) {
+            y[static_cast<size_t>(m_base + 0) * rows + row] = __float2half(acc0);
+            if (m_cnt > 1) y[static_cast<size_t>(m_base + 1) * rows + row] = __float2half(acc1);
+            if (m_cnt > 2) y[static_cast<size_t>(m_base + 2) * rows + row] = __float2half(acc2);
+            if (m_cnt > 3) y[static_cast<size_t>(m_base + 3) * rows + row] = __float2half(acc3);
+        }
     }
 }
 
@@ -132,6 +188,9 @@ __global__ void rmsnorm_f16_kernel(
     const __half* __restrict__ x, const float* __restrict__ weight,
     __half* __restrict__ out, int hidden_size, float eps
 ) {
+    size_t off = static_cast<size_t>(blockIdx.x) * hidden_size;
+    x += off;
+    out += off;
     __shared__ float s_sum[4];
     int tid = threadIdx.x, wave_id = tid >> 6, lane_id = tid & 63;
     float local_sq = 0.0f;
@@ -153,6 +212,10 @@ __global__ void fused_post_res_pre_norm_f16_kernel(
     __half* __restrict__ residual, const float* __restrict__ next_pre_weight,
     __half* __restrict__ next_norm_out, int hidden_size, float eps
 ) {
+    size_t off = static_cast<size_t>(blockIdx.x) * hidden_size;
+    branch_out += off;
+    residual += off;
+    if (next_norm_out) next_norm_out += off;
     __shared__ float s_sum[4];
     int tid = threadIdx.x, wave_id = tid >> 6, lane_id = tid & 63;
 

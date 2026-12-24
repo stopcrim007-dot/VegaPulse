@@ -61,15 +61,15 @@ def main():
             elif name.endswith(("ffn_gate.weight", "ffn_up.weight")) and w_f32.shape == (6656, 19968): w_f32 = w_f32.T
             elif name.endswith("ffn_down.weight") and w_f32.shape == (19968, 6656): w_f32 = w_f32.T
 
-        if t.tensor_type.name == "Q4_K" and w_f32.ndim == 2:
-            out_tensors.append((name, DTYPE_Q4_W64, w_f32.shape[0], w_f32.shape[1], pack_q4_w64(np.ascontiguousarray(w_f32))))
-        elif t.tensor_type.name == "BF16":
+        if w_f32.ndim == 2 and ("selector" in name or "conv_proj" in name):
             w_f16 = np.ascontiguousarray(w_f32.astype(np.float16))
-            r, c = (w_f16.shape[0], w_f16.shape[1]) if w_f16.ndim == 2 else (1, w_f16.size)
-            out_tensors.append((name, DTYPE_F16, r, c, w_f16.tobytes()))
+            out_tensors.append((name, DTYPE_F16, w_f16.shape[0], w_f16.shape[1], w_f16.tobytes()))
+        elif w_f32.ndim == 2:
+            out_tensors.append((name, DTYPE_Q4_W64, w_f32.shape[0], w_f32.shape[1], pack_q4_w64(np.ascontiguousarray(w_f32))))
         else:
+            # Все 1D и 3D тензоры (нормы и conv_base) строго в FP32!
             w_c = np.ascontiguousarray(w_f32.astype(np.float32))
-            r, c = (w_c.shape[0], w_c.shape[1] * w_c.shape[2]) if w_c.ndim == 3 else ((w_c.shape[0], w_c.shape[1]) if w_c.ndim == 2 else (1, w_c.size))
+            r, c = (w_c.shape[0], w_c.shape[1] * w_c.shape[2]) if w_c.ndim == 3 else (1, w_c.size)
             out_tensors.append((name, DTYPE_F32, r, c, w_c.tobytes()))
 
     write_glim_file(args.out_path, 0, 1, 5, out_tensors)
