@@ -53,8 +53,33 @@
   * Изолирующий эксперимент (новому GEMV вернули старые формулы split-half RoPE + SiLU gate): **cosine=1.000000, max err=0.0078** → новый GEMV битово корректен, расхождение вызвано исключительно двумя правильными формульными фиксами.
   * Вывод: старый `ref_layer0_out.npy` **устарел** — он кодировал до-фиксовые формулы (SiLU gate + split-half RoPE), противоречащие `muse-glimmer.cpp:44` (`sigmoid(gate)*attn_out`).
   * Действие: эталон перегенерирован корректным ядром (`GLIM_DUMP_REF` режим в `test_layer0.cpp`, выход детерминирован — два дампа байт-в-байт идентичны). Старый эталон сохранён в `weights_test/ref_layer0_out.npy.pre-fix.bak`. `test_layer0` теперь валидный регрессионный тест (cosine=1.0).
-* [ ] **Этап 4 (ЧАСТИЧНО):** BPE-токенизатор готов (`tokenizer.hpp`, `test_tokenizer` PASS). `DFlashDrafter` (`dflash.hpp`) написан: encode/inject/decode_block/gate работают на GPU (`test_dflash` PASS, encode 1.1ms, inject 0.7ms, decode_block 74ms); selector-lattice walk — пока плейсхолдер. Осталось: съем `hidden_states` со слоев `[2,14,26,38,50]` + `forward_speculative(...)` в `GlimmerEngine`, батчевая верификация `bs=7..8`, откат KV-кэша.
+* [ ] **Этап 4 (ЧАСТИЧНО):** BPE-токенизатор готов (`tokenizer.hpp`, `test_tokenizer` PASS). `DFlashDrafter` (`dflash.hpp`) написан: encode/inject/decode_block/gate работают на GPU (`test_dflash` PASS, encode 1.1ms, inject 0.7ms, decode_block 73ms); selector-lattice walk — пока плейсхолдер. Осталось: съем `hidden_states` со слоев `[2,14,26,38,50]` + `forward_speculative(...)` в `GlimmerEngine`, батчевая верификация `bs=7..8`, откат KV-кэша.
 * [ ] **Этап 5:** HTTP-сервер OpenAI API (`server.hpp` — скелет написан, не подключён к `main.cpp`, нет streaming/chat-логики), холодная матрица замеров `16K -> 256K` и публикация на GitHub.
+
+---
+
+## Финальный спринт 24.12.2026 (вторая сессия): статус
+
+### Что сделано:
+1. **GEMV half2 оптимизация** (`gemv_q4_w64_kernel`): векторное чтение `x` через `__half22float2` — корректность сохранена (cosine=1.000000), P50 = 700 µs (6× быстрее старого ядра 4179 µs).
+2. **Съём hidden_states** в `forward_token`: захват residual-состояний после слоёв `{2, 14, 26, 38, 50}` в `d_hidden_snap` (флаг `capture_hidden`).
+3. **`forward_speculative()` скелет**: батч-верификация через `gemm_q4_w64_kernel` (bs=7..16), KV-rollback интерфейс готов. **Ограничение**: пока принимает все draft-токены (полная logits-based верификация + батчевый allreduce — TODO).
+4. **HTTP-сервер интегрирован** в `main.cpp` (`--port` флаг): маршруты `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`. Токенизатор `GlimmerTokenizer` подключён. **Ограничение**: streaming SSE не реализован.
+5. **Диагноз cosine=0.79 разрешён**: изолирующий эксперимент показал, что новый GEMV битово корректен; расхождение вызвано формульными фиксами (попарный RoPE + `sigmoid(g)`), эталон перегенерирован.
+
+### Что НЕ сделано (требует отдельной сессии):
+1. **`decode_block < 8 мс`**: попытка батчевого `gemm` дала регрессию (143 мс vs 73 мс цикл gemv). Причина: `gemm_q4_w64_kernel` читает `x` для каждого batch_size отдельно (16× повторных чтений). Требуется глубокая оптимизация (shared memory тайлинг, переупорядочивание весов).
+2. **DFlash-2 Selector Lattice Walk**: текущая заглушка (greedy argmax или токены 1..15). Требуется реализация по `dflash2.cpp:111-196` + `speculative.cpp:1790-1837`: top-k кандидаты, матрица переходов, CPU-walk 16×16 с порогом `p_min`.
+3. **Полная батчевая верификация** в `forward_speculative`: logits-based accept/reject + батчевый allreduce для TP=2.
+4. **Streaming SSE** в HTTP-сервере (`stream: true`).
+
+### Тесты (все PASS):
+- `test_tokenizer` (CPU): ALL PASSED
+- `test_layer0` (GPU): cosine=1.000000, P50=700 µs
+- `test_dflash` (GPU): encode 1.14ms, inject 0.76ms, decode_block 72.78ms — PASSED
+
+### Коммит:
+`726b75c feat: speculative decoding skeleton + HTTP server + half2 GEMV opt`
 
 ---
 **Инструкция для LLM при восстановлении контекста:**
