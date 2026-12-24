@@ -144,7 +144,7 @@ public:
     }
 
     inline void gemv(const BlockQ4W64* w, const __half* x, __half* y, int rows, int cols, hipStream_t s) {
-        hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((rows + 3) / 4), dim3(256), cols * sizeof(float), s, w, x, y, rows, cols);
+        hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((rows + 3) / 4), dim3(256), 0, s, w, x, y, rows, cols);
     }
 
     int forward_token(int token_id) {
@@ -156,6 +156,15 @@ public:
         GLIM_HIP_CHECK(hipSetDevice(owner));
         GLIM_HIP_CHECK(hipMemcpy(emb_buf.data(), shards[owner].token_embd + static_cast<size_t>(local_tok) * HIDDEN_SIZE,
                                  HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToHost));
+        double sq_sum = 0.0;
+        for (int k = 0; k < HIDDEN_SIZE; ++k) {
+            double v = __half2float(emb_buf[k]);
+            sq_sum += v * v;
+        }
+        float inv_emb_rms = 1.0f / std::sqrt(static_cast<float>(sq_sum / HIDDEN_SIZE) + RMS_EPS);
+        for (int k = 0; k < HIDDEN_SIZE; ++k) {
+            emb_buf[k] = __float2half(__half2float(emb_buf[k]) * inv_emb_rms);
+        }
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));
             GLIM_HIP_CHECK(hipMemcpyAsync(d_x[d], emb_buf.data(), HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice, streams[d]));

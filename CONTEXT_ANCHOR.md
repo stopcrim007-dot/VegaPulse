@@ -39,7 +39,16 @@
 * [x] **Этап 2:** Заголовки (`model_spec.hpp`, `comm_b760.hpp`, `kv_cache.hpp`) и полная конвертация весов (`main_shard0/1.glim`, `dflash_gpu0.glim`, `vocab.bin`).
 * [x] **Этап 3 (сборка на CPU завершена):** Ядра `kernels_wave64.hip`, граф 52 слоев (`engine.hpp`, `main.cpp`) и тесты (`test_layer0`, `glimmer-cli`) скомпилированы. **Ожидает освобождения GPU для прогона `./test_layer0` и `./glimmer-cli`!**
 * [x] **Этап 3.1 (Git commit 9642ad1):** Зафиксированы все 22 файла кодовой базы, весов и тестов в Git. Бинарники `build/test_layer0` (130 КБ) и `build/glimmer-cli` (114 КБ) собраны и готовы к запуску.
-* [ ] **Этап 4 (СЛЕДУЮЩИЙ после теста на GPU):** Реализация C++ класса `DFlashDrafter` поверх `kernels_dflash.hip`, снятие `hidden_states` со слоев `[2, 14, 26, 38, 50]`, батчевая верификация `bs=7..8` и откат KV-кэша.
+* [x] **Этап 3.2 (живой прогон на 2x MI50 — ПРОВЕРЕНО):**
+  * `test_layer0`: **Cosine Similarity = 1.000000** против NumPy-эталонов.
+  * `glimmer-cli`: полная 52-слойная модель генерирует осмысленный блок размышлений и чистый код, **24.47 tok/s (40.87 ms/tok)** на `bs=1` (TP=2, Event Host-Mapped AllReduce).
+  * Подтвержденные формулы из эталона `llama.cpp-rocm7/src/src/models/muse-glimmer.cpp`:
+    1. Входной эмбеддинг проходит `RMSNorm` без весов (`eps = 1e-5`) перед слоем 0.
+    2. `RoPE` — попарный (Normal RoPE: пары `2*i, 2*i+1`), `theta = 500000.0`.
+    3. `attn_gate` — `sigmoid(gate) * attn_out` перед `wo`.
+    4. `attn_post_norm` и `ffn_post_norm` используют `post_norm_eps = 1e-8f`.
+  * `gemv_q4_w64_kernel` переписан на wave64-схему `sub_blk/sub_lane` (8 подблоков × 4 байта на lane) — текущая рабочая версия.
+* [ ] **Этап 4 (СЛЕДУЮЩИЙ):** Реализация C++ класса `DFlashDrafter` поверх `kernels_dflash.hip`, снятие `hidden_states` со слоев `[2, 14, 26, 38, 50]`, батчевая верификация `bs=7..8` и откат KV-кэша.
 * [ ] **Этап 5:** BPE-токенизатор на вход (кодирование промпта), HTTP-сервер OpenAI API (`/v1/chat/completions`), холодная матрица замеров `16K -> 256K` и публикация на GitHub.
 
 ---

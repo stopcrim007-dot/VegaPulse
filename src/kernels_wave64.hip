@@ -5,6 +5,72 @@
 
 namespace glimmer {
 
+__global__ void gemv_q4_w64_kernel(
+    const BlockQ4W64* __restrict__ weights,
+    const __half* __restrict__ x,
+    __half* __restrict__ y,
+    int rows,
+    int cols
+) {
+    int tid = threadIdx.x;
+    int wave_id = tid >> 6;   // 0..3
+    int lane_id = tid & 63;   // 0..63
+    int row = blockIdx.x * 4 + wave_id;
+    if (row >= rows) return;
+
+    int num_blocks = cols >> 6;
+    const BlockQ4W64* row_ptr = weights + static_cast<size_t>(row) * num_blocks;
+
+    int sub_blk  = lane_id >> 3; // 0..7
+    int sub_lane = lane_id & 7;  // 0..7
+    int byte_off = sub_lane * 4;
+
+    float acc = 0.0f;
+    int b = sub_blk;
+    for (; b + 7 < num_blocks; b += 8) {
+        const BlockQ4W64* blk = row_ptr + b;
+        float d = __half2float(__ushort_as_half(blk->d_fp16));
+        const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs + byte_off);
+        uint32_t packed = static_cast<uint32_t>(q16[0]) | (static_cast<uint32_t>(q16[1]) << 16);
+
+        int col0 = (b << 6) + byte_off;
+        int col1 = col0 + 32;
+        float s = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            uint8_t byte_v = (packed >> (k * 8)) & 0xFF;
+            float w_lo = static_cast<float>((byte_v & 0x0F) - 8);
+            float w_hi = static_cast<float>(((byte_v >> 4) & 0x0F) - 8);
+            s += w_lo * __half2float(x[col0 + k]) + w_hi * __half2float(x[col1 + k]);
+        }
+        acc += d * s;
+    }
+
+    if (b < num_blocks) {
+        const BlockQ4W64* blk = row_ptr + b;
+        float d = __half2float(__ushort_as_half(blk->d_fp16));
+        const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs + byte_off);
+        uint32_t packed = static_cast<uint32_t>(q16[0]) | (static_cast<uint32_t>(q16[1]) << 16);
+
+        int col0 = (b << 6) + byte_off;
+        int col1 = col0 + 32;
+        float s = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            uint8_t byte_v = (packed >> (k * 8)) & 0xFF;
+            float w_lo = static_cast<float>((byte_v & 0x0F) - 8);
+            float w_hi = static_cast<float>(((byte_v >> 4) & 0x0F) - 8);
+            s += w_lo * __half2float(x[col0 + k]) + w_hi * __half2float(x[col1 + k]);
+        }
+        acc += d * s;
+    }
+
+    for (int offset = 32; offset > 0; offset >>= 1) {
+        acc += __shfl_down(acc, offset, 64);
+    }
+    if (lane_id == 0) y[row] = __float2half(acc);
+}
+
 __global__ void gemm_q4_w64_kernel(
     const BlockQ4W64* __restrict__ weights,
     const __half* __restrict__ x,
@@ -13,14 +79,7 @@ __global__ void gemm_q4_w64_kernel(
     int cols,
     int batch_size
 ) {
-    extern __shared__ float s_x[];
     int tid = threadIdx.x;
-    int total_x = batch_size * cols;
-    for (int i = tid; i < total_x; i += blockDim.x) {
-        s_x[i] = __half2float(x[i]);
-    }
-    __syncthreads();
-
     int wave_id = tid >> 6;
     int lane_id = tid & 63;
     int row = blockIdx.x * 4 + wave_id;
@@ -32,17 +91,17 @@ __global__ void gemm_q4_w64_kernel(
     float acc[16];
     for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
 
+    int byte_idx = lane_id & 31;
     for (int b = 0; b < num_blocks; ++b) {
         const BlockQ4W64* blk = row_ptr + b;
         float d = __half2float(__ushort_as_half(blk->d_fp16));
-        int byte_idx = lane_id & 31;
         uint8_t packed = blk->qs[byte_idx];
         int q_val = (lane_id < 32) ? ((packed & 0x0F) - 8) : (((packed >> 4) & 0x0F) - 8);
         float w_val = d * static_cast<float>(q_val);
 
         int col_idx = (b << 6) + lane_id;
         for (int m = 0; m < batch_size; ++m) {
-            acc[m] += w_val * s_x[m * cols + col_idx];
+            acc[m] += w_val * __half2float(x[m * cols + col_idx]);
         }
     }
 
@@ -53,40 +112,6 @@ __global__ void gemm_q4_w64_kernel(
         }
         if (lane_id == 0) y[m * rows + row] = __float2half(val);
     }
-}
-
-__global__ void gemv_q4_w64_kernel(
-    const BlockQ4W64* __restrict__ weights,
-    const __half* __restrict__ x,
-    __half* __restrict__ y,
-    int rows,
-    int cols
-) {
-    extern __shared__ float s_x[];
-    int tid = threadIdx.x;
-    for (int i = tid; i < cols; i += blockDim.x) s_x[i] = __half2float(x[i]);
-    __syncthreads();
-
-    int wave_id = tid >> 6;
-    int lane_id = tid & 63;
-    int row = blockIdx.x * 4 + wave_id;
-    if (row >= rows) return;
-
-    int num_blocks = cols >> 6;
-    const BlockQ4W64* row_ptr = weights + static_cast<size_t>(row) * num_blocks;
-
-    float acc = 0.0f;
-    for (int b = 0; b < num_blocks; ++b) {
-        const BlockQ4W64* blk = row_ptr + b;
-        float d = __half2float(__ushort_as_half(blk->d_fp16));
-        int byte_idx = lane_id & 31;
-        uint8_t packed = blk->qs[byte_idx];
-        int q_val = (lane_id < 32) ? ((packed & 0x0F) - 8) : (((packed >> 4) & 0x0F) - 8);
-        acc += (d * static_cast<float>(q_val)) * s_x[(b << 6) + lane_id];
-    }
-
-    for (int offset = 32; offset > 0; offset >>= 1) acc += __shfl_down(acc, offset, 64);
-    if (lane_id == 0) y[row] = __float2half(acc);
 }
 
 __global__ void rmsnorm_f16_kernel(
@@ -163,23 +188,25 @@ __global__ void qk_norm_rope_kv_cache_kernel(
     __half* vec = is_q ? (q + local_h * 128) : (k + local_h * 128);
     const float* norm_w = is_q ? q_norm_w : k_norm_w;
 
-    float v0 = __half2float(vec[lane]), v1 = __half2float(vec[lane + 64]);
+    int i0 = lane * 2;
+    int i1 = i0 + 1;
+    float v0 = __half2float(vec[i0]), v1 = __half2float(vec[i1]);
     float sq = v0 * v0 + v1 * v1;
     for (int offset = 32; offset > 0; offset >>= 1) sq += __shfl_down(sq, offset, 64);
     float inv_rms = __shfl(rsqrtf(sq / 128.0f + eps), 0, 64);
 
-    float n0 = v0 * inv_rms * norm_w[lane], n1 = v1 * inv_rms * norm_w[lane + 64];
+    float n0 = v0 * inv_rms * norm_w[i0], n1 = v1 * inv_rms * norm_w[i1];
     float angle = static_cast<float>(pos) / powf(rope_theta, static_cast<float>(lane) / 64.0f);
     float c = cosf(angle), s = sinf(angle);
 
     __half h0 = __float2half(n0 * c - n1 * s), h1 = __float2half(n1 * c + n0 * s);
-    vec[lane] = h0; vec[lane + 64] = h1;
+    vec[i0] = h0; vec[i1] = h1;
 
     if (!is_q) {
         size_t kv_off = (static_cast<size_t>(cache_slot) * num_kv_heads + local_h) * 128;
-        k_cache[kv_off + lane] = h0; k_cache[kv_off + lane + 64] = h1;
+        k_cache[kv_off + i0] = h0; k_cache[kv_off + i1] = h1;
         const __half* v_src = v + local_h * 128;
-        v_cache[kv_off + lane] = v_src[lane]; v_cache[kv_off + lane + 64] = v_src[lane + 64];
+        v_cache[kv_off + i0] = v_src[i0]; v_cache[kv_off + i1] = v_src[i1];
     }
 }
 
@@ -214,8 +241,8 @@ __global__ void gated_attn_decode_f16_kernel(
     const __half* g_ptr = attn_gate + q_head * 128;
     float g0 = __half2float(g_ptr[lane]), g1 = __half2float(g_ptr[lane + 64]);
     __half* o_ptr = out + q_head * 128;
-    o_ptr[lane] = __float2half((acc0 * inv_sum) * (g0 / (1.0f + expf(-g0))));
-    o_ptr[lane + 64] = __float2half((acc1 * inv_sum) * (g1 / (1.0f + expf(-g1))));
+    o_ptr[lane] = __float2half((acc0 * inv_sum) * (1.0f / (1.0f + expf(-g0))));
+    o_ptr[lane + 64] = __float2half((acc1 * inv_sum) * (1.0f / (1.0f + expf(-g1))));
 }
 
 __global__ void swiglu_f16_kernel(const __half* __restrict__ gate, const __half* __restrict__ up, __half* __restrict__ out, int n) {

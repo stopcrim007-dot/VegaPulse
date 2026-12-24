@@ -63,7 +63,7 @@ std::vector<__half> load_npy_f16(const std::string& path) {
 }
 
 void launch_gemv(const BlockQ4W64* w, const __half* x, __half* y, int rows, int cols, hipStream_t s) {
-    hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((rows + 3) / 4), dim3(256), cols * sizeof(float), s, w, x, y, rows, cols);
+    hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((rows + 3) / 4), dim3(256), 0, s, w, x, y, rows, cols);
 }
 
 int main() {

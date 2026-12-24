@@ -4,6 +4,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <unordered_map>
 #include <fstream>
 #include <chrono>
 #include "engine.hpp"
@@ -13,8 +14,27 @@ struct Vocab {
     uint32_t bos_id = 200000;
     uint32_t eos_id = 200001;
     std::vector<std::string> id_to_str;
+    std::unordered_map<uint32_t, uint8_t> unicode_to_byte;
+
+    void init_gpt2_byte_decoder() {
+        std::vector<int> bs, cs;
+        for (int b = '!'; b <= '~'; ++b) bs.push_back(b);
+        for (int b = 0xA1; b <= 0xAC; ++b) bs.push_back(b);
+        for (int b = 0xAE; b <= 0xFF; ++b) bs.push_back(b);
+        cs = bs;
+        int n = 0;
+        for (int b = 0; b < 256; ++b) {
+            bool found = false;
+            for (int x : bs) if (x == b) { found = true; break; }
+            if (!found) { bs.push_back(b); cs.push_back(256 + n++); }
+        }
+        for (size_t i = 0; i < bs.size(); ++i) {
+            unicode_to_byte[static_cast<uint32_t>(cs[i])] = static_cast<uint8_t>(bs[i]);
+        }
+    }
 
     void load(const std::string& path) {
+        init_gpt2_byte_decoder();
         std::ifstream f(path, std::ios::binary);
         if (!f) { fprintf(stderr, "[vocab] Cannot open %s\n", path.c_str()); std::exit(1); }
         char magic[4];
@@ -37,24 +57,42 @@ struct Vocab {
 
     std::string decode_token(int id) const {
         if (id < 0 || static_cast<uint32_t>(id) >= vocab_size) return "";
-        std::string s = id_to_str[id];
-        size_t pos = 0;
-        while ((pos = s.find("\xE2\x96\x81", pos)) != std::string::npos) {
-            s.replace(pos, 3, " ");
-            pos += 1;
+        const std::string& raw = id_to_str[id];
+        if (id >= 200000) return raw; // спецтокены печатаем как есть
+
+        std::string out;
+        size_t i = 0;
+        while (i < raw.size()) {
+            uint32_t cp = 0;
+            uint8_t c = static_cast<uint8_t>(raw[i]);
+            size_t step = 1;
+            if ((c & 0x80) == 0) { cp = c; step = 1; }
+            else if ((c & 0xE0) == 0xC0 && i + 1 < raw.size()) {
+                cp = ((c & 0x1F) << 6) | (static_cast<uint8_t>(raw[i + 1]) & 0x3F);
+                step = 2;
+            } else if ((c & 0xF0) == 0xE0 && i + 2 < raw.size()) {
+                cp = ((c & 0x0F) << 12) | ((static_cast<uint8_t>(raw[i + 1]) & 0x3F) << 6) | (static_cast<uint8_t>(raw[i + 2]) & 0x3F);
+                step = 3;
+            }
+            auto it = unicode_to_byte.find(cp);
+            if (it != unicode_to_byte.end()) out.push_back(static_cast<char>(it->second));
+            else out.append(raw, i, step);
+            i += step;
         }
-        return s;
+        return out;
     }
 };
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     std::string weights_dir = "/work/weights";
-    int gen_tokens = 64;
+    std::string prompt_path = "";
+    int gen_tokens = 128;
     int ctx_len = 32768;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--weights") == 0 && i + 1 < argc) weights_dir = argv[++i];
+        else if (std::strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt_path = argv[++i];
         else if (std::strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) gen_tokens = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx_len = std::atoi(argv[++i]);
     }
@@ -62,29 +100,41 @@ int main(int argc, char** argv) {
     Vocab vocab;
     vocab.load(weights_dir + "/vocab.bin");
 
+    std::vector<int> prompt_ids = { static_cast<int>(vocab.bos_id) };
+    if (!prompt_path.empty()) {
+        std::ifstream pf(prompt_path, std::ios::binary);
+        if (pf) {
+            uint32_t cnt = 0;
+            pf.read(reinterpret_cast<char*>(&cnt), 4);
+            prompt_ids.resize(cnt);
+            pf.read(reinterpret_cast<char*>(prompt_ids.data()), cnt * sizeof(int));
+        }
+    }
+
     glimmer::GlimmerEngine engine;
     engine.init(weights_dir, ctx_len);
 
+    // 1. Prefill промпта
+    int next_tok = static_cast<int>(vocab.bos_id);
+    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+        next_tok = engine.forward_token(prompt_ids[i]);
+    }
+
+    // 2. Decode генерация
     printf("\n=== Generating %d tokens (TP=2, 52 layers, bs=1) ===\n", gen_tokens);
-    int cur_tok = static_cast<int>(vocab.bos_id);
     double decode_ms = 0.0;
     int generated = 0;
 
     for (int step = 0; step < gen_tokens; ++step) {
+        printf("%s", vocab.decode_token(next_tok).c_str());
+        if (static_cast<uint32_t>(next_tok) == vocab.eos_id || next_tok == 200008) break;
+
         auto t0 = std::chrono::high_resolution_clock::now();
-        int next_tok = engine.forward_token(cur_tok);
+        next_tok = engine.forward_token(next_tok);
         auto t1 = std::chrono::high_resolution_clock::now();
 
-        if (step > 0) {
-            decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-            generated++;
-        }
-
-        std::string piece = vocab.decode_token(next_tok);
-        printf("%s", piece.c_str());
-
-        if (static_cast<uint32_t>(next_tok) == vocab.eos_id) break;
-        cur_tok = next_tok;
+        decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        generated++;
     }
 
     double tok_s = (generated > 0 && decode_ms > 0.0) ? (generated * 1000.0 / decode_ms) : 0.0;
