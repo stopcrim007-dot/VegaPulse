@@ -23,6 +23,8 @@ __global__ void qk_norm_rope_kv_cache_kernel(__half*, __half*, const __half*, co
 __global__ void gated_attn_decode_f16_kernel(const __half*, const __half*, const __half*, const __half*, __half*, int, int, int, int);
 __global__ void swiglu_f16_kernel(const __half*, const __half*, __half*, int);
 __global__ void apply_logit_scale_softcap_kernel(__half*, int, float, float);
+__global__ void dflash_shard_topk16_stage1_kernel(const __half*, float*, int*, int, int);
+__global__ void dflash_shard_topk16_stage2_kernel(const float*, const int*, float*, int*, int);
 
 struct LayerDevicePtrs {
     const float* attn_norm = nullptr;
@@ -84,7 +86,9 @@ public:
     __half *d_attn_part_batch[2]{}, *d_attn_sum_batch[2]{};
     __half *d_fgate_batch[2]{}, *d_fup_batch[2]{}, *d_fact_batch[2]{};
     __half *d_ffn_part_batch[2]{}, *d_ffn_sum_batch[2]{};
-    __half *d_logits_batch[2]{}; // [MAX_VERIFY_BATCH * vocab_per_shard]
+    __half *d_logits_batch[2]{};
+    float *d_topk_pvals[2]{}, *d_topk_vals[2]{};
+    int *d_topk_pids[2]{}, *d_topk_ids[2]{}; // [MAX_VERIFY_BATCH * vocab_per_shard]
     std::vector<__half> h_logits_batch; // host: [MAX_VERIFY_BATCH * VOCAB_SIZE]
 
     void load_shard(const std::string& path, int gpu_id) {
@@ -183,6 +187,10 @@ public:
             GLIM_HIP_CHECK(hipMalloc(&d_ffn_part_batch[d], MAX_VERIFY_BATCH * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_ffn_sum_batch[d], MAX_VERIFY_BATCH * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_logits_batch[d], MAX_VERIFY_BATCH * vocab_per_shard * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_topk_pvals[d], MAX_VERIFY_BATCH * 32 * 16 * sizeof(float)));
+            GLIM_HIP_CHECK(hipMalloc(&d_topk_pids[d], MAX_VERIFY_BATCH * 32 * 16 * sizeof(int)));
+            GLIM_HIP_CHECK(hipMalloc(&d_topk_vals[d], MAX_VERIFY_BATCH * 16 * sizeof(float)));
+            GLIM_HIP_CHECK(hipMalloc(&d_topk_ids[d], MAX_VERIFY_BATCH * 16 * sizeof(int)));
         }
         h_hidden_snap.resize(MAX_VERIFY_BATCH * NUM_TARGET_LAYERS * HIDDEN_SIZE);
         h_logits_batch.resize(MAX_VERIFY_BATCH * VOCAB_SIZE);
@@ -321,6 +329,48 @@ public:
         GLIM_HIP_CHECK(hipSetDevice(owner));
         GLIM_HIP_CHECK(hipMemcpy(out.data(), shards[owner].token_embd + static_cast<size_t>(local_tok) * HIDDEN_SIZE,
                                  HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToHost));
+    }
+
+    void compute_batch_topk16_from_hidden(const __half* h_host, int count,
+                                          std::vector<std::vector<int>>& out_ids,
+                                          std::vector<std::vector<float>>& out_vals) {
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            GLIM_HIP_CHECK(hipMemcpyAsync(d_x_batch[d], h_host, static_cast<size_t>(count) * HIDDEN_SIZE * sizeof(__half),
+                                          hipMemcpyHostToDevice, streams[d]));
+            hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((vocab_per_shard + 3) / 4), dim3(256), 0, streams[d],
+                               shards[d].output_head, d_x_batch[d], d_logits_batch[d],
+                               vocab_per_shard, HIDDEN_SIZE, count);
+            hipLaunchKernelGGL(apply_logit_scale_softcap_kernel,
+                               dim3((count * vocab_per_shard + 255) / 256), dim3(256), 0, streams[d],
+                               d_logits_batch[d], count * vocab_per_shard, LOGIT_SCALE, LOGIT_SOFTCAP);
+            hipLaunchKernelGGL(dflash_shard_topk16_stage1_kernel, dim3(32, count), dim3(256), 0, streams[d],
+                               d_logits_batch[d], d_topk_pvals[d], d_topk_pids[d], vocab_per_shard, d * vocab_per_shard);
+            hipLaunchKernelGGL(dflash_shard_topk16_stage2_kernel, dim3(1, count), dim3(256), 0, streams[d],
+                               d_topk_pvals[d], d_topk_pids[d], d_topk_vals[d], d_topk_ids[d], 32 * 16);
+        }
+
+        float h_vals[2][MAX_VERIFY_BATCH * 16];
+        int h_ids[2][MAX_VERIFY_BATCH * 16];
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            GLIM_HIP_CHECK(hipStreamSynchronize(streams[d]));
+            GLIM_HIP_CHECK(hipMemcpy(h_vals[d], d_topk_vals[d], count * 16 * sizeof(float), hipMemcpyDeviceToHost));
+            GLIM_HIP_CHECK(hipMemcpy(h_ids[d], d_topk_ids[d], count * 16 * sizeof(int), hipMemcpyDeviceToHost));
+        }
+
+        for (int b = 1; b < count; ++b) {
+            int i0 = 0, i1 = 0;
+            for (int k = 0; k < 16; ++k) {
+                float v0 = h_vals[0][b * 16 + i0];
+                float v1 = h_vals[1][b * 16 + i1];
+                if (v0 >= v1) {
+                    out_vals[b][k] = v0; out_ids[b][k] = h_ids[0][b * 16 + i0]; i0++;
+                } else {
+                    out_vals[b][k] = v1; out_ids[b][k] = h_ids[1][b * 16 + i1]; i1++;
+                }
+            }
+        }
     }
 
     void compute_batch_logits_from_hidden(const __half* h_host, int count, std::vector<__half>& out_logits) {

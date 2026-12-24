@@ -222,4 +222,127 @@ __global__ void dflash_topk_unary_kernel(
     }
 }
 
+
+// ============================================================================
+// Двухэтапный параллельный GPU Top-16 по шарду словаря (101024 токена)
+// ============================================================================
+__global__ void dflash_shard_topk16_stage1_kernel(
+    const __half* __restrict__ logits,
+    float* __restrict__ partial_vals,
+    int* __restrict__ partial_ids,
+    int shard_vocab, int shard_offset
+) {
+    int b = blockIdx.y;
+    int chunk = blockIdx.x;
+    int num_chunks = gridDim.x;
+    int tid = threadIdx.x;
+
+    const __half* row = logits + static_cast<size_t>(b) * shard_vocab;
+    int chunk_size = (shard_vocab + num_chunks - 1) / num_chunks;
+    int start = chunk * chunk_size;
+    int end = min(shard_vocab, start + chunk_size);
+
+    float l_val[16];
+    int l_id[16];
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) { l_val[k] = -1e30f; l_id[k] = shard_offset; }
+
+    for (int idx = start + tid; idx < end; idx += blockDim.x) {
+        float v = __half2float(row[idx]);
+        if (v > l_val[15]) {
+            int pos = 15;
+            while (pos > 0 && v > l_val[pos - 1]) {
+                l_val[pos] = l_val[pos - 1];
+                l_id[pos] = l_id[pos - 1];
+                pos--;
+            }
+            l_val[pos] = v;
+            l_id[pos] = shard_offset + idx;
+        }
+    }
+
+    __shared__ float s_val[256 * 16];
+    __shared__ int s_id[256 * 16];
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        s_val[tid * 16 + k] = l_val[k];
+        s_id[tid * 16 + k] = l_id[k];
+    }
+    __syncthreads();
+
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            float m_val[16];
+            int m_id[16];
+            int i = 0, j = 0;
+            for (int k = 0; k < 16; ++k) {
+                float va = s_val[tid * 16 + i];
+                float vb = s_val[(tid + stride) * 16 + j];
+                if (va >= vb) {
+                    m_val[k] = va; m_id[k] = s_id[tid * 16 + i]; i++;
+                } else {
+                    m_val[k] = vb; m_id[k] = s_id[(tid + stride) * 16 + j]; j++;
+                }
+            }
+            for (int k = 0; k < 16; ++k) {
+                s_val[tid * 16 + k] = m_val[k];
+                s_id[tid * 16 + k] = m_id[k];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid < 16) {
+        size_t out_off = (static_cast<size_t>(b) * num_chunks + chunk) * 16 + tid;
+        partial_vals[out_off] = s_val[tid];
+        partial_ids[out_off] = s_id[tid];
+    }
+}
+
+__global__ void dflash_shard_topk16_stage2_kernel(
+    const float* __restrict__ partial_vals,
+    const int* __restrict__ partial_ids,
+    float* __restrict__ out_vals,
+    int* __restrict__ out_ids,
+    int total_cands
+) {
+    int b = blockIdx.y;
+    int tid = threadIdx.x;
+    const float* p_val = partial_vals + static_cast<size_t>(b) * total_cands;
+    const int* p_id = partial_ids + static_cast<size_t>(b) * total_cands;
+
+    __shared__ float s_val[512];
+    __shared__ int s_id[512];
+    if (tid < total_cands) {
+        s_val[tid] = p_val[tid];
+        s_id[tid] = p_id[tid];
+    } else {
+        s_val[tid] = -1e30f;
+        s_id[tid] = 0;
+    }
+    if (tid + 256 < total_cands) {
+        s_val[tid + 256] = p_val[tid + 256];
+        s_id[tid + 256] = p_id[tid + 256];
+    } else {
+        s_val[tid + 256] = -1e30f;
+        s_id[tid + 256] = 0;
+    }
+    __syncthreads();
+
+    // Выбираем Top-16 из 512 элементов параллельной редукцией по 16 шагам
+    if (tid == 0) {
+        for (int k = 0; k < 16; ++k) {
+            int best_idx = k;
+            float best_v = s_val[k];
+            for (int j = k + 1; j < total_cands; ++j) {
+                if (s_val[j] > best_v) { best_v = s_val[j]; best_idx = j; }
+            }
+            float tv = s_val[k]; s_val[k] = s_val[best_idx]; s_val[best_idx] = tv;
+            int ti = s_id[k]; s_id[k] = s_id[best_idx]; s_id[best_idx] = ti;
+            out_vals[static_cast<size_t>(b) * 16 + k] = s_val[k];
+            out_ids[static_cast<size_t>(b) * 16 + k] = s_id[k];
+        }
+    }
+}
+
 } // namespace glimmer
