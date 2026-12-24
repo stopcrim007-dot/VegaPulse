@@ -142,4 +142,86 @@ __global__ void dflash_f16_gemv_kernel(
     if (lane == 0) y[row] = __float2half(acc);
 }
 
+// Dynamic grouped short-conv (k=2, groups=16) для DFlash2.
+// out[t, c] = sum_{tap=0..1} (base[c, tap, side] + dyn[t, group(c), tap, side]) * x[t - tap, c]
+// где group(c) = c / 16, x[-1] = 0 (left padding).
+__global__ void dflash_dyn_conv_f16_kernel(
+    const __half* __restrict__ x,           // [block_size, dim]
+    const __half* __restrict__ prev_tok,    // [dim] (опционально, для t=0)
+    const float* __restrict__ base,         // [2, dim*2] (side0 | side1), внутри [dim, 2]
+    const __half* __restrict__ dyn,         // [block_size, 1664] = [block_size, groups*kernel*2]
+    __half* __restrict__ out,               // [block_size, dim]
+    int dim, int block_size, int side, int use_prev
+) {
+    int t = blockIdx.x;
+    int c = blockIdx.y * blockDim.x + threadIdx.x;
+    if (t >= block_size || c >= dim) return;
+
+    int group = c / 16;  // conv_group_size = 16
+    float result = 0.0f;
+
+    // Tap 0 (текущий токен)
+    float x_cur = __half2float(x[t * dim + c]);
+    int base_off = side * dim * 2 + c * 2 + 0;  // base[side, c, tap=0]
+    int dyn_off = t * 1664 + (group * 2 + 0) * 2 + side;  // dyn[t, group, tap=0, side]
+    float w0 = base[base_off] + __half2float(dyn[dyn_off]);
+    result += w0 * x_cur;
+
+    // Tap 1 (предыдущий токен)
+    if (t > 0) {
+        float x_prev = __half2float(x[(t - 1) * dim + c]);
+        int base_off1 = side * dim * 2 + c * 2 + 1;  // base[side, c, tap=1]
+        int dyn_off1 = t * 1664 + (group * 2 + 1) * 2 + side;  // dyn[t, group, tap=1, side]
+        float w1 = base[base_off1] + __half2float(dyn[dyn_off1]);
+        result += w1 * x_prev;
+    } else if (use_prev && prev_tok) {
+        // Для t=0 можно использовать prev_tok (опционально)
+        float x_prev = __half2float(prev_tok[c]);
+        int base_off1 = side * dim * 2 + c * 2 + 1;
+        int dyn_off1 = t * 1664 + (group * 2 + 1) * 2 + side;
+        float w1 = base[base_off1] + __half2float(dyn[dyn_off1]);
+        result += w1 * x_prev;
+    }
+
+    out[t * dim + c] = __float2half(result);
+}
+
+// RoPE для одного заголовка (позиция pos, theta)
+__global__ void dflash_rope_kernel(__half* __restrict__ vec, int pos, float theta) {
+    int head = blockIdx.x;
+    int lane = threadIdx.x;
+    if (lane >= 64) return;  // 64 пары (128 элементов)
+
+    int i0 = lane * 2, i1 = i0 + 1;
+    float v0 = __half2float(vec[head * 128 + i0]);
+    float v1 = __half2float(vec[head * 128 + i1]);
+
+    float angle = static_cast<float>(pos) / powf(theta, static_cast<float>(lane) / 64.0f);
+    float cos_a = cosf(angle), sin_a = sinf(angle);
+
+    vec[head * 128 + i0] = __float2half(v0 * cos_a - v1 * sin_a);
+    vec[head * 128 + i1] = __float2half(v1 * cos_a + v0 * sin_a);
+}
+
+// Top-k из unary logits (упрощённая версия для selector)
+// logits [vocab_size] -> top_k indices и values
+__global__ void dflash_topk_unary_kernel(
+    const __half* __restrict__ logits, int* __restrict__ indices,
+    float* __restrict__ values, int vocab_size, int top_k
+) {
+    // Упрощённая версия: просто argmax (для теста)
+    // Voll implementation: partial sort или heap
+    int tid = threadIdx.x;
+    if (tid == 0) {
+        int best_id = 0;
+        float best_val = -1e30f;
+        for (int v = 0; v < vocab_size; ++v) {
+            float val = __half2float(logits[v]);
+            if (val > best_val) { best_val = val; best_id = v; }
+        }
+        indices[0] = best_id;
+        values[0] = best_val;
+    }
+}
+
 } // namespace glimmer

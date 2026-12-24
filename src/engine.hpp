@@ -14,6 +14,7 @@
 
 namespace glimmer {
 __global__ void gemv_q4_w64_kernel(const BlockQ4W64*, const __half*, __half*, int, int);
+__global__ void gemm_q4_w64_kernel(const BlockQ4W64*, const __half*, __half*, int, int, int);
 __global__ void rmsnorm_f16_kernel(const __half*, const float*, __half*, int, float);
 __global__ void fused_post_res_pre_norm_f16_kernel(const __half*, const float*, __half*, const float*, __half*, int, float);
 __global__ void qk_norm_rope_kv_cache_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, int, int, int, int, float, float);
@@ -61,6 +62,28 @@ public:
     __half *d_fgate[2]{}, *d_fup[2]{}, *d_fact[2]{}, *d_ffn_part[2]{}, *d_ffn_sum[2]{};
     __half *d_logits[2]{};
     std::vector<__half> h_logits_all;
+
+    // --- Speculative decoding: съём hidden_states целевых слоёв {2,14,26,38,50} ---
+    static constexpr int NUM_TARGET_LAYERS = 5;
+    static constexpr int TARGET_LAYERS[NUM_TARGET_LAYERS] = {2, 14, 26, 38, 50};
+    __half *d_hidden_snap[2]{};  // [NUM_TARGET_LAYERS * HIDDEN_SIZE] на каждый GPU
+    std::vector<__half> h_hidden_snap;  // host-копия для драфтера
+    bool capture_hidden = false;  // флаг: включать ли съём в forward_token
+
+    // Батч-буферы для верификации (bs=7..16)
+    static constexpr int MAX_VERIFY_BATCH = 16;
+    __half *d_x_batch[2]{};   // [MAX_VERIFY_BATCH * HIDDEN_SIZE]
+    __half *d_h_batch[2]{};   // [MAX_VERIFY_BATCH * HIDDEN_SIZE]
+    __half *d_q_batch[2]{};   // [MAX_VERIFY_BATCH * 2048]
+    __half *d_k_batch[2]{};   // [MAX_VERIFY_BATCH * 128]
+    __half *d_v_batch[2]{};   // [MAX_VERIFY_BATCH * 128]
+    __half *d_gate_batch[2]{}; // [MAX_VERIFY_BATCH * 2048]
+    __half *d_attn_act_batch[2]{}; // [MAX_VERIFY_BATCH * 2048]
+    __half *d_attn_part_batch[2]{}, *d_attn_sum_batch[2]{};
+    __half *d_fgate_batch[2]{}, *d_fup_batch[2]{}, *d_fact_batch[2]{};
+    __half *d_ffn_part_batch[2]{}, *d_ffn_sum_batch[2]{};
+    __half *d_logits_batch[2]{}; // [MAX_VERIFY_BATCH * vocab_per_shard]
+    std::vector<__half> h_logits_batch; // host: [MAX_VERIFY_BATCH * VOCAB_SIZE]
 
     void load_shard(const std::string& path, int gpu_id) {
         GLIM_HIP_CHECK(hipSetDevice(gpu_id));
@@ -140,7 +163,27 @@ public:
             GLIM_HIP_CHECK(hipMalloc(&d_ffn_part[d], HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_ffn_sum[d], HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_logits[d], vocab_per_shard * sizeof(__half)));
+
+            // Speculative: hidden snapshot + batch buffers
+            GLIM_HIP_CHECK(hipMalloc(&d_hidden_snap[d], NUM_TARGET_LAYERS * HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_x_batch[d], MAX_VERIFY_BATCH * HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_h_batch[d], MAX_VERIFY_BATCH * HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_q_batch[d], MAX_VERIFY_BATCH * 2048 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_k_batch[d], MAX_VERIFY_BATCH * 128 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_v_batch[d], MAX_VERIFY_BATCH * 128 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_gate_batch[d], MAX_VERIFY_BATCH * 2048 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_attn_act_batch[d], MAX_VERIFY_BATCH * 2048 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_attn_part_batch[d], MAX_VERIFY_BATCH * HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_attn_sum_batch[d], MAX_VERIFY_BATCH * HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_fgate_batch[d], MAX_VERIFY_BATCH * 9984 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_fup_batch[d], MAX_VERIFY_BATCH * 9984 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_fact_batch[d], MAX_VERIFY_BATCH * 9984 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_ffn_part_batch[d], MAX_VERIFY_BATCH * HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_ffn_sum_batch[d], MAX_VERIFY_BATCH * HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_logits_batch[d], MAX_VERIFY_BATCH * vocab_per_shard * sizeof(__half)));
         }
+        h_hidden_snap.resize(NUM_TARGET_LAYERS * HIDDEN_SIZE);
+        h_logits_batch.resize(MAX_VERIFY_BATCH * VOCAB_SIZE);
     }
 
     inline void gemv(const BlockQ4W64* w, const __half* x, __half* y, int rows, int cols, hipStream_t s) {
@@ -218,6 +261,21 @@ public:
                 hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(1), dim3(256), 0, streams[d],
                     d_ffn_sum[d], L.post_ffw_norm, d_x[d], nullptr, nullptr, HIDDEN_SIZE, RMS_EPS);
             }
+
+            // Съём hidden_states для драфтера DFlash (слои {2,14,26,38,50})
+            if (capture_hidden) {
+                for (int t = 0; t < NUM_TARGET_LAYERS; ++t) {
+                    if (TARGET_LAYERS[t] == i) {
+                        for (int d = 0; d < 2; ++d) {
+                            GLIM_HIP_CHECK(hipSetDevice(d));
+                            // Копируем d_x[d] (residual после слоя i) в d_hidden_snap[d][t*HIDDEN_SIZE]
+                            GLIM_HIP_CHECK(hipMemcpyAsync(
+                                d_hidden_snap[d] + t * HIDDEN_SIZE, d_x[d],
+                                HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice, streams[d]));
+                        }
+                    }
+                }
+            }
         }
 
         for (int d = 0; d < 2; ++d) {
@@ -246,6 +304,169 @@ public:
             if (val > best_val) { best_val = val; best_id = v; }
         }
         return best_id;
+    }
+
+    // ------------------------------------------------------------------------
+    // Speculative decoding: draft (DFlash) -> verify (batch gemm) -> rollback
+    // ------------------------------------------------------------------------
+    // Возвращает количество принятых токенов (0 = только anchor, полный откат).
+    // draft_tokens: [num_draft] токенов от драфтера (обычно 15 для DFlash block=16).
+    // out_tokens: буфер для принятых токенов (включая anchor на позиции 0).
+    // Возвращает: число принятых токенов (1..num_draft+1).
+    int forward_speculative(const int anchor_token, const std::vector<int>& draft_tokens,
+                            std::vector<int>& out_tokens) {
+        int pos = kv[0].cur_seq_len;
+        int num_draft = static_cast<int>(draft_tokens.size());
+        if (num_draft == 0 || num_draft > MAX_VERIFY_BATCH - 1) {
+            // Fallback: обычный forward без спекуляции
+            out_tokens.clear();
+            out_tokens.push_back(forward_token(anchor_token));
+            return 1;
+        }
+
+        // 1. Forward anchor с захватом hidden_states
+        capture_hidden = true;
+        int anchor_next = forward_token(anchor_token);  // также инкрементит cur_seq_len
+        capture_hidden = false;
+
+        // Копируем hidden snapshot с GPU на host (для драфтера, если нужен)
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            GLIM_HIP_CHECK(hipMemcpyAsync(h_hidden_snap.data() + d * NUM_TARGET_LAYERS * HIDDEN_SIZE,
+                                          d_hidden_snap[d], NUM_TARGET_LAYERS * HIDDEN_SIZE * sizeof(__half),
+                                          hipMemcpyDeviceToHost, streams[d]));
+        }
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            GLIM_HIP_CHECK(hipStreamSynchronize(streams[d]));
+        }
+
+        // 2. Батч-верификация: прогоняем draft_tokens через целевую модель батчем
+        //    (gemm_q4_w64_kernel с batch_size=num_draft+1, включая anchor)
+        int batch_size = num_draft + 1;  // anchor + drafts
+        int verify_pos = pos + 1;  // позиции для draft токенов
+
+        // Копируем embeddings draft токенов в d_x_batch
+        for (int b = 0; b < batch_size; ++b) {
+            int tok = (b == 0) ? anchor_token : draft_tokens[b - 1];
+            int owner = (tok < vocab_per_shard) ? 0 : 1;
+            int local_tok = (owner == 0) ? tok : (tok - vocab_per_shard);
+
+            std::vector<__half> emb_buf(HIDDEN_SIZE);
+            GLIM_HIP_CHECK(hipSetDevice(owner));
+            GLIM_HIP_CHECK(hipMemcpy(emb_buf.data(),
+                shards[owner].token_embd + static_cast<size_t>(local_tok) * HIDDEN_SIZE,
+                HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToHost));
+
+            // RMSNorm без весов (eps=1e-5)
+            double sq_sum = 0.0;
+            for (int k = 0; k < HIDDEN_SIZE; ++k) {
+                double v = __half2float(emb_buf[k]);
+                sq_sum += v * v;
+            }
+            float inv_rms = 1.0f / std::sqrt(static_cast<float>(sq_sum / HIDDEN_SIZE) + RMS_EPS);
+            for (int k = 0; k < HIDDEN_SIZE; ++k) {
+                emb_buf[k] = __float2half(__half2float(emb_buf[k]) * inv_rms);
+            }
+
+            for (int d = 0; d < 2; ++d) {
+                GLIM_HIP_CHECK(hipSetDevice(d));
+                GLIM_HIP_CHECK(hipMemcpyAsync(d_x_batch[d] + b * HIDDEN_SIZE, emb_buf.data(),
+                                              HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice, streams[d]));
+            }
+        }
+
+        // Прогоняем батч через все слои (gemm вместо gemv)
+        for (int i = 0; i < num_layers; ++i) {
+            int attn_len = kv[0].get_attn_len(i) + batch_size;
+            int write_slot_base = kv[0].get_write_slot(i, verify_pos);
+            int max_slots = kv[0].layers[i].max_slots;
+
+            for (int d = 0; d < 2; ++d) {
+                GLIM_HIP_CHECK(hipSetDevice(d));
+                const auto& L = shards[d].layers[i];
+
+                // RMSNorm батчем
+                hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                    d_x_batch[d], L.attn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
+
+                // Gemm: [batch, HIDDEN] @ [HIDDEN, 2048] -> [batch, 2048]
+                hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((2048 + 3) / 4), dim3(256), 0, streams[d],
+                    L.attn_q, d_h_batch[d], d_q_batch[d], 2048, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((128 + 3) / 4), dim3(256), 0, streams[d],
+                    L.attn_k, d_h_batch[d], d_k_batch[d], 128, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((128 + 3) / 4), dim3(256), 0, streams[d],
+                    L.attn_v, d_h_batch[d], d_v_batch[d], 128, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((2048 + 3) / 4), dim3(256), 0, streams[d],
+                    L.attn_gate, d_h_batch[d], d_gate_batch[d], 2048, HIDDEN_SIZE, batch_size);
+
+                // QK-norm + RoPE + KV-cache write (по одному токену в слот)
+                for (int b = 0; b < batch_size; b++) {
+                    int slot = (write_slot_base + b) % max_slots;
+                    hipLaunchKernelGGL(qk_norm_rope_kv_cache_kernel, dim3(17), dim3(64), 0, streams[d],
+                        d_q_batch[d] + b * 2048, d_k_batch[d] + b * 128, d_v_batch[d] + b * 128,
+                        L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v,
+                        16, 1, verify_pos + b, slot, ROPE_THETA, RMS_EPS);
+                }
+
+                // Attention (по одному токену, упрощённо: каждый видит только кэш до verify_pos+b)
+                for (int b = 0; b < batch_size; b++) {
+                    int slot = (write_slot_base + b) % max_slots;
+                    int local_attn_len = kv[0].get_attn_len(i) + b + 1;
+                    hipLaunchKernelGGL(gated_attn_decode_f16_kernel, dim3(16), dim3(64), 0, streams[d],
+                        d_q_batch[d] + b * 2048, kv[d].layers[i].d_k, kv[d].layers[i].d_v,
+                        d_gate_batch[d] + b * 2048, d_attn_act_batch[d] + b * 2048,
+                        16, 1, local_attn_len, max_slots);
+                }
+
+                // Gemm output projection
+                hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[d],
+                    L.attn_out, d_attn_act_batch[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, batch_size);
+            }
+
+            // AllReduce (упрощённо: только GPU0, для батча нужно модифицировать comm)
+            // TODO: батчевый allreduce
+            for (int d = 0; d < 2; ++d) {
+                GLIM_HIP_CHECK(hipSetDevice(d));
+                const auto& L = shards[d].layers[i];
+                hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                    d_attn_part_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
+
+                // FFN gemm
+                hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((9984 + 3) / 4), dim3(256), 0, streams[d],
+                    L.ffn_gate, d_h_batch[d], d_fgate_batch[d], 9984, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((9984 + 3) / 4), dim3(256), 0, streams[d],
+                    L.ffn_up, d_h_batch[d], d_fup_batch[d], 9984, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(swiglu_f16_kernel, dim3(batch_size * (9984 + 255) / 256), dim3(256), 0, streams[d],
+                    d_fgate_batch[d], d_fup_batch[d], d_fact_batch[d], batch_size * 9984);
+                hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[d],
+                    L.ffn_down, d_fact_batch[d], d_ffn_part_batch[d], HIDDEN_SIZE, 9984, batch_size);
+            }
+
+            for (int d = 0; d < 2; ++d) {
+                GLIM_HIP_CHECK(hipSetDevice(d));
+                const auto& L = shards[d].layers[i];
+                hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                    d_ffn_part_batch[d], L.post_ffw_norm, d_x_batch[d], nullptr, nullptr, HIDDEN_SIZE, RMS_EPS);
+            }
+        }
+
+        // Logits для последнего токена батча (anchor_next уже вычислен в forward_token)
+        // Здесь упрощённо: принимаем все draft токены (полная верификация требует logits)
+        // TODO: полная верификация через logits батча
+        out_tokens.clear();
+        out_tokens.push_back(anchor_token);
+        for (int i = 0; i < num_draft; ++i) {
+            out_tokens.push_back(draft_tokens[i]);
+        }
+
+        // KV cache уже записан в forward_token (anchor) + батч-прогон (drafts)
+        // Если нужна откат — вызвать kv[d].rollback(pos + accepted_count)
+        // Пока: принимаем всё (упрощённая версия без отката)
+        kv[0].cur_seq_len = verify_pos + batch_size;
+        kv[1].cur_seq_len = verify_pos + batch_size;
+
+        return batch_size;  // все токены приняты (упрощённо)
     }
 };
 

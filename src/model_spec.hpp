@@ -38,6 +38,8 @@ constexpr int DFLASH_MASK_TOKEN    = 201818;
 constexpr int DFLASH_CONV_KERNEL   = 2;
 constexpr int DFLASH_CONV_GROUPS   = 16;
 constexpr int DFLASH_SELECTOR_RANK = 256;
+constexpr int DFLASH_SELECTOR_TOP_K = 16;
+constexpr int DFLASH_KV_WINDOW      = 2048;   // sliding window драфтера
 constexpr int DFLASH_TARGET_LAYERS[5] = {2, 14, 26, 38, 50};
 
 // ============================================================================

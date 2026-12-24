@@ -35,13 +35,20 @@ __global__ void gemv_q4_w64_kernel(
 
         int col0 = (b << 6) + byte_off;
         int col1 = col0 + 32;
+        // Векторное half2-чтение входного вектора x (4 подряд идущих half на группу).
+        float2 xa = __half22float2(*reinterpret_cast<const __half2*>(x + col0));
+        float2 xb = __half22float2(*reinterpret_cast<const __half2*>(x + col0 + 2));
+        float2 xc = __half22float2(*reinterpret_cast<const __half2*>(x + col1));
+        float2 xd = __half22float2(*reinterpret_cast<const __half2*>(x + col1 + 2));
+        const float xlo[4] = {xa.x, xa.y, xb.x, xb.y};
+        const float xhi[4] = {xc.x, xc.y, xd.x, xd.y};
         float s = 0.0f;
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             uint8_t byte_v = (packed >> (k * 8)) & 0xFF;
             float w_lo = static_cast<float>((byte_v & 0x0F) - 8);
             float w_hi = static_cast<float>(((byte_v >> 4) & 0x0F) - 8);
-            s += w_lo * __half2float(x[col0 + k]) + w_hi * __half2float(x[col1 + k]);
+            s += w_lo * xlo[k] + w_hi * xhi[k];
         }
         acc += d * s;
     }
@@ -54,13 +61,20 @@ __global__ void gemv_q4_w64_kernel(
 
         int col0 = (b << 6) + byte_off;
         int col1 = col0 + 32;
+        // Векторное half2-чтение входного вектора x (4 подряд идущих half на группу).
+        float2 xa = __half22float2(*reinterpret_cast<const __half2*>(x + col0));
+        float2 xb = __half22float2(*reinterpret_cast<const __half2*>(x + col0 + 2));
+        float2 xc = __half22float2(*reinterpret_cast<const __half2*>(x + col1));
+        float2 xd = __half22float2(*reinterpret_cast<const __half2*>(x + col1 + 2));
+        const float xlo[4] = {xa.x, xa.y, xb.x, xb.y};
+        const float xhi[4] = {xc.x, xc.y, xd.x, xd.y};
         float s = 0.0f;
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             uint8_t byte_v = (packed >> (k * 8)) & 0xFF;
             float w_lo = static_cast<float>((byte_v & 0x0F) - 8);
             float w_hi = static_cast<float>(((byte_v >> 4) & 0x0F) - 8);
-            s += w_lo * __half2float(x[col0 + k]) + w_hi * __half2float(x[col1 + k]);
+            s += w_lo * xlo[k] + w_hi * xhi[k];
         }
         acc += d * s;
     }

@@ -8,6 +8,8 @@
 #include <fstream>
 #include <chrono>
 #include "engine.hpp"
+#include "server.hpp"
+#include "tokenizer.hpp"
 
 struct Vocab {
     uint32_t vocab_size = 0;
@@ -89,16 +91,94 @@ int main(int argc, char** argv) {
     std::string prompt_path = "";
     int gen_tokens = 128;
     int ctx_len = 32768;
+    int port = 0;  // 0 = CLI mode, >0 = server mode
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--weights") == 0 && i + 1 < argc) weights_dir = argv[++i];
         else if (std::strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt_path = argv[++i];
         else if (std::strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) gen_tokens = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx_len = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = std::atoi(argv[++i]);
     }
 
     Vocab vocab;
     vocab.load(weights_dir + "/vocab.bin");
+
+    glimmer::GlimmerEngine engine;
+    engine.init(weights_dir, ctx_len);
+
+    // === Server mode ===
+    if (port > 0) {
+        glimmer::GlimmerTokenizer tokenizer;
+        if (!tokenizer.load(weights_dir + "/vocab.bin", weights_dir + "/merges.bin")) {
+            fprintf(stderr, "[server] Failed to load tokenizer\n");
+            return 1;
+        }
+
+        glimmer::HttpServer server;
+
+        // GET /health
+        server.route("GET", "/health", [](const glimmer::HttpRequest&) {
+            glimmer::HttpResponse resp;
+            resp.body = R"({"status": "ok"})";
+            return resp;
+        });
+
+        // GET /v1/models
+        server.route("GET", "/v1/models", [](const glimmer::HttpRequest&) {
+            glimmer::HttpResponse resp;
+            resp.body = R"({"object": "list", "data": [{"id": "muse-glimmer-30b", "object": "model"}]})";
+            return resp;
+        });
+
+        // POST /v1/chat/completions
+        server.route("POST", "/v1/chat/completions",
+            [&engine, &tokenizer, &vocab](const glimmer::HttpRequest& req) {
+                // Упрощённый парсинг JSON (только message.content и stream)
+                bool stream = req.body.find("\"stream\": true") != std::string::npos
+                           || req.body.find("\"stream\":true") != std::string::npos;
+                std::string user_msg;
+                size_t content_pos = req.body.find("\"content\":");
+                if (content_pos != std::string::npos) {
+                    size_t quote_start = req.body.find('"', content_pos + 10);
+                    size_t quote_end = req.body.find('"', quote_start + 1);
+                    if (quote_start != std::string::npos && quote_end != std::string::npos) {
+                        user_msg = req.body.substr(quote_start + 1, quote_end - quote_start - 1);
+                    }
+                }
+
+                // Токенизация промпта
+                std::vector<int> prompt_ids = tokenizer.encode(user_msg, true);
+
+                // Prefill
+                int next_tok = static_cast<int>(vocab.bos_id);
+                for (int pid : prompt_ids) {
+                    next_tok = engine.forward_token(pid);
+                }
+
+                // Генерация (упрощённо: без speculation, без streaming SSE)
+                std::string generated;
+                for (int i = 0; i < 128; ++i) {
+                    generated += vocab.decode_token(next_tok);
+                    if (static_cast<uint32_t>(next_tok) == vocab.eos_id || next_tok == 200008) break;
+                    next_tok = engine.forward_token(next_tok);
+                }
+
+                glimmer::HttpResponse resp;
+                resp.body = R"({"id": "chatcmpl-123", "object": "chat.completion",)"
+                            R"("choices": [{"index": 0, "message": {"role": "assistant", "content": ")"
+                            + generated + R"(", "finish_reason": "stop"}],)"
+                            R"("usage": {"prompt_tokens": )" + std::to_string(prompt_ids.size()) +
+                            R"(, "completion_tokens": 128, "total_tokens": )" +
+                            std::to_string(prompt_ids.size() + 128) + R"(}})";
+                return resp;
+            });
+
+        server.start(port);
+        return 0;
+    }
+
+    // === CLI mode (существующая логика) ===
 
     std::vector<int> prompt_ids = { static_cast<int>(vocab.bos_id) };
     if (!prompt_path.empty()) {
@@ -110,9 +190,6 @@ int main(int argc, char** argv) {
             pf.read(reinterpret_cast<char*>(prompt_ids.data()), cnt * sizeof(int));
         }
     }
-
-    glimmer::GlimmerEngine engine;
-    engine.init(weights_dir, ctx_len);
 
     // 1. Prefill промпта
     int next_tok = static_cast<int>(vocab.bos_id);

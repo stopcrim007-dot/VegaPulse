@@ -11,5 +11,8 @@ set_source_files_properties(src/kernels_wave64.hip src/kernels_dflash.hip PROPER
 add_executable(test_layer0 tests/test_layer0.cpp src/kernels_wave64.hip src/kernels_dflash.hip)
 target_include_directories(test_layer0 PRIVATE src)
 
+add_executable(test_dflash tests/test_dflash.cpp src/kernels_wave64.hip src/kernels_dflash.hip)
+target_include_directories(test_dflash PRIVATE src)
+
 add_executable(glimmer-cli src/main.cpp src/kernels_wave64.hip src/kernels_dflash.hip)
 target_include_directories(glimmer-cli PRIVATE src)
