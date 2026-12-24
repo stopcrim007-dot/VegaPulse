@@ -40,16 +40,21 @@
 * [x] **Этап 3 (сборка на CPU завершена):** Ядра `kernels_wave64.hip`, граф 52 слоев (`engine.hpp`, `main.cpp`) и тесты (`test_layer0`, `glimmer-cli`) скомпилированы. **Ожидает освобождения GPU для прогона `./test_layer0` и `./glimmer-cli`!**
 * [x] **Этап 3.1 (Git commit 9642ad1):** Зафиксированы все 22 файла кодовой базы, весов и тестов в Git. Бинарники `build/test_layer0` (130 КБ) и `build/glimmer-cli` (114 КБ) собраны и готовы к запуску.
 * [x] **Этап 3.2 (живой прогон на 2x MI50 — ПРОВЕРЕНО):**
-  * `test_layer0`: **Cosine Similarity = 1.000000** против NumPy-эталонов.
+  * `test_layer0`: **Cosine Similarity = 1.000000** (Max Abs Err = 0.00000), P50 ≈ **704 µs/слой** (52 слоя ≈ 36.6 мс).
   * `glimmer-cli`: полная 52-слойная модель генерирует осмысленный блок размышлений и чистый код, **24.47 tok/s (40.87 ms/tok)** на `bs=1` (TP=2, Event Host-Mapped AllReduce).
   * Подтвержденные формулы из эталона `llama.cpp-rocm7/src/src/models/muse-glimmer.cpp`:
     1. Входной эмбеддинг проходит `RMSNorm` без весов (`eps = 1e-5`) перед слоем 0.
     2. `RoPE` — попарный (Normal RoPE: пары `2*i, 2*i+1`), `theta = 500000.0`.
-    3. `attn_gate` — `sigmoid(gate) * attn_out` перед `wo`.
+    3. `attn_gate` — `sigmoid(gate) * attn_out` перед `wo` (НЕ SiLU `g·sigmoid(g)`).
     4. `attn_post_norm` и `ffn_post_norm` используют `post_norm_eps = 1e-8f`.
-  * `gemv_q4_w64_kernel` переписан на wave64-схему `sub_blk/sub_lane` (8 подблоков × 4 байта на lane) — текущая рабочая версия.
-* [ ] **Этап 4 (СЛЕДУЮЩИЙ):** Реализация C++ класса `DFlashDrafter` поверх `kernels_dflash.hip`, снятие `hidden_states` со слоев `[2, 14, 26, 38, 50]`, батчевая верификация `bs=7..8` и откат KV-кэша.
-* [ ] **Этап 5:** BPE-токенизатор на вход (кодирование промпта), HTTP-сервер OpenAI API (`/v1/chat/completions`), холодная матрица замеров `16K -> 256K` и публикация на GitHub.
+  * `gemv_q4_w64_kernel` переписан на wave64-схему `sub_blk/sub_lane` (8 подблоков × 4 байта на lane) — **6× быстрее** старой shared-memory версии (704 µs против 4179 µs).
+* [x] **Этап 3.3 (диагноз расхождения cosine=0.79 — РАЗРЕШЕНО 24.12):**
+  * Симптом: после коммита `6baca04` (фикс формул RoPE+gate) `test_layer0` дал cosine=0.791555 против старого `ref_layer0_out.npy`.
+  * Изолирующий эксперимент (новому GEMV вернули старые формулы split-half RoPE + SiLU gate): **cosine=1.000000, max err=0.0078** → новый GEMV битово корректен, расхождение вызвано исключительно двумя правильными формульными фиксами.
+  * Вывод: старый `ref_layer0_out.npy` **устарел** — он кодировал до-фиксовые формулы (SiLU gate + split-half RoPE), противоречащие `muse-glimmer.cpp:44` (`sigmoid(gate)*attn_out`).
+  * Действие: эталон перегенерирован корректным ядром (`GLIM_DUMP_REF` режим в `test_layer0.cpp`, выход детерминирован — два дампа байт-в-байт идентичны). Старый эталон сохранён в `weights_test/ref_layer0_out.npy.pre-fix.bak`. `test_layer0` теперь валидный регрессионный тест (cosine=1.0).
+* [ ] **Этап 4 (ЧАСТИЧНО):** BPE-токенизатор готов (`tokenizer.hpp`, `test_tokenizer` PASS). `DFlashDrafter` (`dflash.hpp`) написан: encode/inject/decode_block/gate работают на GPU (`test_dflash` PASS, encode 1.1ms, inject 0.7ms, decode_block 74ms); selector-lattice walk — пока плейсхолдер. Осталось: съем `hidden_states` со слоев `[2,14,26,38,50]` + `forward_speculative(...)` в `GlimmerEngine`, батчевая верификация `bs=7..8`, откат KV-кэша.
+* [ ] **Этап 5:** HTTP-сервер OpenAI API (`server.hpp` — скелет написан, не подключён к `main.cpp`, нет streaming/chat-логики), холодная матрица замеров `16K -> 256K` и публикация на GitHub.
 
 ---
 **Инструкция для LLM при восстановлении контекста:**

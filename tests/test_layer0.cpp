@@ -62,6 +62,28 @@ std::vector<__half> load_npy_f16(const std::string& path) {
     return data;
 }
 
+// Запись FP16-массива в npy v1.0 (совпадает по формату с ref_layer0_*.npy).
+void dump_npy_f16(const std::string& path, const __half* data, int n) {
+    std::string dict = "{'descr': '<f2', 'fortran_order': False, 'shape': (" + std::to_string(n) + ",), }";
+    size_t header_len = dict.size() + 1;                 // +1 под '\n'
+    size_t region = 10 + header_len;                     // magic+ver+len+header
+    header_len += (64 - (region % 64)) % 64;             // выравнивание data на 64 байта
+    std::string header = dict;
+    header.append(header_len - dict.size() - 1, ' ');
+    header.push_back('\n');
+
+    std::ofstream f(path, std::ios::binary);
+    if (!f) { fprintf(stderr, "Cannot write %s\n", path.c_str()); std::exit(1); }
+    f.write("\x93NUMPY", 6);
+    char ver[2] = {1, 0};
+    f.write(ver, 2);
+    uint16_t hl = static_cast<uint16_t>(header_len);
+    f.write(reinterpret_cast<char*>(&hl), 2);
+    f.write(header.data(), static_cast<std::streamsize>(header_len));
+    f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(n * sizeof(__half)));
+    printf("[test_layer0] Dumped reference -> %s (%d elems)\n", path.c_str(), n);
+}
+
 void launch_gemv(const BlockQ4W64* w, const __half* x, __half* y, int rows, int cols, hipStream_t s) {
     hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((rows + 3) / 4), dim3(256), 0, s, w, x, y, rows, cols);
 }
@@ -169,6 +191,11 @@ int main() {
     std::vector<__half> h_out(HIDDEN_SIZE);
     GLIM_HIP_CHECK(hipSetDevice(0));
     GLIM_HIP_CHECK(hipMemcpy(h_out.data(), d_x[0], HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToHost));
+
+    // Режим перегенерации эталона: GLIM_DUMP_REF=<path> сохраняет выход ядра как новый ref.
+    if (const char* dump_path = std::getenv("GLIM_DUMP_REF")) {
+        dump_npy_f16(dump_path, h_out.data(), HIDDEN_SIZE);
+    }
 
     double dot = 0.0, norm_a = 0.0, norm_b = 0.0, max_err = 0.0;
     for (int i = 0; i < HIDDEN_SIZE; ++i) {
