@@ -80,4 +80,66 @@ __global__ void dflash_selector_vocab_logits_kernel(
     if (lane_id == 0) logits[tok_id] = __float2half(acc);
 }
 
+// ============================================================================
+// Вспомогательные ядра для DFlashDrafter (Этап 4)
+// ============================================================================
+
+// Per-head RMSNorm для Q [n_q_heads*head_dim] и K [n_k_heads*head_dim].
+// Каждая голова нормируется по своим head_dim элементам со своим norm-весом.
+__global__ void dflash_qk_norm_kernel(
+    __half* __restrict__ q, __half* __restrict__ k,
+    const float* __restrict__ q_norm, const float* __restrict__ k_norm,
+    int n_q_heads, int n_k_heads, int head_dim, float eps
+) {
+    int head = blockIdx.x;
+    int lane = threadIdx.x;
+    bool is_q = (head < n_q_heads);
+    __half* ptr = is_q ? q : k;
+    const float* norm = is_q ? q_norm : k_norm;
+    int h = is_q ? head : (head - n_q_heads);
+    int off = h * head_dim;
+
+    // sum of squares по head_dim (wave64 reduction)
+    float acc = 0.0f;
+    for (int i = lane; i < head_dim; i += 64) {
+        float v = __half2float(ptr[off + i]);
+        acc += v * v;
+    }
+    for (int o = 32; o > 0; o >>= 1) acc += __shfl_down(acc, o, 64);
+    float rms = rsqrtf(acc / head_dim + eps);
+    __shared__ float s_rms;
+    if (lane == 0) s_rms = rms;
+    __syncthreads();
+    rms = s_rms;
+
+    for (int i = lane; i < head_dim; i += 64) {
+        float v = __half2float(ptr[off + i]);
+        ptr[off + i] = __float2half(v * rms * norm[i]);
+    }
+}
+
+// out[i] += residual[i]
+__global__ void dflash_residual_add_kernel(__half* __restrict__ out, const __half* __restrict__ residual, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2half(__half2float(out[i]) + __half2float(residual[i]));
+}
+
+// F16 GEMV: y[rows] = W[rows, cols] @ x[cols]  (W хранится row-major, FP16)
+// Используется для selector_hidden [256, 6656].
+__global__ void dflash_f16_gemv_kernel(
+    const __half* __restrict__ w, const __half* __restrict__ x,
+    __half* __restrict__ y, int rows, int cols
+) {
+    int row = blockIdx.x * 4 + (threadIdx.x >> 6);
+    int lane = threadIdx.x & 63;
+    if (row >= rows) return;
+    const __half* wrow = w + static_cast<size_t>(row) * cols;
+    float acc = 0.0f;
+    for (int c = lane; c < cols; c += 64) {
+        acc += __half2float(wrow[c]) * __half2float(x[c]);
+    }
+    for (int o = 32; o > 0; o >>= 1) acc += __shfl_down(acc, o, 64);
+    if (lane == 0) y[row] = __float2half(acc);
+}
+
 } // namespace glimmer
