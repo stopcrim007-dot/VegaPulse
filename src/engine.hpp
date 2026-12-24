@@ -15,6 +15,8 @@
 namespace glimmer {
 __global__ void gemv_q4_w64_kernel(const BlockQ4W64*, const __half*, __half*, int, int);
 __global__ void gemm_q4_w64_kernel(const BlockQ4W64*, const __half*, __half*, int, int, int);
+__global__ void fused_qkvg_q4_w64_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const __half*, __half*, __half*, __half*, __half*, int, int, int, int, int);
+__global__ void fused_gate_up_swiglu_q4_w64_kernel(const BlockQ4W64*, const BlockQ4W64*, const __half*, __half*, int, int, int);
 __global__ void rmsnorm_f16_kernel(const __half*, const float*, __half*, int, float);
 __global__ void fused_post_res_pre_norm_f16_kernel(const __half*, const float*, __half*, const float*, __half*, int, float);
 __global__ void qk_norm_rope_kv_cache_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, int, int, int, int, float, float);
@@ -236,10 +238,8 @@ public:
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 const auto& L = shards[d].layers[i];
                 hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(1), dim3(256), 0, streams[d], d_x[d], L.attn_norm, d_h[d], HIDDEN_SIZE, RMS_EPS);
-                gemv(L.attn_q, d_h[d], d_q[d], 2048, HIDDEN_SIZE, streams[d]);
-                gemv(L.attn_k, d_h[d], d_k[d], 128, HIDDEN_SIZE, streams[d]);
-                gemv(L.attn_v, d_h[d], d_v[d], 128, HIDDEN_SIZE, streams[d]);
-                gemv(L.attn_gate, d_h[d], d_gate[d], 2048, HIDDEN_SIZE, streams[d]);
+                hipLaunchKernelGGL(fused_qkvg_q4_w64_kernel, dim3((4352 + 3) / 4), dim3(256), 0, streams[d],
+                    L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_h[d], d_q[d], d_k[d], d_v[d], d_gate[d], 2048, 128, 2048, HIDDEN_SIZE, 1);
 
                 hipLaunchKernelGGL(qk_norm_rope_kv_cache_kernel, dim3(17), dim3(64), 0, streams[d],
                     d_q[d], d_k[d], d_v[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v,
@@ -260,10 +260,8 @@ public:
                 hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(1), dim3(256), 0, streams[d],
                     d_attn_sum[d], L.post_attn_norm, d_x[d], L.ffn_norm, d_h[d], HIDDEN_SIZE, RMS_EPS);
 
-                gemv(L.ffn_gate, d_h[d], d_fgate[d], 9984, HIDDEN_SIZE, streams[d]);
-                gemv(L.ffn_up, d_h[d], d_fup[d], 9984, HIDDEN_SIZE, streams[d]);
-                hipLaunchKernelGGL(swiglu_f16_kernel, dim3((9984 + 255) / 256), dim3(256), 0, streams[d],
-                    d_fgate[d], d_fup[d], d_fact[d], 9984);
+                hipLaunchKernelGGL(fused_gate_up_swiglu_q4_w64_kernel, dim3((9984 + 3) / 4), dim3(256), 0, streams[d],
+                    L.ffn_gate, L.ffn_up, d_h[d], d_fact[d], 9984, HIDDEN_SIZE, 1);
                 gemv(L.ffn_down, d_fact[d], d_ffn_part[d], HIDDEN_SIZE, 9984, streams[d]);
             }
 
@@ -410,14 +408,8 @@ public:
 
                 hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
                     d_x_batch[d], L.attn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
-                hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((2048 + 3) / 4), dim3(256), 0, streams[d],
-                    L.attn_q, d_h_batch[d], d_q_batch[d], 2048, HIDDEN_SIZE, batch_size);
-                hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((128 + 3) / 4), dim3(256), 0, streams[d],
-                    L.attn_k, d_h_batch[d], d_k_batch[d], 128, HIDDEN_SIZE, batch_size);
-                hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((128 + 3) / 4), dim3(256), 0, streams[d],
-                    L.attn_v, d_h_batch[d], d_v_batch[d], 128, HIDDEN_SIZE, batch_size);
-                hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((2048 + 3) / 4), dim3(256), 0, streams[d],
-                    L.attn_gate, d_h_batch[d], d_gate_batch[d], 2048, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(fused_qkvg_q4_w64_kernel, dim3((4352 + 3) / 4), dim3(256), 0, streams[d],
+                    L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_h_batch[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, batch_size);
 
                 for (int b = 0; b < batch_size; ++b) {
                     int slot = (write_slot_base + b) % max_slots;
@@ -443,12 +435,8 @@ public:
                 const auto& L = shards[d].layers[i];
                 hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
                     d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
-                hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((9984 + 3) / 4), dim3(256), 0, streams[d],
-                    L.ffn_gate, d_h_batch[d], d_fgate_batch[d], 9984, HIDDEN_SIZE, batch_size);
-                hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((9984 + 3) / 4), dim3(256), 0, streams[d],
-                    L.ffn_up, d_h_batch[d], d_fup_batch[d], 9984, HIDDEN_SIZE, batch_size);
-                hipLaunchKernelGGL(swiglu_f16_kernel, dim3((batch_size * 9984 + 255) / 256), dim3(256), 0, streams[d],
-                    d_fgate_batch[d], d_fup_batch[d], d_fact_batch[d], batch_size * 9984);
+                hipLaunchKernelGGL(fused_gate_up_swiglu_q4_w64_kernel, dim3((9984 + 3) / 4), dim3(256), 0, streams[d],
+                    L.ffn_gate, L.ffn_up, d_h_batch[d], d_fact_batch[d], 9984, HIDDEN_SIZE, batch_size);
                 hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[d],
                     L.ffn_down, d_fact_batch[d], d_ffn_part_batch[d], HIDDEN_SIZE, 9984, batch_size);
             }

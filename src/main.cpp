@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
     glimmer::GlimmerEngine engine;
     engine.init(weights_dir, ctx_len);
 
-    // === Server mode ===
+    // === Server mode (OpenAI-compatible JSON + SSE streaming, поддержка --spec) ===
     if (port > 0) {
         glimmer::GlimmerTokenizer tokenizer;
         if (!tokenizer.load(weights_dir + "/vocab.bin", weights_dir + "/merges.bin")) {
@@ -118,64 +118,165 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        glimmer::HttpServer server;
+        glimmer::DFlashDrafter srv_drafter;
+        std::vector<__half> srv_mask_embd;
+        if (use_spec) {
+            srv_drafter.init(0);
+            srv_drafter.load(weights_dir + "/dflash_gpu0.glim");
+            engine.get_raw_token_embd(glimmer::DFLASH_MASK_TOKEN, srv_mask_embd);
+        }
 
-        // GET /health
-        server.route("GET", "/health", [](const glimmer::HttpRequest&) {
-            glimmer::HttpResponse resp;
-            resp.body = R"({"status": "ok"})";
-            return resp;
-        });
+        auto escape_json = [](const std::string& str) {
+            std::string out;
+            out.reserve(str.size() + 8);
+            for (unsigned char c : str) {
+                if (c == '"') out += "\\\"";
+                else if (c == '\\') out += "\\\\";
+                else if (c == '\n') out += "\\n";
+                else if (c == '\r') out += "\\r";
+                else if (c == '\t') out += "\\t";
+                else if (c >= 0x20) out.push_back(static_cast<char>(c));
+            }
+            return out;
+        };
 
-        // GET /v1/models
-        server.route("GET", "/v1/models", [](const glimmer::HttpRequest&) {
-            glimmer::HttpResponse resp;
-            resp.body = R"({"object": "list", "data": [{"id": "muse-glimmer-30b", "object": "model"}]})";
-            return resp;
-        });
-
-        // POST /v1/chat/completions
-        server.route("POST", "/v1/chat/completions",
-            [&engine, &tokenizer, &vocab](const glimmer::HttpRequest& req) {
-                // Упрощённый парсинг JSON (только message.content и stream)
-                bool stream = req.body.find("\"stream\": true") != std::string::npos
-                           || req.body.find("\"stream\":true") != std::string::npos;
-                std::string user_msg;
-                size_t content_pos = req.body.find("\"content\":");
-                if (content_pos != std::string::npos) {
-                    size_t quote_start = req.body.find('"', content_pos + 10);
-                    size_t quote_end = req.body.find('"', quote_start + 1);
-                    if (quote_start != std::string::npos && quote_end != std::string::npos) {
-                        user_msg = req.body.substr(quote_start + 1, quote_end - quote_start - 1);
+        auto parse_req = [](const std::string& body, std::string& user_msg, int& max_toks, bool& is_stream) {
+            is_stream = body.find("\"stream\": true") != std::string::npos ||
+                        body.find("\"stream\":true") != std::string::npos;
+            max_toks = 256;
+            size_t mt = body.find("\"max_tokens\":");
+            if (mt != std::string::npos) {
+                size_t num_s = body.find_first_of("0123456789", mt + 13);
+                if (num_s != std::string::npos) max_toks = std::clamp(std::atoi(body.c_str() + num_s), 1, 4096);
+            }
+            size_t cp = body.rfind("\"content\":");
+            if (cp != std::string::npos) {
+                size_t qs = body.find('"', cp + 10);
+                if (qs != std::string::npos) {
+                    size_t qe = qs + 1;
+                    while (qe < body.size()) {
+                        if (body[qe] == '"' && body[qe - 1] != '\\') break;
+                        qe++;
                     }
+                    user_msg = body.substr(qs + 1, qe - qs - 1);
                 }
+            }
+        };
 
-                // Токенизация промпта
-                std::vector<int> prompt_ids = tokenizer.encode(user_msg, true);
+        auto run_generation = [&](const std::vector<int>& prompt_ids, int max_toks,
+                                  std::function<void(const std::string&)> on_piece) -> int {
+            engine.kv[0].rollback(0);
+            engine.kv[1].rollback(0);
+            if (use_spec) srv_drafter.kv.cur_len = 0;
 
-                // Prefill
-                int next_tok = static_cast<int>(vocab.bos_id);
-                for (int pid : prompt_ids) {
-                    next_tok = engine.forward_token(pid);
+            int next_tok = static_cast<int>(vocab.bos_id);
+            __half enc_buf[glimmer::HIDDEN_SIZE];
+            for (size_t i = 0; i < prompt_ids.size(); ++i) {
+                engine.capture_hidden = use_spec;
+                next_tok = engine.forward_token(prompt_ids[i]);
+                if (use_spec) {
+                    srv_drafter.encode(engine.h_hidden_snap.data(), enc_buf);
+                    srv_drafter.inject(enc_buf, static_cast<int>(i));
                 }
+            }
+            engine.capture_hidden = false;
 
-                // Генерация (упрощённо: без speculation, без streaming SSE)
-                std::string generated;
-                for (int i = 0; i < 128; ++i) {
-                    generated += vocab.decode_token(next_tok);
+            int gen = 0;
+            if (!use_spec) {
+                while (gen < max_toks) {
                     if (static_cast<uint32_t>(next_tok) == vocab.eos_id || next_tok == 200008) break;
+                    on_piece(vocab.decode_token(next_tok));
+                    gen++;
                     next_tok = engine.forward_token(next_tok);
                 }
+            } else {
+                auto lm_cb = [&engine](const __half* h_blk, int cnt, std::vector<__half>& out_l) {
+                    engine.compute_batch_logits_from_hidden(h_blk, cnt, out_l);
+                };
+                std::vector<__half> anchor_embd;
+                std::vector<int> accepted;
+                int cur_tok = next_tok;
 
-                glimmer::HttpResponse resp;
-                resp.body = R"({"id": "chatcmpl-123", "object": "chat.completion",)"
-                            R"("choices": [{"index": 0, "message": {"role": "assistant", "content": ")"
-                            + generated + R"(", "finish_reason": "stop"}],)"
-                            R"("usage": {"prompt_tokens": )" + std::to_string(prompt_ids.size()) +
-                            R"(, "completion_tokens": 128, "total_tokens": )" +
-                            std::to_string(prompt_ids.size() + 128) + R"(}})";
-                return resp;
+                while (gen < max_toks) {
+                    if (static_cast<uint32_t>(cur_tok) == vocab.eos_id || cur_tok == 200008) break;
+                    on_piece(vocab.decode_token(cur_tok));
+                    gen++;
+                    if (gen >= max_toks) break;
+
+                    int inject_pos = engine.kv[0].cur_seq_len;
+                    engine.get_raw_token_embd(cur_tok, anchor_embd);
+                    auto draft = srv_drafter.draft_block(engine.h_hidden_snap.data(), anchor_embd.data(),
+                                                         srv_mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.0f, 3);
+                    int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
+
+                    for (int a = 0; a < n_acc - 1; ++a) {
+                        const __half* snap_a = engine.h_hidden_snap.data() + static_cast<size_t>(a + 1) * 5 * glimmer::HIDDEN_SIZE;
+                        srv_drafter.encode(snap_a, enc_buf);
+                        srv_drafter.inject(enc_buf, inject_pos + 1 + a);
+                    }
+                    if (n_acc > 1) {
+                        const __half* last_snap = engine.h_hidden_snap.data() + static_cast<size_t>(n_acc - 1) * 5 * glimmer::HIDDEN_SIZE;
+                        std::memcpy(engine.h_hidden_snap.data(), last_snap, 5 * glimmer::HIDDEN_SIZE * sizeof(__half));
+                    }
+
+                    for (int a = 0; a < n_acc - 1 && gen < max_toks; ++a) {
+                        if (static_cast<uint32_t>(accepted[a]) == vocab.eos_id || accepted[a] == 200008) {
+                            cur_tok = accepted[a];
+                            break;
+                        }
+                        on_piece(vocab.decode_token(accepted[a]));
+                        gen++;
+                    }
+                    if (static_cast<uint32_t>(cur_tok) == vocab.eos_id || cur_tok == 200008) break;
+                    cur_tok = accepted[n_acc - 1];
+                }
+            }
+            return gen;
+        };
+
+        glimmer::HttpServer server;
+        server.route("GET", "/health", [](const glimmer::HttpRequest&) {
+            glimmer::HttpResponse r; r.body = R"({"status":"ok"})"; return r;
+        });
+        server.route("GET", "/v1/models", [](const glimmer::HttpRequest&) {
+            glimmer::HttpResponse r; r.body = R"({"object":"list","data":[{"id":"muse-glimmer-30b","object":"model"}]})"; return r;
+        });
+
+        server.route_stream("POST", "/v1/chat/completions", [&](const glimmer::HttpRequest& req, int fd) -> bool {
+            std::string user_msg; int max_toks = 256; bool is_stream = false;
+            parse_req(req.body, user_msg, max_toks, is_stream);
+            if (!is_stream) return false;
+
+            std::string formatted = "<|turn|>user\n" + user_msg + "\n<|turn|>model\n<|thought|>\n\n";
+            std::vector<int> prompt_ids = tokenizer.encode(formatted, true);
+            glimmer::HttpServer::begin_sse(fd);
+            run_generation(prompt_ids, max_toks, [&](const std::string& piece) {
+                if (!piece.empty()) {
+                    glimmer::HttpServer::send_sse_chunk(fd,
+                        R"({"id":"chatcmpl-glim","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":")" +
+                        escape_json(piece) + R"("}}]})");
+                }
             });
+            glimmer::HttpServer::send_sse_chunk(fd, R"({"id":"chatcmpl-glim","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})");
+            glimmer::HttpServer::send_all(fd, "data: [DONE]\n\n");
+            return true;
+        });
+
+        server.route("POST", "/v1/chat/completions", [&](const glimmer::HttpRequest& req) {
+            std::string user_msg; int max_toks = 256; bool is_stream = false;
+            parse_req(req.body, user_msg, max_toks, is_stream);
+            std::string formatted = "<|turn|>user\n" + user_msg + "\n<|turn|>model\n<|thought|>\n\n";
+            std::vector<int> prompt_ids = tokenizer.encode(formatted, true);
+            std::string full_text;
+            int gen = run_generation(prompt_ids, max_toks, [&](const std::string& piece) { full_text += piece; });
+
+            glimmer::HttpResponse resp;
+            resp.body = R"({"id":"chatcmpl-glim","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":")" +
+                        escape_json(full_text) + R"("},"finish_reason":"stop"}],"usage":{"prompt_tokens":)" +
+                        std::to_string(prompt_ids.size()) + R"(,"completion_tokens":)" + std::to_string(gen) +
+                        R"(,"total_tokens":)" + std::to_string(prompt_ids.size() + gen) + R"(}})";
+            return resp;
+        });
 
         server.start(port);
         return 0;

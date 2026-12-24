@@ -50,6 +50,8 @@ __global__ void dflash_residual_add_kernel(__half*, const __half*, int);
 __global__ void dflash_f16_gemv_kernel(const __half*, const __half*, __half*, int, int);
 __global__ void gemv_q4_w64_kernel(const BlockQ4W64*, const __half*, __half*, int, int);
 __global__ void gemm_q4_w64_kernel(const BlockQ4W64*, const __half*, __half*, int, int, int);
+__global__ void fused_qkvg_q4_w64_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const __half*, __half*, __half*, __half*, __half*, int, int, int, int, int);
+__global__ void fused_gate_up_swiglu_q4_w64_kernel(const BlockQ4W64*, const BlockQ4W64*, const __half*, __half*, int, int, int);
 __global__ void rmsnorm_f16_kernel(const __half*, const float*, __half*, int, float);
 __global__ void swiglu_f16_kernel(const __half*, const __half*, __half*, int);
 __global__ void dflash_dyn_conv_f16_kernel(const __half*, const __half*, const float*, const __half*, __half*, int, int, int, int);
@@ -363,12 +365,8 @@ public:
                                d_block_norm, nullptr, L.attn_conv_base, d_conv_dyn, d_conv_out, HIDDEN_SIZE, active_block, 0, 0);
 
             // 4. Q/K/V проекции
-            hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((DFLASH_HEADS * HEAD_DIM + 3) / 4), dim3(256), 0, stream,
-                               L.attn_q, d_conv_out, d_q, DFLASH_HEADS * HEAD_DIM, HIDDEN_SIZE, active_block);
-            hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((DFLASH_KV_HEADS * HEAD_DIM + 3) / 4), dim3(256), 0, stream,
-                               L.attn_k, d_conv_out, d_k, DFLASH_KV_HEADS * HEAD_DIM, HIDDEN_SIZE, active_block);
-            hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((DFLASH_KV_HEADS * HEAD_DIM + 3) / 4), dim3(256), 0, stream,
-                               L.attn_v, d_conv_out, d_v, DFLASH_KV_HEADS * HEAD_DIM, HIDDEN_SIZE, active_block);
+            hipLaunchKernelGGL(fused_qkvg_q4_w64_kernel, dim3((6144 + 3) / 4), dim3(256), 0, stream,
+                               L.attn_q, L.attn_k, L.attn_v, nullptr, d_conv_out, d_q, d_k, d_v, nullptr, DFLASH_HEADS * HEAD_DIM, DFLASH_KV_HEADS * HEAD_DIM, 0, HIDDEN_SIZE, active_block);
 
             // 5-6. QK-norm + RoPE (одним 2D-вызовом на весь блок)
             hipLaunchKernelGGL(dflash_qk_norm_kernel, dim3(DFLASH_HEADS + DFLASH_KV_HEADS, active_block), dim3(64), 0, stream,
@@ -396,12 +394,8 @@ public:
                                d_block_norm, nullptr, L.ffn_conv_base, d_conv_dyn, d_conv_out, HIDDEN_SIZE, active_block, 0, 0);
 
             // 13-15. SwiGLU FFN + Dynamic conv (side=1) + Residual
-            hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((INTERMEDIATE_SIZE + 3) / 4), dim3(256), 0, stream,
-                               L.ffn_gate, d_conv_out, d_ffn_gate, INTERMEDIATE_SIZE, HIDDEN_SIZE, active_block);
-            hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((INTERMEDIATE_SIZE + 3) / 4), dim3(256), 0, stream,
-                               L.ffn_up, d_conv_out, d_ffn_up, INTERMEDIATE_SIZE, HIDDEN_SIZE, active_block);
-            hipLaunchKernelGGL(swiglu_f16_kernel, dim3((active_block * INTERMEDIATE_SIZE + 255) / 256), dim3(256), 0, stream,
-                               d_ffn_gate, d_ffn_up, d_ffn_act, active_block * INTERMEDIATE_SIZE);
+            hipLaunchKernelGGL(fused_gate_up_swiglu_q4_w64_kernel, dim3((INTERMEDIATE_SIZE + 3) / 4), dim3(256), 0, stream,
+                               L.ffn_gate, L.ffn_up, d_conv_out, d_ffn_act, INTERMEDIATE_SIZE, HIDDEN_SIZE, active_block);
             hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, stream,
                                L.ffn_down, d_ffn_act, d_ffn_out, HIDDEN_SIZE, INTERMEDIATE_SIZE, active_block);
             hipLaunchKernelGGL(dflash_dyn_conv_f16_kernel, dim3(active_block, (HIDDEN_SIZE + 255) / 256), dim3(256), 0, stream,
@@ -489,16 +483,6 @@ public:
         std::vector<std::vector<float>> cand_unary(active_block, std::vector<float>(TOP_K, -1e30f));
 
         // Отбираем Top-16 кандидатов на каждой позиции 1 .. active_block-1
-        static int u_dbg = 0;
-        if (u_dbg++ < 1) {
-            printf("[dflash_nan_trace] enc[0]=%.4f embd[0]=%.4f embd[6656]=%.4f\n",
-                   __half2float(enc_out[0]), __half2float(h_block_embd[0]), __half2float(h_block_embd[6656]));
-            printf("[dflash_u_dbg] u[1][0]=%.4f u[1][100]=%.4f h[1][0]=%.4f gate[1][0]=%.4f\n",
-                   __half2float(unary_logits[VOCAB_SIZE + 0]),
-                   __half2float(unary_logits[VOCAB_SIZE + 100]),
-                   __half2float(h_block[HIDDEN_SIZE + 0]),
-                   __half2float(gate[DFLASH_SELECTOR_RANK + 0]));
-        }
         for (int t = 1; t < active_block; ++t) {
             const __half* row = unary_logits.data() + static_cast<size_t>(t) * VOCAB_SIZE;
             std::pair<float, int> top[TOP_K];
