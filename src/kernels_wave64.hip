@@ -106,26 +106,16 @@ __global__ void gemm_q4_w64_kernel(
     int sub_lane = lane_id & 7;
     int byte_off = sub_lane * 4;
 
-    // Обрабатываем батч по 4 токена за проход: всего 4 VGPR аккумулятора (acc0..acc3), 0 LDS!
-    for (int m_base = 0; m_base < batch_size; m_base += 4) {
-        int m_cnt = batch_size - m_base;
-        if (m_cnt > 4) m_cnt = 4;
-
-        const __half* x0 = x + static_cast<size_t>(m_base + 0) * cols;
-        const __half* x1 = (m_cnt > 1) ? (x + static_cast<size_t>(m_base + 1) * cols) : x0;
-        const __half* x2 = (m_cnt > 2) ? (x + static_cast<size_t>(m_base + 2) * cols) : x0;
-        const __half* x3 = (m_cnt > 3) ? (x + static_cast<size_t>(m_base + 3) * cols) : x0;
-
-        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int m_base = 0; m_base < batch_size; m_base += 8) {
+        int m_cnt = min(8, batch_size - m_base);
+        float acc[8] = {0.0f};
 
         for (int b = sub_blk; b < num_blocks; b += 8) {
             const BlockQ4W64* blk = row_ptr + b;
             float d = __half2float(__ushort_as_half(blk->d_fp16));
             const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs + byte_off);
             uint32_t packed = static_cast<uint32_t>(q16[0]) | (static_cast<uint32_t>(q16[1]) << 16);
-
-            int col0 = (b << 6) + byte_off;
-            int col1 = col0 + 32;
+            int col0 = (b << 6) + byte_off, col1 = col0 + 32;
 
             float w_lo[4], w_hi[4];
             #pragma unroll
@@ -135,51 +125,26 @@ __global__ void gemm_q4_w64_kernel(
                 w_hi[k] = static_cast<float>(((bv >> 4) & 0x0F) - 8);
             }
 
-            float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col0));
-            float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col0 + 2));
-            float2 c0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col1));
-            float2 d0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col1 + 2));
-            acc0 += d * (w_lo[0]*a0.x + w_lo[1]*a0.y + w_lo[2]*b0.x + w_lo[3]*b0.y +
-                         w_hi[0]*c0.x + w_hi[1]*c0.y + w_hi[2]*d0.x + w_hi[3]*d0.y);
-
-            if (m_cnt > 1) {
-                float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col0));
-                float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col0 + 2));
-                float2 c1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col1));
-                float2 d1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col1 + 2));
-                acc1 += d * (w_lo[0]*a1.x + w_lo[1]*a1.y + w_lo[2]*b1.x + w_lo[3]*b1.y +
-                             w_hi[0]*c1.x + w_hi[1]*c1.y + w_hi[2]*d1.x + w_hi[3]*d1.y);
-            }
-            if (m_cnt > 2) {
-                float2 a2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col0));
-                float2 b2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col0 + 2));
-                float2 c2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col1));
-                float2 d2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col1 + 2));
-                acc2 += d * (w_lo[0]*a2.x + w_lo[1]*a2.y + w_lo[2]*b2.x + w_lo[3]*b2.y +
-                             w_hi[0]*c2.x + w_hi[1]*c2.y + w_hi[2]*d2.x + w_hi[3]*d2.y);
-            }
-            if (m_cnt > 3) {
-                float2 a3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col0));
-                float2 b3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col0 + 2));
-                float2 c3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col1));
-                float2 d3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col1 + 2));
-                acc3 += d * (w_lo[0]*a3.x + w_lo[1]*a3.y + w_lo[2]*b3.x + w_lo[3]*b3.y +
-                             w_hi[0]*c3.x + w_hi[1]*c3.y + w_hi[2]*d3.x + w_hi[3]*d3.y);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < m_cnt) {
+                    const __half* xm = x + static_cast<size_t>(m_base + m) * cols;
+                    float2 a = __half22float2(*reinterpret_cast<const __half2*>(xm + col0));
+                    float2 b2 = __half22float2(*reinterpret_cast<const __half2*>(xm + col0 + 2));
+                    float2 c = __half22float2(*reinterpret_cast<const __half2*>(xm + col1));
+                    float2 d2 = __half22float2(*reinterpret_cast<const __half2*>(xm + col1 + 2));
+                    acc[m] += d * (w_lo[0]*a.x + w_lo[1]*a.y + w_lo[2]*b2.x + w_lo[3]*b2.y +
+                                   w_hi[0]*c.x + w_hi[1]*c.y + w_hi[2]*d2.x + w_hi[3]*d2.y);
+                }
             }
         }
 
-        for (int offset = 32; offset > 0; offset >>= 1) {
-            acc0 += __shfl_down(acc0, offset, 64);
-            if (m_cnt > 1) acc1 += __shfl_down(acc1, offset, 64);
-            if (m_cnt > 2) acc2 += __shfl_down(acc2, offset, 64);
-            if (m_cnt > 3) acc3 += __shfl_down(acc3, offset, 64);
-        }
-
-        if (lane_id == 0) {
-            y[static_cast<size_t>(m_base + 0) * rows + row] = __float2half(acc0);
-            if (m_cnt > 1) y[static_cast<size_t>(m_base + 1) * rows + row] = __float2half(acc1);
-            if (m_cnt > 2) y[static_cast<size_t>(m_base + 2) * rows + row] = __float2half(acc2);
-            if (m_cnt > 3) y[static_cast<size_t>(m_base + 3) * rows + row] = __float2half(acc3);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < m_cnt) {
+                for (int o = 32; o > 0; o >>= 1) acc[m] += __shfl_down(acc[m], o, 64);
+                if (lane_id == 0) y[static_cast<size_t>(m_base + m) * rows + row] = __float2half(acc[m]);
+            }
         }
     }
 }
@@ -365,13 +330,9 @@ __global__ void fused_qkvg_q4_w64_kernel(
     const BlockQ4W64* row_ptr = w_mat + static_cast<size_t>(local_row) * num_blocks;
     int sub_blk = lane_id >> 3, sub_lane = lane_id & 7, byte_off = sub_lane * 4;
 
-    for (int m_base = 0; m_base < batch_size; m_base += 4) {
-        int m_cnt = min(4, batch_size - m_base);
-        const __half* x0 = x + static_cast<size_t>(m_base + 0) * cols;
-        const __half* x1 = (m_cnt > 1) ? (x + static_cast<size_t>(m_base + 1) * cols) : x0;
-        const __half* x2 = (m_cnt > 2) ? (x + static_cast<size_t>(m_base + 2) * cols) : x0;
-        const __half* x3 = (m_cnt > 3) ? (x + static_cast<size_t>(m_base + 3) * cols) : x0;
-        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int m_base = 0; m_base < batch_size; m_base += 8) {
+        int m_cnt = min(8, batch_size - m_base);
+        float acc[8] = {0.0f};
 
         for (int b = sub_blk; b < num_blocks; b += 8) {
             const BlockQ4W64* blk = row_ptr + b;
@@ -386,44 +347,25 @@ __global__ void fused_qkvg_q4_w64_kernel(
                 w_lo[k] = static_cast<float>((bv & 0x0F) - 8);
                 w_hi[k] = static_cast<float>(((bv >> 4) & 0x0F) - 8);
             }
-            float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col0));
-            float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col0 + 2));
-            float2 c0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col1));
-            float2 d0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col1 + 2));
-            acc0 += d * (w_lo[0]*a0.x + w_lo[1]*a0.y + w_lo[2]*b0.x + w_lo[3]*b0.y + w_hi[0]*c0.x + w_hi[1]*c0.y + w_hi[2]*d0.x + w_hi[3]*d0.y);
-            if (m_cnt > 1) {
-                float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col0));
-                float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col0 + 2));
-                float2 c1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col1));
-                float2 d1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col1 + 2));
-                acc1 += d * (w_lo[0]*a1.x + w_lo[1]*a1.y + w_lo[2]*b1.x + w_lo[3]*b1.y + w_hi[0]*c1.x + w_hi[1]*c1.y + w_hi[2]*d1.x + w_hi[3]*d1.y);
-            }
-            if (m_cnt > 2) {
-                float2 a2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col0));
-                float2 b2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col0 + 2));
-                float2 c2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col1));
-                float2 d2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col1 + 2));
-                acc2 += d * (w_lo[0]*a2.x + w_lo[1]*a2.y + w_lo[2]*b2.x + w_lo[3]*b2.y + w_hi[0]*c2.x + w_hi[1]*c2.y + w_hi[2]*d2.x + w_hi[3]*d2.y);
-            }
-            if (m_cnt > 3) {
-                float2 a3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col0));
-                float2 b3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col0 + 2));
-                float2 c3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col1));
-                float2 d3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col1 + 2));
-                acc3 += d * (w_lo[0]*a3.x + w_lo[1]*a3.y + w_lo[2]*b3.x + w_lo[3]*b3.y + w_hi[0]*c3.x + w_hi[1]*c3.y + w_hi[2]*d3.x + w_hi[3]*d3.y);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < m_cnt) {
+                    const __half* xm = x + static_cast<size_t>(m_base + m) * cols;
+                    float2 a = __half22float2(*reinterpret_cast<const __half2*>(xm + col0));
+                    float2 b2 = __half22float2(*reinterpret_cast<const __half2*>(xm + col0 + 2));
+                    float2 c = __half22float2(*reinterpret_cast<const __half2*>(xm + col1));
+                    float2 d2 = __half22float2(*reinterpret_cast<const __half2*>(xm + col1 + 2));
+                    acc[m] += d * (w_lo[0]*a.x + w_lo[1]*a.y + w_lo[2]*b2.x + w_lo[3]*b2.y +
+                                   w_hi[0]*c.x + w_hi[1]*c.y + w_hi[2]*d2.x + w_hi[3]*d2.y);
+                }
             }
         }
-        for (int o = 32; o > 0; o >>= 1) {
-            acc0 += __shfl_down(acc0, o, 64);
-            if (m_cnt > 1) acc1 += __shfl_down(acc1, o, 64);
-            if (m_cnt > 2) acc2 += __shfl_down(acc2, o, 64);
-            if (m_cnt > 3) acc3 += __shfl_down(acc3, o, 64);
-        }
-        if (lane_id == 0) {
-            y_mat[static_cast<size_t>(m_base + 0) * mat_rows + local_row] = __float2half(acc0);
-            if (m_cnt > 1) y_mat[static_cast<size_t>(m_base + 1) * mat_rows + local_row] = __float2half(acc1);
-            if (m_cnt > 2) y_mat[static_cast<size_t>(m_base + 2) * mat_rows + local_row] = __float2half(acc2);
-            if (m_cnt > 3) y_mat[static_cast<size_t>(m_base + 3) * mat_rows + local_row] = __float2half(acc3);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < m_cnt) {
+                for (int o = 32; o > 0; o >>= 1) acc[m] += __shfl_down(acc[m], o, 64);
+                if (lane_id == 0) y_mat[static_cast<size_t>(m_base + m) * mat_rows + local_row] = __float2half(acc[m]);
+            }
         }
     }
 }
@@ -442,57 +384,50 @@ __global__ void fused_gate_up_swiglu_q4_w64_kernel(
     const BlockQ4W64* u_ptr = w_up   + static_cast<size_t>(row) * num_blocks;
     int sub_blk = lane_id >> 3, sub_lane = lane_id & 7, byte_off = sub_lane * 4;
 
-    for (int m_base = 0; m_base < batch_size; m_base += 4) {
-        int m_cnt = min(4, batch_size - m_base);
-        const __half* x0 = x + static_cast<size_t>(m_base + 0) * cols;
-        const __half* x1 = (m_cnt > 1) ? (x + static_cast<size_t>(m_base + 1) * cols) : x0;
-        const __half* x2 = (m_cnt > 2) ? (x + static_cast<size_t>(m_base + 2) * cols) : x0;
-        const __half* x3 = (m_cnt > 3) ? (x + static_cast<size_t>(m_base + 3) * cols) : x0;
-        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+    for (int m_base = 0; m_base < batch_size; m_base += 8) {
+        int m_cnt = min(8, batch_size - m_base);
+        float g[8] = {0.0f}, u[8] = {0.0f};
 
         for (int b = sub_blk; b < num_blocks; b += 8) {
             int col0 = (b << 6) + byte_off, col1 = col0 + 32;
-            float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col0));
-            float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col0 + 2));
-            float2 c0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col1));
-            float2 d0 = __half22float2(*reinterpret_cast<const __half2*>(x0 + col1 + 2));
-            float2 a1, b1, c1, d1, a2, b2, c2, d2, a3, b3, c3, d3;
-            if (m_cnt > 1) { a1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col0)); b1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col0 + 2)); c1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col1)); d1 = __half22float2(*reinterpret_cast<const __half2*>(x1 + col1 + 2)); }
-            if (m_cnt > 2) { a2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col0)); b2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col0 + 2)); c2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col1)); d2 = __half22float2(*reinterpret_cast<const __half2*>(x2 + col1 + 2)); }
-            if (m_cnt > 3) { a3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col0)); b3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col0 + 2)); c3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col1)); d3 = __half22float2(*reinterpret_cast<const __half2*>(x3 + col1 + 2)); }
+            const BlockQ4W64* blkg = g_ptr + b;
+            float dg = __half2float(__ushort_as_half(blkg->d_fp16));
+            const uint16_t* qg16 = reinterpret_cast<const uint16_t*>(blkg->qs + byte_off);
+            uint32_t pg = static_cast<uint32_t>(qg16[0]) | (static_cast<uint32_t>(qg16[1]) << 16);
 
-            for (int side = 0; side < 2; ++side) {
-                const BlockQ4W64* blk = (side == 0) ? (g_ptr + b) : (u_ptr + b);
-                float d = __half2float(__ushort_as_half(blk->d_fp16));
-                const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs + byte_off);
-                uint32_t packed = static_cast<uint32_t>(q16[0]) | (static_cast<uint32_t>(q16[1]) << 16);
-                float w_lo[4], w_hi[4];
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    uint8_t bv = (packed >> (k * 8)) & 0xFF;
-                    w_lo[k] = static_cast<float>((bv & 0x0F) - 8);
-                    w_hi[k] = static_cast<float>(((bv >> 4) & 0x0F) - 8);
+            const BlockQ4W64* blku = u_ptr + b;
+            float du = __half2float(__ushort_as_half(blku->d_fp16));
+            const uint16_t* qu16 = reinterpret_cast<const uint16_t*>(blku->qs + byte_off);
+            uint32_t pu = static_cast<uint32_t>(qu16[0]) | (static_cast<uint32_t>(qu16[1]) << 16);
+
+            float wg_lo[4], wg_hi[4], wu_lo[4], wu_hi[4];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint8_t bg = (pg >> (k * 8)) & 0xFF;
+                uint8_t bu = (pu >> (k * 8)) & 0xFF;
+                wg_lo[k] = static_cast<float>((bg & 0x0F) - 8); wg_hi[k] = static_cast<float>(((bg >> 4) & 0x0F) - 8);
+                wu_lo[k] = static_cast<float>((bu & 0x0F) - 8); wu_hi[k] = static_cast<float>(((bu >> 4) & 0x0F) - 8);
+            }
+
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < m_cnt) {
+                    const __half* xm = x + static_cast<size_t>(m_base + m) * cols;
+                    float2 a = __half22float2(*reinterpret_cast<const __half2*>(xm + col0));
+                    float2 b2 = __half22float2(*reinterpret_cast<const __half2*>(xm + col0 + 2));
+                    float2 c = __half22float2(*reinterpret_cast<const __half2*>(xm + col1));
+                    float2 d2 = __half22float2(*reinterpret_cast<const __half2*>(xm + col1 + 2));
+                    g[m] += dg * (wg_lo[0]*a.x + wg_lo[1]*a.y + wg_lo[2]*b2.x + wg_lo[3]*b2.y + wg_hi[0]*c.x + wg_hi[1]*c.y + wg_hi[2]*d2.x + wg_hi[3]*d2.y);
+                    u[m] += du * (wu_lo[0]*a.x + wu_lo[1]*a.y + wu_lo[2]*b2.x + wu_lo[3]*b2.y + wu_hi[0]*c.x + wu_hi[1]*c.y + wu_hi[2]*d2.x + wu_hi[3]*d2.y);
                 }
-                float s0 = d * (w_lo[0]*a0.x + w_lo[1]*a0.y + w_lo[2]*b0.x + w_lo[3]*b0.y + w_hi[0]*c0.x + w_hi[1]*c0.y + w_hi[2]*d0.x + w_hi[3]*d0.y);
-                float s1 = (m_cnt > 1) ? d * (w_lo[0]*a1.x + w_lo[1]*a1.y + w_lo[2]*b1.x + w_lo[3]*b1.y + w_hi[0]*c1.x + w_hi[1]*c1.y + w_hi[2]*d1.x + w_hi[3]*d1.y) : 0.0f;
-                float s2 = (m_cnt > 2) ? d * (w_lo[0]*a2.x + w_lo[1]*a2.y + w_lo[2]*b2.x + w_lo[3]*b2.y + w_hi[0]*c2.x + w_hi[1]*c2.y + w_hi[2]*d2.x + w_hi[3]*d2.y) : 0.0f;
-                float s3 = (m_cnt > 3) ? d * (w_lo[0]*a3.x + w_lo[1]*a3.y + w_lo[2]*b3.x + w_lo[3]*b3.y + w_hi[0]*c3.x + w_hi[1]*c3.y + w_hi[2]*d3.x + w_hi[3]*d3.y) : 0.0f;
-                if (side == 0) { g0 += s0; g1 += s1; g2 += s2; g3 += s3; }
-                else           { u0 += s0; u1 += s1; u2 += s2; u3 += s3; }
             }
         }
-        for (int o = 32; o > 0; o >>= 1) {
-            g0 += __shfl_down(g0, o, 64); u0 += __shfl_down(u0, o, 64);
-            if (m_cnt > 1) { g1 += __shfl_down(g1, o, 64); u1 += __shfl_down(u1, o, 64); }
-            if (m_cnt > 2) { g2 += __shfl_down(g2, o, 64); u2 += __shfl_down(u2, o, 64); }
-            if (m_cnt > 3) { g3 += __shfl_down(g3, o, 64); u3 += __shfl_down(u3, o, 64); }
-        }
-        if (lane_id == 0) {
-            y_act[static_cast<size_t>(m_base + 0) * rows + row] = __float2half((g0 / (1.0f + expf(-g0))) * u0);
-            if (m_cnt > 1) y_act[static_cast<size_t>(m_base + 1) * rows + row] = __float2half((g1 / (1.0f + expf(-g1))) * u1);
-            if (m_cnt > 2) y_act[static_cast<size_t>(m_base + 2) * rows + row] = __float2half((g2 / (1.0f + expf(-g2))) * u2);
-            if (m_cnt > 3) y_act[static_cast<size_t>(m_base + 3) * rows + row] = __float2half((g3 / (1.0f + expf(-g3))) * u3);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < m_cnt) {
+                for (int o = 32; o > 0; o >>= 1) { g[m] += __shfl_down(g[m], o, 64); u[m] += __shfl_down(u[m], o, 64); }
+                if (lane_id == 0) y_act[static_cast<size_t>(m_base + m) * rows + row] = __float2half((g[m] / (1.0f + expf(-g[m]))) * u[m]);
+            }
         }
     }
 }

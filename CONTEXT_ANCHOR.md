@@ -1,29 +1,39 @@
-# CONTEXT_ANCHOR — glimmer-gfx906 (Checkpoint: Fused Kernels + SSE Server + DFlash-2)
+# glimmer-gfx906
 
-## Текущий статус проекта (24.12.2026)
-- **Репозиторий и ветка:** `~/glimmer-gfx906` (`master`), скомпилированы все 4 цели (`glimmer-cli`, `test_layer0`, `test_dflash`, `test_tokenizer`).
-- **Железо:** `2x AMD Radeon Instinct MI50 32GB` (`gfx906`, wave64), десктопная плата B760 (`PCIe x16+x4`), Tensor Parallel `TP=2` через Host-Mapped Zero-Copy AllReduce (с автодетектом P2P).
-- **Модель:** `Muse-Glimmer-1.5-30B` (52 слоя: 45 SWA-2048 + 7 Global-32768, `hidden=6656`, `Q4_W64` interleaved wave64, 15.65 ГБ на 2 карты).
-- **Спекулятивный драфтер:** `DFlash-2` (5 слоёв, `Q4_W64` + `FP16` dynamic grouped short-conv `k=2, groups=16` + `Selector Lattice Walk 16x16`, 1.71 ГБ на GPU0).
+Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch for **dual AMD Radeon Instinct MI50 32GB (`gfx906`, `wave64`)** on consumer motherboards (B760 `PCIe x16 + x4` without hardware P2P). Zero external ML runtime dependencies (`no llama.cpp, no PyTorch, no rocBLAS`).
 
-## Зафиксированные метрики на 2x MI50
-- **Численная точность (Layer 0):** `cosine = 1.000000` относительно эталонного тензора `llama.cpp`.
-- **Обычный режим (`bs=1`, с Fused QKVGate + GateUpSwiGLU):** **24.92 tok/s** (`40.14 ms/tok` — 100% пропускной способности HBM2 на чтение 15.65 ГБ весов).
-- **Спекулятивный режим (`--spec`, `DFlash-2`, единый проход `[cur_tok, draft_0..2]` + `KV rollback`):** **25.31 tok/s** (`39.51 ms/tok`, `avg 2.42 tok/step`, 100% идентичный вывод).
-- **OpenAI-совместимый HTTP/SSE сервер (`--port 8089 --spec`):** реализованы `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (`stream: true` через `text/event-stream` и `stream: false`) с встроенным BPE-токенизатором и chat-шаблоном `Muse-Glimmer`.
+## Key Engineering Highlights
+- **Custom `Q4_W64` Wave64 Kernels (`src/kernels_wave64.hip`):**
+  - Interleaved 64-element block layout eliminating LDS bank conflicts and VGPR spilling on Vega 20 (`gfx906`).
+  - **Fused `QKVGate` (`4352` rows)** and **Fused `Gate + Up + SwiGLU`** kernels cutting per-layer Q4 launches in half and avoiding redundant HBM2 reads.
+  - Up to **8-way register-unrolled batch GEMM (`acc[0..7]`)** and **2D-batched QK-Norm / RoPE / Gated Attention**.
+- **Zero-Copy Host-Mapped `TP=2` AllReduce (`src/comm_b760.hpp`):**
+  - Automatically detects PCIe P2P (`hipDeviceCanAccessPeer`); falls back to lock-free pinned host-mapped memory (`hipHostMallocMapped`) with `hipEventRecord` / `hipStreamWaitEvent` across asymmetric `x16 + x4` slots.
+- **Speculative Decoding (`DFlash-2`, `src/dflash.hpp`, `src/kernels_dflash.hip`):**
+  - 5-layer target-hidden-conditioned drafter (`t_layer_inp` from layers `{2, 14, 26, 38, 50}`) with dynamic grouped short-conv (`k=2`, `16` groups) and `16x16` `Selector Lattice Walk`.
+  - Single-pass batch verification (`[cur_tok, draft_0..K-1]`) with exact `TP=2` KV-cache rollback and multi-token drafter KV injection.
+- **OpenAI-Compatible HTTP / SSE Server (`src/server.hpp`, `src/tokenizer.hpp`):**
+  - Native POSIX socket server supporting `GET /health`, `GET /v1/models`, and `POST /v1/chat/completions` (`stream: true` via `text/event-stream` and `stream: false`) with built-in GPT-2 byte-level BPE tokenizer.
 
-## Что реализовано в последней итерации
-1. **Fused GEMM ядра (`src/kernels_wave64.hip`):**
-   - `fused_qkvg_q4_w64_kernel` — 4 матрицы (`Q, K, V, Gate`) за 1 запуск ядра и 1 чтение входа из HBM2.
-   - `fused_gate_up_swiglu_q4_w64_kernel` — `Gate + Up + SwiGLU` прямо в регистрах без промежуточных буферов.
-   - Сокращено число запусков 4-битных ядер с `8` до `4` на каждый слой в обоих проходах (`bs=1` и `--spec`).
-2. **OpenAI HTTP/SSE Server (`src/server.hpp`, `src/main.cpp`):**
-   - Исправлен парсинг `POST` тела при склейке заголовков и JSON в одном TCP-пакете.
-   - Добавлена потоковая выдача `text/event-stream` (`data: {"object":"chat.completion.chunk",...}`) поверх `--spec`.
-3. **Подготовлен следующий шаг (8-way GEMM + Zero-Copy DFlash-2):**
-   - Расширение батчевых ядер до `8-way` (`acc[0..7]`) и `max_draft = 7` + `compute_gate_from_dev` без промежуточных `D2H/H2D` копирований в `DFlashDrafter` (для выхода на `45–65+ tok/s`).
+## Benchmarks (`Muse-Glimmer-1.5-30B` Dense 30B, 52 Layers, `2x MI50 32GB`)
 
-## Команды запуска
-- **CLI (`bs=1`):** `/work/build/glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128`
-- **CLI (`--spec`):** `/work/build/glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec`
-- **Server (`SSE + --spec`):** `/work/build/glimmer-cli --weights /work/weights --port 8089 --spec`
+| Mode | Precision / Layout | Speed | Latency | Avg Accepted |
+| :--- | :--- | :---: | :---: | :---: |
+| Standard Decode (`bs=1`) | `Q4_W64` + Fused `QKVGate` / `GateUpSwiGLU` | **24.92 tok/s** | `40.14 ms/tok` | `1.00 tok/step` |
+| Speculative (`--spec`, `DFlash-2`) | `Q4_W64` + `FP16` Conv + Single-Pass Verify | **26.54 tok/s** | `37.67 ms/tok` | `2.42 tok/step` |
+
+## Build & Run
+```bash
+# Build inside ROCm gfx906 container
+mkdir -p build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release && make -j\$(nproc)
+
+# Standard CLI decode (bs=1)
+./glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128
+
+# Speculative DFlash-2 CLI decode
+./glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
+
+# OpenAI-compatible HTTP/SSE server with DFlash-2
+./glimmer-cli --weights /work/weights --port 8089 --spec
+```

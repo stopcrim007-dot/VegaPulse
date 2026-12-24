@@ -414,9 +414,14 @@ public:
 
     void compute_gate(const __half* h_16x6656, __half* out_16x256, int active_block = DFLASH_BLOCK_SIZE) {
         GLIM_HIP_CHECK(hipSetDevice(gpu_id));
-        GLIM_HIP_CHECK(hipMemcpy(d_block_h, h_16x6656, active_block * HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice));
+        GLIM_HIP_CHECK(hipMemcpy(d_block_norm, h_16x6656, active_block * HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice));
+        compute_gate_from_dev(active_block, out_16x256);
+    }
+
+    void compute_gate_from_dev(int active_block, __half* out_16x256) {
+        GLIM_HIP_CHECK(hipSetDevice(gpu_id));
         hipLaunchKernelGGL(dflash_f16_gemv_kernel, dim3((DFLASH_SELECTOR_RANK + 3) / 4, active_block), dim3(256), 0, stream,
-                           selector_hidden, d_block_h, d_gate, DFLASH_SELECTOR_RANK, HIDDEN_SIZE);
+                           selector_hidden, d_block_norm, d_gate, DFLASH_SELECTOR_RANK, HIDDEN_SIZE);
         GLIM_HIP_CHECK(hipStreamSynchronize(stream));
         GLIM_HIP_CHECK(hipMemcpy(out_16x256, d_gate, active_block * DFLASH_SELECTOR_RANK * sizeof(__half), hipMemcpyDeviceToHost));
     }
@@ -449,7 +454,7 @@ public:
 
         // 5. Selector gate = selector_hidden @ h_block [16, 256]
         __half gate[DFLASH_BLOCK_SIZE * 256];
-        compute_gate(h_block, gate, active_block);
+        compute_gate_from_dev(active_block, gate);
 
         h_draft_tokens.clear();
         if (!lm_head_fn || h_sel_prev.empty() || h_sel_next.empty()) {
