@@ -8,6 +8,7 @@
 #include <fstream>
 #include <chrono>
 #include "engine.hpp"
+#include "pp_engine.hpp"
 #include "dflash.hpp"
 #include "server.hpp"
 #include "tokenizer.hpp"
@@ -94,6 +95,7 @@ int main(int argc, char** argv) {
     int ctx_len = 32768;
     int port = 0;  // 0 = CLI mode, >0 = server mode
     bool use_spec = false;
+    bool use_pp = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--weights") == 0 && i + 1 < argc) weights_dir = argv[++i];
@@ -102,10 +104,126 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx_len = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--spec") == 0) use_spec = true;
+        else if (std::strcmp(argv[i], "--pp") == 0) use_pp = true;
     }
 
     Vocab vocab;
     vocab.load(weights_dir + "/vocab.bin");
+
+    if (use_pp && port > 0) {
+        fprintf(stderr, "[main] --pp is CLI-only (server mode uses TP=2)\n");
+        return 1;
+    }
+
+    // === PP=2 CLI mode (GPU0: layers 0..25, GPU1: layers 26..51 + head) ===
+    if (use_pp) {
+        glimmer::PPEngine pp_engine;
+        pp_engine.init(weights_dir, ctx_len);
+
+        std::vector<int> prompt_ids = { static_cast<int>(vocab.bos_id) };
+        if (!prompt_path.empty()) {
+            std::ifstream pf(prompt_path, std::ios::binary);
+            if (pf) {
+                uint32_t cnt = 0;
+                pf.read(reinterpret_cast<char*>(&cnt), 4);
+                prompt_ids.resize(cnt);
+                pf.read(reinterpret_cast<char*>(prompt_ids.data()), cnt * sizeof(int));
+            }
+        }
+
+        glimmer::DFlashDrafter drafter;
+        std::vector<__half> mask_embd;
+        if (use_spec) {
+            drafter.init(0);
+            drafter.load(weights_dir + "/dflash_gpu0.glim");
+            pp_engine.get_raw_token_embd(glimmer::DFLASH_MASK_TOKEN, mask_embd);
+        }
+
+        int next_tok = static_cast<int>(vocab.bos_id);
+        __half enc_out[glimmer::HIDDEN_SIZE];
+        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+            pp_engine.capture_hidden = use_spec;
+            next_tok = pp_engine.forward_token(prompt_ids[i]);
+            if (use_spec) {
+                drafter.encode(pp_engine.h_hidden_snap.data(), enc_out);
+                drafter.inject(enc_out, static_cast<int>(i));
+            }
+        }
+        pp_engine.capture_hidden = false;
+
+        printf("\n=== Generating %d tokens (PP=2, 52 layers, %s) ===\n",
+               gen_tokens, use_spec ? "Speculative DFlash-2" : "bs=1");
+        double decode_ms = 0.0;
+        int generated = 0, spec_steps = 0;
+
+        if (!use_spec) {
+            for (int step = 0; step < gen_tokens; ++step) {
+                printf("%s", vocab.decode_token(next_tok).c_str());
+                if (static_cast<uint32_t>(next_tok) == vocab.eos_id || next_tok == 200008) break;
+                auto t0 = std::chrono::high_resolution_clock::now();
+                next_tok = pp_engine.forward_token(next_tok);
+                auto t1 = std::chrono::high_resolution_clock::now();
+                decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                generated++;
+            }
+        } else {
+            auto lm_cb = [&pp_engine](const __half* h_blk, int cnt, std::vector<__half>& out_l) {
+                pp_engine.compute_batch_logits_from_hidden(h_blk, cnt, out_l);
+            };
+            std::vector<__half> anchor_embd;
+            std::vector<int> accepted;
+            int cur_tok = next_tok;
+
+            while (generated < gen_tokens) {
+                printf("%s", vocab.decode_token(cur_tok).c_str());
+                if (static_cast<uint32_t>(cur_tok) == vocab.eos_id || cur_tok == 200008) break;
+
+                auto t0 = std::chrono::high_resolution_clock::now();
+                int inject_pos = pp_engine.kv[0].cur_seq_len;
+                pp_engine.get_raw_token_embd(cur_tok, anchor_embd);
+                // Full DFlash-2 window: block_size = 16 (1 anchor + up to 15 draft)
+                auto draft = drafter.draft_block(pp_engine.h_hidden_snap.data(), anchor_embd.data(),
+                                                 mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, 15);
+                int n_acc = pp_engine.forward_speculative(cur_tok, draft, accepted);
+
+                for (int a = 0; a < n_acc - 1; ++a) {
+                    const __half* snap_a = pp_engine.h_hidden_snap.data()
+                        + static_cast<size_t>(a + 1) * 5 * glimmer::HIDDEN_SIZE;
+                    drafter.encode(snap_a, enc_out);
+                    drafter.inject(enc_out, inject_pos + 1 + a);
+                }
+                if (n_acc > 1) {
+                    const __half* last_snap = pp_engine.h_hidden_snap.data()
+                        + static_cast<size_t>(n_acc - 1) * 5 * glimmer::HIDDEN_SIZE;
+                    std::memcpy(pp_engine.h_hidden_snap.data(), last_snap, 5 * glimmer::HIDDEN_SIZE * sizeof(__half));
+                }
+                auto t1 = std::chrono::high_resolution_clock::now();
+                decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                spec_steps++;
+
+                for (int a = 0; a < n_acc - 1 && generated + 1 < gen_tokens; ++a) {
+                    generated++;
+                    printf("%s", vocab.decode_token(accepted[a]).c_str());
+                    if (static_cast<uint32_t>(accepted[a]) == vocab.eos_id || accepted[a] == 200008) {
+                        cur_tok = accepted[a];
+                        break;
+                    }
+                }
+                if (static_cast<uint32_t>(cur_tok) == vocab.eos_id || cur_tok == 200008) break;
+                cur_tok = accepted[n_acc - 1];
+                generated++;
+            }
+        }
+
+        double tok_s = (generated > 0 && decode_ms > 0.0) ? (generated * 1000.0 / decode_ms) : 0.0;
+        printf("\n\n[perf] Generated %d tokens in %.2f ms -> %.2f tok/s (avg %.2f ms/tok",
+               generated, decode_ms, tok_s, generated > 0 ? decode_ms / generated : 0.0);
+        if (use_spec && spec_steps > 0) {
+            printf(", avg %.2f tok/step", static_cast<double>(generated) / spec_steps);
+        }
+        printf(")\n");
+        return 0;
+    }
 
     glimmer::GlimmerEngine engine;
     engine.init(weights_dir, ctx_len);

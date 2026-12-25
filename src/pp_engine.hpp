@@ -1,0 +1,430 @@
+#pragma once
+
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <vector>
+#include <string>
+#include <fstream>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include "model_spec.hpp"
+#include "engine.hpp"  // LayerDevicePtrs, GLIM_HIP_CHECK
+
+namespace glimmer {
+
+// ============================================================================
+// PP=2 engine: GPU0 = token_embd + layers 0..25, GPU1 = layers 26..51 + head.
+// Exactly ONE handoff per forward pass: d_x [batch, 6656] via pinned host.
+// No PCIe allreduce. All projections use hardware sdot4 (Q4_W64 x Q8_W64).
+// ============================================================================
+
+__global__ void quantize_f16_to_q8_w64_kernel(const __half*, BlockQ8W64*, int);
+__global__ void gemm_q4_q8_sdot4_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
+__global__ void fused_qkvg_q4_q8_sdot4_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*,
+    const BlockQ4W64*, const BlockQ8W64*, __half*, __half*, __half*, __half*, int, int, int, int, int);
+__global__ void fused_gate_up_swiglu_q4_q8_sdot4_kernel(const BlockQ4W64*, const BlockQ4W64*,
+    const BlockQ8W64*, __half*, int, int, int);
+__global__ void rmsnorm_f16_kernel(const __half*, const float*, __half*, int, float);
+__global__ void fused_post_res_pre_norm_f16_kernel(const __half*, const float*, __half*, const float*, __half*, int, float);
+__global__ void qk_norm_rope_kv_cache_kernel(__half*, __half*, const __half*, const float*, const float*,
+    __half*, __half*, int, int, int, int, float, float);
+__global__ void gated_attn_decode_f16_kernel(const __half*, const __half*, const __half*, const __half*,
+    __half*, int, int, int, int);
+__global__ void apply_logit_scale_softcap_kernel(__half*, int, float, float);
+
+struct PPShardWeights {
+    GlimHeader header{};
+    std::vector<LayerDevicePtrs> layers;  // indexed by GLOBAL layer id (0..51), only 26 filled
+    const __half* token_embd = nullptr;   // only pp_shard0, FULL [202048, 6656]
+    const float* output_norm = nullptr;   // only pp_shard1
+    const BlockQ4W64* output_head = nullptr;  // only pp_shard1, FULL [202048, 6656]
+    std::vector<void*> all_allocs;
+};
+
+struct PPLayerKV {
+    __half* d_k = nullptr;
+    __half* d_v = nullptr;
+    int max_slots = 0;
+    bool is_global = false;
+};
+
+class PPKVCache {
+public:
+    int gpu_id = 0;
+    int first_layer = 0;   // global id of layers[0]
+    int n_layers = 0;
+    int cur_seq_len = 0;
+    std::vector<PPLayerKV> layers;  // local index = global - first_layer; 2 KV heads per layer
+
+    void init(int dev_id, int first, int n, int global_ctx_len) {
+        gpu_id = dev_id; first_layer = first; n_layers = n;
+        layers.resize(n);
+        GLIM_HIP_CHECK(hipSetDevice(gpu_id));
+        size_t total_bytes = 0;
+        for (int i = 0; i < n; ++i) {
+            int gid = first + i;
+            layers[i].is_global = is_global_layer(gid);
+            layers[i].max_slots = layers[i].is_global ? global_ctx_len : SWA_WINDOW;
+            size_t elems = static_cast<size_t>(layers[i].max_slots) * NUM_KV_HEADS * HEAD_DIM;
+            GLIM_HIP_CHECK(hipMalloc(&layers[i].d_k, elems * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&layers[i].d_v, elems * sizeof(__half)));
+            total_bytes += elems * sizeof(__half) * 2;
+        }
+        printf("[pp_kv] GPU%d layers %d..%d allocated %.2f MB (2 KV heads)\n",
+               gpu_id, first, first + n - 1, total_bytes / (1024.0 * 1024.0));
+    }
+    inline int get_attn_len(int local_i) const {
+        return layers[local_i].is_global ? cur_seq_len
+                                         : (cur_seq_len < SWA_WINDOW ? cur_seq_len : SWA_WINDOW);
+    }
+    inline int get_write_slot(int local_i, int pos) const {
+        return pos % layers[local_i].max_slots;
+    }
+    inline void rollback(int accepted_seq_len) { cur_seq_len = accepted_seq_len; }
+    void destroy() {
+        GLIM_HIP_CHECK(hipSetDevice(gpu_id));
+        for (auto& l : layers) {
+            if (l.d_k) hipFree(l.d_k);
+            if (l.d_v) hipFree(l.d_v);
+        }
+        layers.clear();
+    }
+};
+
+class PPEngine {
+public:
+    static constexpr int MAX_BATCH = 16;
+    static constexpr int NUM_TARGET_LAYERS = 5;
+    static constexpr int TARGET_LAYERS[NUM_TARGET_LAYERS] = {2, 14, 26, 38, 50};
+
+    PPShardWeights shards[2];
+    PPKVCache kv[2];
+    hipStream_t streams[2]{};
+
+    // Batch buffers per GPU: [batch, rows]
+    __half *d_x[2]{}, *d_h[2]{}, *d_q[2]{}, *d_k[2]{}, *d_v[2]{}, *d_gate[2]{};
+    __half *d_attn_act[2]{}, *d_branch[2]{}, *d_fact[2]{};
+    BlockQ8W64 *d_x_q8[2]{}, *d_attn_q8[2]{}, *d_fact_q8[2]{};
+    __half *d_logits[2]{};  // GPU1 only: [MAX_BATCH, VOCAB_SIZE]
+    __half *d_hidden_snap[2]{};  // [MAX_BATCH, NUM_TARGET_LAYERS, HIDDEN_SIZE]
+    std::vector<__half> h_logits_all;    // [VOCAB_SIZE]
+    std::vector<__half> h_logits_batch;  // [batch, VOCAB_SIZE]
+    std::vector<__half> h_hidden_snap;   // [batch, NUM_TARGET_LAYERS, HIDDEN_SIZE]
+    bool capture_hidden = false;
+    __half* h_transfer = nullptr;  // pinned host, [MAX_BATCH, HIDDEN_SIZE]
+
+    void load_pp_shard(const std::string& path, int gpu_id) {
+        GLIM_HIP_CHECK(hipSetDevice(gpu_id));
+        std::ifstream f(path, std::ios::binary);
+        if (!f) { fprintf(stderr, "[pp_engine] Cannot open %s\n", path.c_str()); std::exit(1); }
+        auto& sw = shards[gpu_id];
+        f.read(reinterpret_cast<char*>(&sw.header), sizeof(GlimHeader));
+        sw.layers.resize(NUM_LAYERS);  // indexed by global layer id
+        std::vector<GlimTensorInfo> infos(sw.header.num_tensors);
+        f.read(reinterpret_cast<char*>(infos.data()), infos.size() * sizeof(GlimTensorInfo));
+        std::vector<uint8_t> buf;
+        for (const auto& info : infos) {
+            buf.resize(info.size_bytes);
+            f.seekg(info.offset, std::ios::beg);
+            f.read(reinterpret_cast<char*>(buf.data()), info.size_bytes);
+            void* d_ptr = nullptr;
+            GLIM_HIP_CHECK(hipMalloc(&d_ptr, info.size_bytes));
+            GLIM_HIP_CHECK(hipMemcpy(d_ptr, buf.data(), info.size_bytes, hipMemcpyHostToDevice));
+            sw.all_allocs.push_back(d_ptr);
+            std::string name(info.name);
+            if (name == "token_embd.weight") sw.token_embd = (const __half*)d_ptr;
+            else if (name == "output_norm.weight") sw.output_norm = (const float*)d_ptr;
+            else if (name == "output.weight") sw.output_head = (const BlockQ4W64*)d_ptr;
+            else if (name.rfind("blk.", 0) == 0) {
+                int dot2 = name.find('.', 4);
+                int lid = std::stoi(name.substr(4, dot2 - 4));
+                std::string suf = name.substr(dot2 + 1);
+                auto& L = sw.layers[lid];
+                if (suf == "attn_norm.weight") L.attn_norm = (const float*)d_ptr;
+                else if (suf == "post_attention_norm.weight") L.post_attn_norm = (const float*)d_ptr;
+                else if (suf == "ffn_norm.weight") L.ffn_norm = (const float*)d_ptr;
+                else if (suf == "post_ffw_norm.weight") L.post_ffw_norm = (const float*)d_ptr;
+                else if (suf == "attn_q_norm.weight") L.q_norm = (const float*)d_ptr;
+                else if (suf == "attn_k_norm.weight") L.k_norm = (const float*)d_ptr;
+                else if (suf == "attn_q.weight") L.attn_q = (const BlockQ4W64*)d_ptr;
+                else if (suf == "attn_k.weight") L.attn_k = (const BlockQ4W64*)d_ptr;
+                else if (suf == "attn_v.weight") L.attn_v = (const BlockQ4W64*)d_ptr;
+                else if (suf == "attn_gate.weight") L.attn_gate = (const BlockQ4W64*)d_ptr;
+                else if (suf == "attn_output.weight") L.attn_out = (const BlockQ4W64*)d_ptr;
+                else if (suf == "ffn_gate.weight") L.ffn_gate = (const BlockQ4W64*)d_ptr;
+                else if (suf == "ffn_up.weight") L.ffn_up = (const BlockQ4W64*)d_ptr;
+                else if (suf == "ffn_down.weight") L.ffn_down = (const BlockQ4W64*)d_ptr;
+            }
+        }
+        printf("[pp_engine] Loaded %s onto GPU%d (%u tensors, layers %d..%d)\n",
+               path.c_str(), gpu_id, sw.header.num_tensors,
+               gpu_id == 0 ? 0 : 26, gpu_id == 0 ? 25 : 51);
+    }
+
+    void init(const std::string& weights_dir, int global_ctx = 131072) {
+        load_pp_shard(weights_dir + "/pp_shard0.glim", 0);
+        load_pp_shard(weights_dir + "/pp_shard1.glim", 1);
+        kv[0].init(0, 0, 26, global_ctx);
+        kv[1].init(1, 26, 26, global_ctx);
+        GLIM_HIP_CHECK(hipHostMalloc(&h_transfer, static_cast<size_t>(MAX_BATCH) * HIDDEN_SIZE * sizeof(__half),
+                                     hipHostMallocMapped));
+        h_logits_all.resize(VOCAB_SIZE);
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            GLIM_HIP_CHECK(hipStreamCreate(&streams[d]));
+            GLIM_HIP_CHECK(hipMalloc(&d_x[d], static_cast<size_t>(MAX_BATCH) * HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_h[d], static_cast<size_t>(MAX_BATCH) * HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_q[d], static_cast<size_t>(MAX_BATCH) * 4096 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_k[d], static_cast<size_t>(MAX_BATCH) * 256 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_v[d], static_cast<size_t>(MAX_BATCH) * 256 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_gate[d], static_cast<size_t>(MAX_BATCH) * 4096 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_attn_act[d], static_cast<size_t>(MAX_BATCH) * 4096 * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_branch[d], static_cast<size_t>(MAX_BATCH) * HIDDEN_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_fact[d], static_cast<size_t>(MAX_BATCH) * INTERMEDIATE_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_x_q8[d], static_cast<size_t>(MAX_BATCH) * (HIDDEN_SIZE / 64) * sizeof(BlockQ8W64)));
+            GLIM_HIP_CHECK(hipMalloc(&d_attn_q8[d], static_cast<size_t>(MAX_BATCH) * (4096 / 64) * sizeof(BlockQ8W64)));
+            GLIM_HIP_CHECK(hipMalloc(&d_fact_q8[d], static_cast<size_t>(MAX_BATCH) * (INTERMEDIATE_SIZE / 64) * sizeof(BlockQ8W64)));
+            GLIM_HIP_CHECK(hipMalloc(&d_hidden_snap[d], static_cast<size_t>(MAX_BATCH) * NUM_TARGET_LAYERS * HIDDEN_SIZE * sizeof(__half)));
+            if (d == 1) {
+                GLIM_HIP_CHECK(hipMalloc(&d_logits[d], static_cast<size_t>(MAX_BATCH) * VOCAB_SIZE * sizeof(__half)));
+            }
+        }
+    }
+
+    void get_raw_token_embd(int token_id, std::vector<__half>& out) {
+        out.resize(HIDDEN_SIZE);
+        GLIM_HIP_CHECK(hipSetDevice(0));
+        GLIM_HIP_CHECK(hipMemcpy(out.data(), shards[0].token_embd + static_cast<size_t>(token_id) * HIDDEN_SIZE,
+                                 HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToHost));
+    }
+
+    // Embedding RMS-norm (same as TP engine: CPU-side, eps=1e-5)
+    static void norm_embd(std::vector<__half>& emb) {
+        double sq = 0.0;
+        for (int k = 0; k < HIDDEN_SIZE; ++k) { double v = __half2float(emb[k]); sq += v * v; }
+        float inv = 1.0f / std::sqrt(static_cast<float>(sq / HIDDEN_SIZE) + RMS_EPS);
+        for (int k = 0; k < HIDDEN_SIZE; ++k) emb[k] = __float2half(__half2float(emb[k]) * inv);
+    }
+
+    void quantize(const __half* src, BlockQ8W64* dst, int cols, int batch, hipStream_t s) {
+        hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((cols / 64 + 3) / 4, batch), dim3(256), 0, s, src, dst, cols);
+    }
+
+    // One GPU's layer range [first_layer, first_layer+n). Batch-major buffers.
+    // Snapshot (if capture) is taken at the START of layer i = residual after layer i-1,
+    // exactly like GlimmerEngine::forward_token / forward_speculative.
+    void run_layers(int gpu, int first_layer, int n_layers, int batch_size, int base_pos) {
+        GLIM_HIP_CHECK(hipSetDevice(gpu));
+        auto& K = kv[gpu];
+        for (int li = 0; li < n_layers; ++li) {
+            int gid = first_layer + li;
+            const auto& L = shards[gpu].layers[gid];
+
+            if (capture_hidden) {
+                for (int t = 0; t < NUM_TARGET_LAYERS; ++t) {
+                    if (TARGET_LAYERS[t] != gid) continue;
+                    for (int b = 0; b < batch_size; ++b) {
+                        GLIM_HIP_CHECK(hipMemcpyAsync(d_hidden_snap[gpu] + (static_cast<size_t>(b) * NUM_TARGET_LAYERS + t) * HIDDEN_SIZE,
+                                                       d_x[gpu] + static_cast<size_t>(b) * HIDDEN_SIZE,
+                                                       HIDDEN_SIZE * sizeof(__half),
+                                                       hipMemcpyDeviceToDevice, streams[gpu]));
+                    }
+                }
+            }
+
+            int attn_len_base = K.get_attn_len(li);           // length BEFORE this batch
+            int write_slot_base = K.get_write_slot(li, base_pos);
+            int max_slots = K.layers[li].max_slots;
+
+            hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[gpu],
+                               d_x[gpu], L.attn_norm, d_h[gpu], HIDDEN_SIZE, RMS_EPS);
+            quantize(d_h[gpu], d_x_q8[gpu], HIDDEN_SIZE, batch_size, streams[gpu]);
+            hipLaunchKernelGGL(fused_qkvg_q4_q8_sdot4_kernel, dim3((4096 + 2 * 256 + 4096 + 3) / 4), dim3(256), 0, streams[gpu],
+                               L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8[gpu],
+                               d_q[gpu], d_k[gpu], d_v[gpu], d_gate[gpu],
+                               4096, 256, 4096, HIDDEN_SIZE, batch_size);
+
+            for (int b = 0; b < batch_size; ++b) {
+                int slot = (write_slot_base + b) % max_slots;
+                hipLaunchKernelGGL(qk_norm_rope_kv_cache_kernel, dim3(NUM_HEADS + NUM_KV_HEADS), dim3(64), 0, streams[gpu],
+                                   d_q[gpu] + static_cast<size_t>(b) * 4096, d_k[gpu] + static_cast<size_t>(b) * 256,
+                                   d_v[gpu] + static_cast<size_t>(b) * 256,
+                                   L.q_norm, L.k_norm, K.layers[li].d_k, K.layers[li].d_v,
+                                   NUM_HEADS, NUM_KV_HEADS, base_pos + b, slot, ROPE_THETA, RMS_EPS);
+                hipLaunchKernelGGL(gated_attn_decode_f16_kernel, dim3(NUM_HEADS), dim3(64), 0, streams[gpu],
+                                   d_q[gpu] + static_cast<size_t>(b) * 4096, K.layers[li].d_k, K.layers[li].d_v,
+                                   d_gate[gpu] + static_cast<size_t>(b) * 4096, d_attn_act[gpu] + static_cast<size_t>(b) * 4096,
+                                   NUM_HEADS, NUM_KV_HEADS, attn_len_base + b + 1, max_slots);
+            }
+
+            quantize(d_attn_act[gpu], d_attn_q8[gpu], 4096, batch_size, streams[gpu]);
+            hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[gpu],
+                               L.attn_out, d_attn_q8[gpu], d_branch[gpu], HIDDEN_SIZE, 4096, batch_size);
+            hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[gpu],
+                               d_branch[gpu], L.post_attn_norm, d_x[gpu], L.ffn_norm, d_h[gpu], HIDDEN_SIZE, RMS_EPS);
+
+            quantize(d_h[gpu], d_x_q8[gpu], HIDDEN_SIZE, batch_size, streams[gpu]);
+            hipLaunchKernelGGL(fused_gate_up_swiglu_q4_q8_sdot4_kernel, dim3((INTERMEDIATE_SIZE + 3) / 4), dim3(256), 0, streams[gpu],
+                               L.ffn_gate, L.ffn_up, d_x_q8[gpu], d_fact[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
+            quantize(d_fact[gpu], d_fact_q8[gpu], INTERMEDIATE_SIZE, batch_size, streams[gpu]);
+            hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[gpu],
+                               L.ffn_down, d_fact_q8[gpu], d_branch[gpu], HIDDEN_SIZE, INTERMEDIATE_SIZE, batch_size);
+            hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[gpu],
+                               d_branch[gpu], L.post_ffw_norm, d_x[gpu], nullptr, nullptr, HIDDEN_SIZE, RMS_EPS);
+        }
+    }
+
+    // Single handoff GPU0 -> pinned host -> GPU1 (the ONLY inter-GPU transfer per pass)
+    void handoff(int batch_size) {
+        GLIM_HIP_CHECK(hipSetDevice(0));
+        GLIM_HIP_CHECK(hipStreamSynchronize(streams[0]));
+        GLIM_HIP_CHECK(hipMemcpy(h_transfer, d_x[0], static_cast<size_t>(batch_size) * HIDDEN_SIZE * sizeof(__half),
+                                 hipMemcpyDeviceToHost));
+        GLIM_HIP_CHECK(hipSetDevice(1));
+        GLIM_HIP_CHECK(hipMemcpyAsync(d_x[1], h_transfer, static_cast<size_t>(batch_size) * HIDDEN_SIZE * sizeof(__half),
+                                       hipMemcpyHostToDevice, streams[1]));
+    }
+
+    // Merge per-GPU hidden snaps into host batch-major layout [batch, 5, HIDDEN]
+    void merge_hidden_snaps(int batch_size) {
+        h_hidden_snap.resize(static_cast<size_t>(batch_size) * NUM_TARGET_LAYERS * HIDDEN_SIZE);
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            GLIM_HIP_CHECK(hipStreamSynchronize(streams[d]));
+            // GPU0 holds target layers 2,14 (t=0,1); GPU1 holds 26,38,50 (t=2,3,4).
+            // d_hidden_snap[d] is already in the same (b*5+t)*HIDDEN layout, but
+            // only its own slots are valid; copy slot-by-slot to be safe.
+            for (int t = 0; t < NUM_TARGET_LAYERS; ++t) {
+                bool mine = (d == 0) ? (TARGET_LAYERS[t] < 26) : (TARGET_LAYERS[t] >= 26);
+                if (!mine) continue;
+                for (int b = 0; b < batch_size; ++b) {
+                    size_t off = (static_cast<size_t>(b) * NUM_TARGET_LAYERS + t) * HIDDEN_SIZE;
+                    GLIM_HIP_CHECK(hipMemcpy(h_hidden_snap.data() + off, d_hidden_snap[d] + off,
+                                             HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToHost));
+                }
+            }
+        }
+    }
+
+    void run_head(int batch_size) {  // GPU1: output_norm + full output head
+        GLIM_HIP_CHECK(hipSetDevice(1));
+        hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[1],
+                           d_x[1], shards[1].output_norm, d_h[1], HIDDEN_SIZE, RMS_EPS);
+        quantize(d_h[1], d_x_q8[1], HIDDEN_SIZE, batch_size, streams[1]);
+        hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((VOCAB_SIZE + 3) / 4), dim3(256), 0, streams[1],
+                           shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, batch_size);
+        hipLaunchKernelGGL(apply_logit_scale_softcap_kernel,
+                           dim3((static_cast<size_t>(batch_size) * VOCAB_SIZE + 255) / 256), dim3(256), 0, streams[1],
+                           d_logits[1], batch_size * VOCAB_SIZE, LOGIT_SCALE, LOGIT_SOFTCAP);
+    }
+
+    static int argmax_row(const __half* row) {
+        int best = 0; float bv = -1e30f;
+        for (int v = 0; v < VOCAB_SIZE; ++v) {
+            float val = __half2float(row[v]);
+            if (val > bv) { bv = val; best = v; }
+        }
+        return best;
+    }
+
+    int forward_token(int token_id) {
+        int pos = kv[0].cur_seq_len;
+        std::vector<__half> emb;
+        get_raw_token_embd(token_id, emb);
+        norm_embd(emb);
+        GLIM_HIP_CHECK(hipSetDevice(0));
+        GLIM_HIP_CHECK(hipMemcpyAsync(d_x[0], emb.data(), HIDDEN_SIZE * sizeof(__half),
+                                       hipMemcpyHostToDevice, streams[0]));
+        run_layers(0, 0, 26, 1, pos);
+        handoff(1);
+        run_layers(1, 26, 26, 1, pos);
+        run_head(1);
+        if (capture_hidden) merge_hidden_snaps(1);
+        GLIM_HIP_CHECK(hipSetDevice(1));
+        GLIM_HIP_CHECK(hipStreamSynchronize(streams[1]));
+        GLIM_HIP_CHECK(hipMemcpy(h_logits_all.data(), d_logits[1], VOCAB_SIZE * sizeof(__half),
+                                 hipMemcpyDeviceToHost));
+        kv[0].cur_seq_len++;
+        kv[1].cur_seq_len++;
+        return argmax_row(h_logits_all.data());
+    }
+
+    // LM Head for drafter unary logits (GPU1 only). Mirrors
+    // GlimmerEngine::compute_batch_logits_from_hidden: NO output_norm (h_block
+    // is already the drafter's residual output, same as in the TP path).
+    void compute_batch_logits_from_hidden(const __half* h_host, int count, std::vector<__half>& out_logits) {
+        out_logits.resize(static_cast<size_t>(count) * VOCAB_SIZE);
+        GLIM_HIP_CHECK(hipSetDevice(1));
+        GLIM_HIP_CHECK(hipMemcpyAsync(d_x[1], h_host, static_cast<size_t>(count) * HIDDEN_SIZE * sizeof(__half),
+                                       hipMemcpyHostToDevice, streams[1]));
+        quantize(d_x[1], d_x_q8[1], HIDDEN_SIZE, count, streams[1]);
+        hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((VOCAB_SIZE + 3) / 4), dim3(256), 0, streams[1],
+                           shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, count);
+        hipLaunchKernelGGL(apply_logit_scale_softcap_kernel,
+                           dim3((static_cast<size_t>(count) * VOCAB_SIZE + 255) / 256), dim3(256), 0, streams[1],
+                           d_logits[1], count * VOCAB_SIZE, LOGIT_SCALE, LOGIT_SOFTCAP);
+        GLIM_HIP_CHECK(hipStreamSynchronize(streams[1]));
+        GLIM_HIP_CHECK(hipMemcpy(out_logits.data(), d_logits[1],
+                                 static_cast<size_t>(count) * VOCAB_SIZE * sizeof(__half), hipMemcpyDeviceToHost));
+    }
+
+    // Batch verify: anchor + K draft tokens (K+1 <= 16) through all 52 layers.
+    // Accepts the matching prefix + 1 bonus token (same accept rule as TP engine),
+    // rolls both KV caches back to the exact accepted position.
+    int forward_speculative(const int cur_tok, const std::vector<int>& draft_tokens,
+                            std::vector<int>& out_tokens) {
+        out_tokens.clear();
+        int verify_pos = kv[0].cur_seq_len;
+        int num_draft = static_cast<int>(draft_tokens.size());
+        if (num_draft == 0 || num_draft + 1 > MAX_BATCH) {
+            capture_hidden = true;
+            int next = forward_token(cur_tok);
+            capture_hidden = false;
+            out_tokens.push_back(next);
+            return 1;
+        }
+        int batch_size = num_draft + 1;
+        std::vector<int> batch_toks(batch_size);
+        batch_toks[0] = cur_tok;
+        for (int i = 0; i < num_draft; ++i) batch_toks[i + 1] = draft_tokens[i];
+
+        GLIM_HIP_CHECK(hipSetDevice(0));
+        for (int b = 0; b < batch_size; ++b) {
+            std::vector<__half> emb;
+            get_raw_token_embd(batch_toks[b], emb);
+            norm_embd(emb);
+            GLIM_HIP_CHECK(hipMemcpyAsync(d_x[0] + static_cast<size_t>(b) * HIDDEN_SIZE, emb.data(),
+                                           HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice, streams[0]));
+        }
+        bool saved_capture = capture_hidden;
+        capture_hidden = true;
+        run_layers(0, 0, 26, batch_size, verify_pos);
+        handoff(batch_size);
+        run_layers(1, 26, 26, batch_size, verify_pos);
+        run_head(batch_size);
+        merge_hidden_snaps(batch_size);
+        capture_hidden = saved_capture;
+
+        GLIM_HIP_CHECK(hipSetDevice(1));
+        GLIM_HIP_CHECK(hipStreamSynchronize(streams[1]));
+        h_logits_batch.resize(static_cast<size_t>(batch_size) * VOCAB_SIZE);
+        GLIM_HIP_CHECK(hipMemcpy(h_logits_batch.data(), d_logits[1],
+                                 h_logits_batch.size() * sizeof(__half), hipMemcpyDeviceToHost));
+
+        int n_acc = 0;
+        for (int b = 0; b < batch_size; ++b) {
+            const __half* row = h_logits_batch.data() + static_cast<size_t>(b) * VOCAB_SIZE;
+            int best_id = argmax_row(row);
+            out_tokens.push_back(best_id);
+            n_acc++;
+            if (b >= num_draft || best_id != draft_tokens[b]) break;
+        }
+        int final_seq_len = verify_pos + n_acc;
+        kv[0].rollback(final_seq_len);
+        kv[1].rollback(final_seq_len);
+        return n_acc;
+    }
+};
+
+} // namespace glimmer
