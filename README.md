@@ -15,12 +15,22 @@ Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch f
 - **OpenAI-Compatible HTTP / SSE Server (`src/server.hpp`, `src/tokenizer.hpp`):**
   - Native POSIX socket server supporting `GET /health`, `GET /v1/models`, and `POST /v1/chat/completions` (`stream: true` via `text/event-stream` and `stream: false`) with built-in GPT-2 byte-level BPE tokenizer.
 
-## Benchmarks (`Muse-Glimmer-1.5-30B` Dense 30B, 52 Layers, `2x MI50 32GB`)
+- **Pipeline Parallelism (`PP=2`, `src/pp_engine.hpp`, `tools/repack_tp_to_pp.py`):**
+  - Repacks the `TP=2` shards into `PP=2` (GPU0 = `token_embd` + layers `0..25`, GPU1 = layers `26..51` + head) by byte-exact concat — **no requantization, zero precision loss**.
+  - Exactly **one** inter-GPU handoff per forward pass (`d_x [batch, 6656]` through a pinned host buffer) instead of 104 PCIe AllReduce barriers.
+  - All projections use the hardware `sdot4` (`v_dot4_i32_i8`) `Q4_W64 × Q8_W64` batch GEMM.
+
+## Benchmarks (`Muse-Glimmer-1.5-30B` Dense 30B, 52 Layers, `2x MI50 16GB`)
 
 | Mode | Precision / Layout | Speed | Latency | Avg Accepted |
 | :--- | :--- | :---: | :---: | :---: |
-| Standard Decode (`bs=1`) | `Q4_W64` + Fused `QKVGate` / `GateUpSwiGLU` | **24.92 tok/s** | `40.14 ms/tok` | `1.00 tok/step` |
-| Speculative (`--spec`, `DFlash-2`) | `Q4_W64` + `FP16` Conv + Single-Pass Verify | **26.54 tok/s** | `37.67 ms/tok` | `2.42 tok/step` |
+| llama.cpp reference (`--spec-draft`) | `Q4_K_XL` + DFlash draft | 37.9 tok/s | — | — |
+| TP=2 Standard Decode (`bs=1`) | `Q4_W64` + Fused `QKVGate` / `GateUpSwiGLU` | **27.19 tok/s** | `36.78 ms/tok` | `1.00 tok/step` |
+| TP=2 Speculative (`--spec`, `DFlash-2`) | `Q4_W64` + `FP16` Conv + Single-Pass Verify | **26.54 tok/s** | `37.67 ms/tok` | `2.42 tok/step` |
+| PP=2 Standard Decode (`--pp`, `bs=1`) | `sdot4` `Q4×Q8` + single handoff | *pending VRAM* | — | — |
+| PP=2 Speculative (`--pp --spec`) | `sdot4` + full `block_size=16` window | *pending VRAM* | — | — |
+
+> **PP=2 benchmark status:** engine built and verified (byte-exact repack, structural + batch-offset review, TP path no-regression). The full `PP=2` run needs ~15.6 GB VRAM; the host's `ruby-llm` backend (Qwen4-35B, ~15 GB/card) must be paused to free HBM2. Benchmark will be filled in once VRAM is available.
 
 ## Build & Run
 ```bash
@@ -33,6 +43,11 @@ cmake .. -DCMAKE_BUILD_TYPE=Release && make -j\$(nproc)
 
 # Speculative DFlash-2 CLI decode
 ./glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
+
+# Pipeline Parallelism (PP=2) — requires repacked weights:
+python3 tools/repack_tp_to_pp.py --weights ~/glimmer-gfx906/weights
+./glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --pp
+./glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --pp --spec
 
 # OpenAI-compatible HTTP/SSE server with DFlash-2
 ./glimmer-cli --weights /work/weights --port 8089 --spec
