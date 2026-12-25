@@ -56,6 +56,14 @@ struct __attribute__((packed)) BlockQ4W64 {
     uint16_t d_fp16;   // FP16 масштаб блока
     uint8_t  qs[32];   // qs[t]: low nibble = w[t] + 8, high nibble = w[t + 32] + 8
 };
+
+struct BlockQ8W64 {
+    uint16_t d_fp16;
+    uint16_t pad;
+    int32_t qs[16]; // 64 signed int8 значений (qs[0..7] = 0..31, qs[8..15] = 32..63)
+};
+static_assert(sizeof(BlockQ8W64) == 68, "BlockQ8W64 must be 68 bytes");
+
 static_assert(sizeof(BlockQ4W64) == 34, "BlockQ4W64 must be exactly 34 bytes");
 
 constexpr int Q4_W64_GROUP_SIZE = 64;

@@ -432,4 +432,220 @@ __global__ void fused_gate_up_swiglu_q4_w64_kernel(
     }
 }
 
+
+
+// ============================================================================
+// Онлайн-квантование FP16 вектора [batch_size, cols] -> BlockQ8W64 (1 wave64 = 1 блок из 64)
+// ============================================================================
+__global__ void quantize_f16_to_q8_w64_kernel(
+    const __half* __restrict__ x,
+    BlockQ8W64* __restrict__ out,
+    int cols
+) {
+    int tid = threadIdx.x;
+    int wave_id = tid >> 6;
+    int lane = tid & 63;
+    int num_blocks = cols >> 6;
+    int g_blk = blockIdx.x * 4 + wave_id;
+    int b = blockIdx.y;
+    if (g_blk >= num_blocks) return;
+
+    const __half* src = x + (static_cast<size_t>(b) * num_blocks + g_blk) * 64;
+    float v = __half2float(src[lane]);
+    float amax = fabsf(v);
+    for (int o = 32; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor(amax, o, 64));
+    }
+
+    float d = amax / 127.0f;
+    float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * inv_d);
+    q = max(-127, min(127, q));
+    uint32_t uq = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
+
+    // Собираем 4 соседних int8 в один int32_t по группам из 4 потоков
+    uint32_t q0 = __shfl(uq, (lane & ~3) + 0, 64);
+    uint32_t q1 = __shfl(uq, (lane & ~3) + 1, 64);
+    uint32_t q2 = __shfl(uq, (lane & ~3) + 2, 64);
+    uint32_t q3 = __shfl(uq, (lane & ~3) + 3, 64);
+
+    BlockQ8W64* dst = out + static_cast<size_t>(b) * num_blocks + g_blk;
+    if (lane == 0) {
+        dst->d_fp16 = __half_as_ushort(__float2half(d));
+        dst->pad = 0;
+    }
+    if ((lane & 3) == 0) {
+        dst->qs[lane >> 2] = static_cast<int32_t>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+    }
+}
+
+// ============================================================================
+// Аппаратный sdot4 (v_dot4_i32_i8) GEMM: Q4_W64 x Q8_W64 (8-way batch)
+// ============================================================================
+__global__ void gemm_q4_q8_sdot4_kernel(
+    const BlockQ4W64* __restrict__ weights,
+    const BlockQ8W64* __restrict__ x_q8,
+    __half* __restrict__ y,
+    int rows, int cols, int batch_size
+) {
+    int tid = threadIdx.x, wave_id = tid >> 6, lane_id = tid & 63;
+    int row = blockIdx.x * 4 + wave_id;
+    if (row >= rows) return;
+
+    int num_blocks = cols >> 6;
+    const BlockQ4W64* row_ptr = weights + static_cast<size_t>(row) * num_blocks;
+    int sub_blk = lane_id >> 3, sub_lane = lane_id & 7, byte_off = sub_lane * 4;
+
+    for (int m_base = 0; m_base < batch_size; m_base += 8) {
+        int m_cnt = min(8, batch_size - m_base);
+        float acc[8] = {0.0f};
+
+        for (int b = sub_blk; b < num_blocks; b += 8) {
+            const BlockQ4W64* blk = row_ptr + b;
+            float dw = __half2float(__ushort_as_half(blk->d_fp16));
+            const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs + byte_off);
+            uint32_t packed = static_cast<uint32_t>(q16[0]) | (static_cast<uint32_t>(q16[1]) << 16);
+
+            // Беззаёмная распаковка 8 нибблов в два signed int8x4
+            int32_t w_lo = static_cast<int32_t>(((packed & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+            int32_t w_hi = static_cast<int32_t>((((packed >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < m_cnt) {
+                    const BlockQ8W64* xblk = x_q8 + static_cast<size_t>(m_base + m) * num_blocks + b;
+                    float dx = __half2float(__ushort_as_half(xblk->d_fp16));
+                    int32_t isum = __builtin_amdgcn_sdot4(w_lo, xblk->qs[sub_lane], 0, false);
+                    isum = __builtin_amdgcn_sdot4(w_hi, xblk->qs[sub_lane + 8], isum, false);
+                    acc[m] += (dw * dx) * static_cast<float>(isum);
+                }
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < m_cnt) {
+                for (int o = 32; o > 0; o >>= 1) acc[m] += __shfl_down(acc[m], o, 64);
+                if (lane_id == 0) y[static_cast<size_t>(m_base + m) * rows + row] = __float2half(acc[m]);
+            }
+        }
+    }
+}
+
+__global__ void fused_qkvg_q4_q8_sdot4_kernel(
+    const BlockQ4W64* __restrict__ w_q, const BlockQ4W64* __restrict__ w_k,
+    const BlockQ4W64* __restrict__ w_v, const BlockQ4W64* __restrict__ w_g,
+    const BlockQ8W64* __restrict__ x_q8,
+    __half* __restrict__ y_q, __half* __restrict__ y_k,
+    __half* __restrict__ y_v, __half* __restrict__ y_g,
+    int rows_q, int rows_kv, int rows_g, int cols, int batch_size
+) {
+    int tid = threadIdx.x, wave_id = tid >> 6, lane_id = tid & 63;
+    int gid = blockIdx.x * 4 + wave_id;
+    int total_rows = rows_q + 2 * rows_kv + rows_g;
+    if (gid >= total_rows) return;
+
+    const BlockQ4W64* w_mat = nullptr;
+    __half* y_mat = nullptr;
+    int local_row = 0, mat_rows = 0;
+    if (gid < rows_q) { w_mat = w_q; y_mat = y_q; local_row = gid; mat_rows = rows_q; }
+    else if (gid < rows_q + rows_kv) { w_mat = w_k; y_mat = y_k; local_row = gid - rows_q; mat_rows = rows_kv; }
+    else if (gid < rows_q + 2 * rows_kv) { w_mat = w_v; y_mat = y_v; local_row = gid - rows_q - rows_kv; mat_rows = rows_kv; }
+    else { w_mat = w_g; y_mat = y_g; local_row = gid - rows_q - 2 * rows_kv; mat_rows = rows_g; }
+
+    int num_blocks = cols >> 6;
+    const BlockQ4W64* row_ptr = w_mat + static_cast<size_t>(local_row) * num_blocks;
+    int sub_blk = lane_id >> 3, sub_lane = lane_id & 7, byte_off = sub_lane * 4;
+
+    for (int m_base = 0; m_base < batch_size; m_base += 8) {
+        int m_cnt = min(8, batch_size - m_base);
+        float acc[8] = {0.0f};
+
+        for (int b = sub_blk; b < num_blocks; b += 8) {
+            const BlockQ4W64* blk = row_ptr + b;
+            float dw = __half2float(__ushort_as_half(blk->d_fp16));
+            const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs + byte_off);
+            uint32_t packed = static_cast<uint32_t>(q16[0]) | (static_cast<uint32_t>(q16[1]) << 16);
+
+            int32_t w_lo = static_cast<int32_t>(((packed & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+            int32_t w_hi = static_cast<int32_t>((((packed >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < m_cnt) {
+                    const BlockQ8W64* xblk = x_q8 + static_cast<size_t>(m_base + m) * num_blocks + b;
+                    float dx = __half2float(__ushort_as_half(xblk->d_fp16));
+                    int32_t isum = __builtin_amdgcn_sdot4(w_lo, xblk->qs[sub_lane], 0, false);
+                    isum = __builtin_amdgcn_sdot4(w_hi, xblk->qs[sub_lane + 8], isum, false);
+                    acc[m] += (dw * dx) * static_cast<float>(isum);
+                }
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < m_cnt) {
+                for (int o = 32; o > 0; o >>= 1) acc[m] += __shfl_down(acc[m], o, 64);
+                if (lane_id == 0) y_mat[static_cast<size_t>(m_base + m) * mat_rows + local_row] = __float2half(acc[m]);
+            }
+        }
+    }
+}
+
+__global__ void fused_gate_up_swiglu_q4_q8_sdot4_kernel(
+    const BlockQ4W64* __restrict__ w_gate, const BlockQ4W64* __restrict__ w_up,
+    const BlockQ8W64* __restrict__ x_q8, __half* __restrict__ y_act,
+    int rows, int cols, int batch_size
+) {
+    int tid = threadIdx.x, wave_id = tid >> 6, lane_id = tid & 63;
+    int row = blockIdx.x * 4 + wave_id;
+    if (row >= rows) return;
+
+    int num_blocks = cols >> 6;
+    const BlockQ4W64* g_ptr = w_gate + static_cast<size_t>(row) * num_blocks;
+    const BlockQ4W64* u_ptr = w_up   + static_cast<size_t>(row) * num_blocks;
+    int sub_blk = lane_id >> 3, sub_lane = lane_id & 7, byte_off = sub_lane * 4;
+
+    for (int m_base = 0; m_base < batch_size; m_base += 8) {
+        int m_cnt = min(8, batch_size - m_base);
+        float g[8] = {0.0f}, u[8] = {0.0f};
+
+        for (int b = sub_blk; b < num_blocks; b += 8) {
+            const BlockQ4W64* blkg = g_ptr + b;
+            float dg = __half2float(__ushort_as_half(blkg->d_fp16));
+            const uint16_t* qg16 = reinterpret_cast<const uint16_t*>(blkg->qs + byte_off);
+            uint32_t pg = static_cast<uint32_t>(qg16[0]) | (static_cast<uint32_t>(qg16[1]) << 16);
+            int32_t wg_lo = static_cast<int32_t>(((pg & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+            int32_t wg_hi = static_cast<int32_t>((((pg >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+
+            const BlockQ4W64* blku = u_ptr + b;
+            float du = __half2float(__ushort_as_half(blku->d_fp16));
+            const uint16_t* qu16 = reinterpret_cast<const uint16_t*>(blku->qs + byte_off);
+            uint32_t pu = static_cast<uint32_t>(qu16[0]) | (static_cast<uint32_t>(qu16[1]) << 16);
+            int32_t wu_lo = static_cast<int32_t>(((pu & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+            int32_t wu_hi = static_cast<int32_t>((((pu >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < m_cnt) {
+                    const BlockQ8W64* xblk = x_q8 + static_cast<size_t>(m_base + m) * num_blocks + b;
+                    float dx = __half2float(__ushort_as_half(xblk->d_fp16));
+                    int32_t xlo = xblk->qs[sub_lane], xhi = xblk->qs[sub_lane + 8];
+                    int32_t ig = __builtin_amdgcn_sdot4(wg_lo, xlo, 0, false);
+                    ig = __builtin_amdgcn_sdot4(wg_hi, xhi, ig, false);
+                    int32_t iu = __builtin_amdgcn_sdot4(wu_lo, xlo, 0, false);
+                    iu = __builtin_amdgcn_sdot4(wu_hi, xhi, iu, false);
+                    g[m] += (dg * dx) * static_cast<float>(ig);
+                    u[m] += (du * dx) * static_cast<float>(iu);
+                }
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < m_cnt) {
+                for (int o = 32; o > 0; o >>= 1) { g[m] += __shfl_down(g[m], o, 64); u[m] += __shfl_down(u[m], o, 64); }
+                if (lane_id == 0) y_act[static_cast<size_t>(m_base + m) * rows + row] = __float2half((g[m] / (1.0f + expf(-g[m]))) * u[m]);
+            }
+        }
+    }
+}
+
 } // namespace glimmer
