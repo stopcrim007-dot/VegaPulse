@@ -55,8 +55,8 @@ struct ShardWeights {
 __global__ void quantize_f16_to_q8_w64_kernel(const __half*, BlockQ8W64*, int);
 __global__ void fused_rmsnorm_quantize_q8_kernel(const __half*, const float*, BlockQ8W64*, int, float);
 __global__ void fused_post_res_pre_norm_q8_kernel(const __half*, const float*, __half*, const float*, BlockQ8W64*, int, float);
-__global__ void gemm_q4_q8_4row_reg_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
-__global__ void fused_qkvg_4row_reg_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ8W64*, __half*, __half*, __half*, __half*, int, int, int, int, int);
+__global__ void gemm_q4_q8_2row_reg_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
+__global__ void fused_qkvg_2row_reg_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ8W64*, __half*, __half*, __half*, __half*, int, int, int, int, int);
 __global__ void swiglu_mul_f16_kernel(const __half*, const __half*, __half*, int);
 __global__ void qk_norm_rope_kv_batch_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, int, int, int, int, int, float, float);
 __global__ void gated_attn_batch_f16_kernel(const __half*, const __half*, const __half*, const __half*, __half*, int, int, int, int);
@@ -355,16 +355,22 @@ public:
                                  HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToHost));
     }
 
+    const __half* d_gpu0_topk_src = nullptr;
     void compute_batch_topk16_from_hidden(const __half* h_host, int count,
                                           std::vector<std::vector<int>>& out_ids,
                                           std::vector<std::vector<float>>& out_vals) {
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));
-            GLIM_HIP_CHECK(hipMemcpyAsync(d_x_batch[d], h_host, static_cast<size_t>(count) * HIDDEN_SIZE * sizeof(__half),
-                                          hipMemcpyHostToDevice, streams[d]));
+            if (d == 0 && d_gpu0_topk_src != nullptr) {
+                GLIM_HIP_CHECK(hipMemcpyAsync(d_x_batch[0], d_gpu0_topk_src, static_cast<size_t>(count) * HIDDEN_SIZE * sizeof(__half),
+                                              hipMemcpyDeviceToDevice, streams[0]));
+            } else {
+                GLIM_HIP_CHECK(hipMemcpyAsync(d_x_batch[d], h_host, static_cast<size_t>(count) * HIDDEN_SIZE * sizeof(__half),
+                                              hipMemcpyHostToDevice, streams[d]));
+            }
             if (count >= 2 && count <= 6) {
                 hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, count), dim3(256), 0, streams[d], d_x_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
-                hipLaunchKernelGGL(gemm_q4_q8_4row_reg_kernel, dim3((vocab_per_shard + 15) / 16), dim3(256), 0, streams[d],
+                hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((vocab_per_shard + 7) / 8), dim3(256), 0, streams[d],
                                    shards[d].output_head, d_x_q8_tp[d], d_logits_batch[d], vocab_per_shard, HIDDEN_SIZE, count);
             } else {
                 hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((vocab_per_shard + 3) / 4), dim3(256), 0, streams[d],
@@ -486,7 +492,7 @@ public:
                 hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d], d_x_batch[d], L.attn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
                 if (batch_size >= 2 && batch_size <= 6) {
                     hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
-                    hipLaunchKernelGGL(fused_qkvg_4row_reg_kernel, dim3((4352 + 15) / 16), dim3(256), 0, streams[d], L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8_tp[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, batch_size);
+                    hipLaunchKernelGGL(fused_qkvg_2row_reg_kernel, dim3((4352 + 7) / 8), dim3(256), 0, streams[d], L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8_tp[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, batch_size);
                 } else {
                     hipLaunchKernelGGL(fused_qkvg_q4_w64_kernel, dim3((4352 + 3) / 4), dim3(256), 0, streams[d], L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_h_batch[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, batch_size);
                 }
@@ -494,7 +500,7 @@ public:
                 hipLaunchKernelGGL(gated_attn_batch_f16_kernel, dim3(16, batch_size), dim3(64), 0, streams[d], d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d], 16, 1, attn_len_base, max_slots);
                 if (batch_size >= 2 && batch_size <= 6) {
                     hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((2048 / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_attn_act_batch[d], d_attn_q8_tp[d], 2048);
-                    hipLaunchKernelGGL(gemm_q4_q8_4row_reg_kernel, dim3((HIDDEN_SIZE + 15) / 16), dim3(256), 0, streams[d], L.attn_out, d_attn_q8_tp[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, batch_size);
+                    hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8), dim3(256), 0, streams[d], L.attn_out, d_attn_q8_tp[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, batch_size);
                 } else {
                     hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[d], L.attn_out, d_attn_act_batch[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, batch_size);
                 }
@@ -512,11 +518,11 @@ public:
                 const auto& L = shards[d].layers[i];
                 if (batch_size >= 2 && batch_size <= 6) {
                     hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
-                    hipLaunchKernelGGL(gemm_q4_q8_4row_reg_kernel, dim3((9984 + 15) / 16), dim3(256), 0, streams[d], L.ffn_gate, d_x_q8_tp[d], d_fact_batch[d], 9984, HIDDEN_SIZE, batch_size);
-                    hipLaunchKernelGGL(gemm_q4_q8_4row_reg_kernel, dim3((9984 + 15) / 16), dim3(256), 0, streams[d], L.ffn_up, d_x_q8_tp[d], d_up_batch[d], 9984, HIDDEN_SIZE, batch_size);
+                    hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((9984 + 7) / 8), dim3(256), 0, streams[d], L.ffn_gate, d_x_q8_tp[d], d_fact_batch[d], 9984, HIDDEN_SIZE, batch_size);
+                    hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((9984 + 7) / 8), dim3(256), 0, streams[d], L.ffn_up, d_x_q8_tp[d], d_up_batch[d], 9984, HIDDEN_SIZE, batch_size);
                     hipLaunchKernelGGL(swiglu_mul_f16_kernel, dim3((batch_size * 9984 + 255) / 256), dim3(256), 0, streams[d], d_fact_batch[d], d_up_batch[d], d_fact_batch[d], batch_size * 9984);
                     hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((9984 / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_fact_batch[d], d_fact_q8_tp[d], 9984);
-                    hipLaunchKernelGGL(gemm_q4_q8_4row_reg_kernel, dim3((HIDDEN_SIZE + 15) / 16), dim3(256), 0, streams[d], L.ffn_down, d_fact_q8_tp[d], d_ffn_part_batch[d], HIDDEN_SIZE, 9984, batch_size);
+                    hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8), dim3(256), 0, streams[d], L.ffn_down, d_fact_q8_tp[d], d_ffn_part_batch[d], HIDDEN_SIZE, 9984, batch_size);
                 } else {
                     hipLaunchKernelGGL(fused_gate_up_swiglu_q4_w64_kernel, dim3((9984 + 3) / 4), dim3(256), 0, streams[d], L.ffn_gate, L.ffn_up, d_h_batch[d], d_fact_batch[d], 9984, HIDDEN_SIZE, batch_size);
                     hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[d], L.ffn_down, d_fact_batch[d], d_ffn_part_batch[d], HIDDEN_SIZE, 9984, batch_size);
@@ -535,7 +541,7 @@ public:
             hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d], d_x_batch[d], shards[d].output_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
             if (batch_size >= 2 && batch_size <= 6) {
                 hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
-                hipLaunchKernelGGL(gemm_q4_q8_4row_reg_kernel, dim3((vocab_per_shard + 15) / 16), dim3(256), 0, streams[d], shards[d].output_head, d_x_q8_tp[d], d_logits_batch[d], vocab_per_shard, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((vocab_per_shard + 7) / 8), dim3(256), 0, streams[d], shards[d].output_head, d_x_q8_tp[d], d_logits_batch[d], vocab_per_shard, HIDDEN_SIZE, batch_size);
             } else {
                 hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((vocab_per_shard + 3) / 4), dim3(256), 0, streams[d], shards[d].output_head, d_h_batch[d], d_logits_batch[d], vocab_per_shard, HIDDEN_SIZE, batch_size);
             }

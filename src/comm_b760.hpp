@@ -204,7 +204,7 @@ public:
                                    const float* pre_w[2], __half* d_norm_out[2],
                                    int batch_size, int cols, float eps, hipStream_t streams[2]) {
         int num_elems = batch_size * cols;
-        int block = 256;
+        int block = 64;
         int grid_push = ((num_elems + 7) / 8 + block - 1) / block;
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));
