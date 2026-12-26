@@ -167,8 +167,8 @@ int main(int argc, char** argv) {
                 generated++;
             }
         } else {
-            auto lm_cb = [&pp_engine](const __half* h_blk, int cnt, std::vector<__half>& out_l) {
-                pp_engine.compute_batch_logits_from_hidden(h_blk, cnt, out_l);
+            auto lm_cb = [&pp_engine](const __half* h_blk, int cnt, std::vector<std::vector<int>>& ids, std::vector<std::vector<float>>& vals) {
+                pp_engine.compute_batch_topk16_from_hidden(h_blk, cnt, ids, vals);
             };
             std::vector<__half> anchor_embd;
             std::vector<int> accepted;
@@ -308,8 +308,8 @@ int main(int argc, char** argv) {
                     next_tok = engine.forward_token(next_tok);
                 }
             } else {
-                auto lm_cb = [&engine](const __half* h_blk, int cnt, std::vector<__half>& out_l) {
-                    engine.compute_batch_logits_from_hidden(h_blk, cnt, out_l);
+                auto lm_cb = [&engine](const __half* h_blk, int cnt, std::vector<std::vector<int>>& ids, std::vector<std::vector<float>>& vals) {
+                    engine.compute_batch_topk16_from_hidden(h_blk, cnt, ids, vals);
                 };
                 std::vector<__half> anchor_embd;
                 std::vector<int> accepted;
@@ -454,8 +454,8 @@ int main(int argc, char** argv) {
             generated++;
         }
     } else {
-        auto lm_cb = [&engine](const __half* h_blk, int cnt, std::vector<__half>& out_l) {
-            engine.compute_batch_logits_from_hidden(h_blk, cnt, out_l);
+        auto lm_cb = [&engine](const __half* h_blk, int cnt, std::vector<std::vector<int>>& ids, std::vector<std::vector<float>>& vals) {
+            engine.compute_batch_topk16_from_hidden(h_blk, cnt, ids, vals);
         };
         std::vector<__half> anchor_embd;
         std::vector<int> accepted;

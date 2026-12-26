@@ -106,7 +106,9 @@ public:
     __half *d_x[2]{}, *d_h[2]{}, *d_q[2]{}, *d_k[2]{}, *d_v[2]{}, *d_gate[2]{};
     __half *d_attn_act[2]{}, *d_branch[2]{}, *d_fact[2]{};
     BlockQ8W64 *d_x_q8[2]{}, *d_attn_q8[2]{}, *d_fact_q8[2]{};
-    __half *d_logits[2]{};  // GPU1 only: [MAX_BATCH, VOCAB_SIZE]
+    __half *d_logits[2]{};
+    float *d_topk_pvals_1 = nullptr, *d_topk_vals_1 = nullptr;
+    int *d_topk_pids_1 = nullptr, *d_topk_ids_1 = nullptr;  // GPU1 only: [MAX_BATCH, VOCAB_SIZE]
     __half *d_hidden_snap[2]{};  // [MAX_BATCH, NUM_TARGET_LAYERS, HIDDEN_SIZE]
     std::vector<__half> h_logits_all;    // [VOCAB_SIZE]
     std::vector<__half> h_logits_batch;  // [batch, VOCAB_SIZE]
@@ -188,6 +190,10 @@ public:
             GLIM_HIP_CHECK(hipMalloc(&d_hidden_snap[d], static_cast<size_t>(MAX_BATCH) * NUM_TARGET_LAYERS * HIDDEN_SIZE * sizeof(__half)));
             if (d == 1) {
                 GLIM_HIP_CHECK(hipMalloc(&d_logits[d], static_cast<size_t>(MAX_BATCH) * VOCAB_SIZE * sizeof(__half)));
+                GLIM_HIP_CHECK(hipMalloc(&d_topk_pvals_1, static_cast<size_t>(MAX_BATCH) * 32 * 16 * sizeof(float)));
+                GLIM_HIP_CHECK(hipMalloc(&d_topk_pids_1, static_cast<size_t>(MAX_BATCH) * 32 * 16 * sizeof(int)));
+                GLIM_HIP_CHECK(hipMalloc(&d_topk_vals_1, static_cast<size_t>(MAX_BATCH) * 16 * sizeof(float)));
+                GLIM_HIP_CHECK(hipMalloc(&d_topk_ids_1, static_cast<size_t>(MAX_BATCH) * 16 * sizeof(int)));
             }
         }
     }
@@ -353,6 +359,37 @@ public:
     // LM Head for drafter unary logits (GPU1 only). Mirrors
     // GlimmerEngine::compute_batch_logits_from_hidden: NO output_norm (h_block
     // is already the drafter's residual output, same as in the TP path).
+    void compute_batch_topk16_from_hidden(const __half* h_host, int count,
+                                          std::vector<std::vector<int>>& out_ids,
+                                          std::vector<std::vector<float>>& out_vals) {
+        GLIM_HIP_CHECK(hipSetDevice(1));
+        GLIM_HIP_CHECK(hipMemcpyAsync(d_x[1], h_host, static_cast<size_t>(count) * HIDDEN_SIZE * sizeof(__half),
+                                       hipMemcpyHostToDevice, streams[1]));
+        quantize(d_x[1], d_x_q8[1], HIDDEN_SIZE, count, streams[1]);
+        hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((VOCAB_SIZE + 3) / 4), dim3(256), 0, streams[1],
+                           shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, count);
+        hipLaunchKernelGGL(apply_logit_scale_softcap_kernel,
+                           dim3((static_cast<size_t>(count) * VOCAB_SIZE + 255) / 256), dim3(256), 0, streams[1],
+                           d_logits[1], count * VOCAB_SIZE, LOGIT_SCALE, LOGIT_SOFTCAP);
+        hipLaunchKernelGGL(dflash_shard_topk16_stage1_kernel, dim3(32, count), dim3(256), 0, streams[1],
+                           d_logits[1], d_topk_pvals_1, d_topk_pids_1, VOCAB_SIZE, 0);
+        hipLaunchKernelGGL(dflash_shard_topk16_stage2_kernel, dim3(1, count), dim3(256), 0, streams[1],
+                           d_topk_pvals_1, d_topk_pids_1, d_topk_vals_1, d_topk_ids_1, 32 * 16);
+
+        float h_vals[MAX_BATCH * 16];
+        int h_ids[MAX_BATCH * 16];
+        GLIM_HIP_CHECK(hipMemcpyAsync(h_vals, d_topk_vals_1, count * 16 * sizeof(float), hipMemcpyDeviceToHost, streams[1]));
+        GLIM_HIP_CHECK(hipMemcpyAsync(h_ids, d_topk_ids_1, count * 16 * sizeof(int), hipMemcpyDeviceToHost, streams[1]));
+        GLIM_HIP_CHECK(hipStreamSynchronize(streams[1]));
+
+        for (int b = 1; b < count; ++b) {
+            for (int k = 0; k < 16; ++k) {
+                out_vals[b][k] = h_vals[b * 16 + k];
+                out_ids[b][k] = h_ids[b * 16 + k];
+            }
+        }
+    }
+
     void compute_batch_logits_from_hidden(const __half* h_host, int count, std::vector<__half>& out_logits) {
         out_logits.resize(static_cast<size_t>(count) * VOCAB_SIZE);
         GLIM_HIP_CHECK(hipSetDevice(1));
@@ -407,15 +444,17 @@ public:
         capture_hidden = saved_capture;
 
         GLIM_HIP_CHECK(hipSetDevice(1));
+        hipLaunchKernelGGL(dflash_shard_topk16_stage1_kernel, dim3(32, batch_size), dim3(256), 0, streams[1],
+                           d_logits[1], d_topk_pvals_1, d_topk_pids_1, VOCAB_SIZE, 0);
+        hipLaunchKernelGGL(dflash_shard_topk16_stage2_kernel, dim3(1, batch_size), dim3(256), 0, streams[1],
+                           d_topk_pvals_1, d_topk_pids_1, d_topk_vals_1, d_topk_ids_1, 32 * 16);
+        int top_ids[MAX_BATCH * 16];
+        GLIM_HIP_CHECK(hipMemcpyAsync(top_ids, d_topk_ids_1, batch_size * 16 * sizeof(int), hipMemcpyDeviceToHost, streams[1]));
         GLIM_HIP_CHECK(hipStreamSynchronize(streams[1]));
-        h_logits_batch.resize(static_cast<size_t>(batch_size) * VOCAB_SIZE);
-        GLIM_HIP_CHECK(hipMemcpy(h_logits_batch.data(), d_logits[1],
-                                 h_logits_batch.size() * sizeof(__half), hipMemcpyDeviceToHost));
 
         int n_acc = 0;
         for (int b = 0; b < batch_size; ++b) {
-            const __half* row = h_logits_batch.data() + static_cast<size_t>(b) * VOCAB_SIZE;
-            int best_id = argmax_row(row);
+            int best_id = top_ids[b * 16];
             out_tokens.push_back(best_id);
             n_acc++;
             if (b >= num_draft || best_id != draft_tokens[b]) break;

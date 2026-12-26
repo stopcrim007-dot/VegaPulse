@@ -130,21 +130,33 @@ __global__ void dflash_residual_add_kernel(__half* __restrict__ out, const __hal
 // Используется для selector_hidden [256, 6656].
 __global__ void dflash_f16_gemv_kernel(
     const __half* __restrict__ w, const __half* __restrict__ x,
-    __half* __restrict__ y, int rows, int cols
+    __half* __restrict__ y, int rows, int cols, int batch_size = 1
 ) {
-    int b = blockIdx.y;
     int row = blockIdx.x * 4 + (threadIdx.x >> 6);
     int lane = threadIdx.x & 63;
     if (row >= rows) return;
-    const __half* x_b = x + static_cast<size_t>(b) * cols;
-    __half* y_b = y + static_cast<size_t>(b) * rows;
-    const __half* wrow = w + static_cast<size_t>(row) * cols;
-    float acc = 0.0f;
-    for (int c = lane; c < cols; c += 64) {
-        acc += __half2float(wrow[c]) * __half2float(x_b[c]);
+    const __half2* w2 = reinterpret_cast<const __half2*>(w + static_cast<size_t>(row) * cols);
+    int cols2 = cols >> 1;
+
+    float acc[16] = {0.0f};
+    for (int c = lane; c < cols2; c += 64) {
+        float2 wv = __half22float2(w2[c]);
+        #pragma unroll
+        for (int b = 0; b < 16; ++b) {
+            if (b < batch_size) {
+                const __half2* x2 = reinterpret_cast<const __half2*>(x + static_cast<size_t>(b) * cols);
+                float2 xv = __half22float2(x2[c]);
+                acc[b] += wv.x * xv.x + wv.y * xv.y;
+            }
+        }
     }
-    for (int o = 32; o > 0; o >>= 1) acc += __shfl_down(acc, o, 64);
-    if (lane == 0) y_b[row] = __float2half(acc);
+    #pragma unroll
+    for (int b = 0; b < 16; ++b) {
+        if (b < batch_size) {
+            for (int o = 32; o > 0; o >>= 1) acc[b] += __shfl_down(acc[b], o, 64);
+            if (lane == 0) y[static_cast<size_t>(b) * rows + row] = __float2half(acc[b]);
+        }
+    }
 }
 
 // Dynamic grouped short-conv (k=2, groups=16) для DFlash2.

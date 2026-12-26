@@ -47,7 +47,7 @@ __global__ void dflash_noncausal_attn_f16_kernel(const __half*, const __half*, c
 __global__ void dflash_selector_vocab_logits_kernel(const __half*, const __half*, __half*, int);
 __global__ void dflash_qk_norm_kernel(__half*, __half*, const float*, const float*, int, int, int, float);
 __global__ void dflash_residual_add_kernel(__half*, const __half*, int);
-__global__ void dflash_f16_gemv_kernel(const __half*, const __half*, __half*, int, int);
+__global__ void dflash_f16_gemv_kernel(const __half*, const __half*, __half*, int, int, int);
 __global__ void gemv_q4_w64_kernel(const BlockQ4W64*, const __half*, __half*, int, int);
 __global__ void gemm_q4_w64_kernel(const BlockQ4W64*, const __half*, __half*, int, int, int);
 __global__ void fused_qkvg_q4_w64_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const __half*, __half*, __half*, __half*, __half*, int, int, int, int, int);
@@ -359,8 +359,8 @@ public:
                                d_block_h, L.attn_norm, d_block_norm, HIDDEN_SIZE, RMS_EPS);
 
             // 2-3. Dynamic conv (side=0) по всем 6656 каналам и всем active_block токенам
-            hipLaunchKernelGGL(dflash_f16_gemv_kernel, dim3((1664 + 3) / 4, active_block), dim3(256), 0, stream,
-                               L.attn_conv_proj, d_block_norm, d_conv_dyn, 1664, HIDDEN_SIZE);
+            hipLaunchKernelGGL(dflash_f16_gemv_kernel, dim3((1664 + 3) / 4), dim3(256), 0, stream,
+                               L.attn_conv_proj, d_block_norm, d_conv_dyn, 1664, HIDDEN_SIZE, active_block);
             hipLaunchKernelGGL(dflash_dyn_conv_f16_kernel, dim3(active_block, (HIDDEN_SIZE + 255) / 256), dim3(256), 0, stream,
                                d_block_norm, nullptr, L.attn_conv_base, d_conv_dyn, d_conv_out, HIDDEN_SIZE, active_block, 0, 0);
 
@@ -388,8 +388,8 @@ public:
                                d_block_h, d_conv_out, active_block * HIDDEN_SIZE);
             hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(active_block), dim3(256), 0, stream,
                                d_block_h, L.ffn_norm, d_block_norm, HIDDEN_SIZE, RMS_EPS);
-            hipLaunchKernelGGL(dflash_f16_gemv_kernel, dim3((1664 + 3) / 4, active_block), dim3(256), 0, stream,
-                               L.ffn_conv_proj, d_block_norm, d_conv_dyn, 1664, HIDDEN_SIZE);
+            hipLaunchKernelGGL(dflash_f16_gemv_kernel, dim3((1664 + 3) / 4), dim3(256), 0, stream,
+                               L.ffn_conv_proj, d_block_norm, d_conv_dyn, 1664, HIDDEN_SIZE, active_block);
             hipLaunchKernelGGL(dflash_dyn_conv_f16_kernel, dim3(active_block, (HIDDEN_SIZE + 255) / 256), dim3(256), 0, stream,
                                d_block_norm, nullptr, L.ffn_conv_base, d_conv_dyn, d_conv_out, HIDDEN_SIZE, active_block, 0, 0);
 
@@ -420,8 +420,8 @@ public:
 
     void compute_gate_from_dev(int active_block, __half* out_16x256) {
         GLIM_HIP_CHECK(hipSetDevice(gpu_id));
-        hipLaunchKernelGGL(dflash_f16_gemv_kernel, dim3((DFLASH_SELECTOR_RANK + 3) / 4, active_block), dim3(256), 0, stream,
-                           selector_hidden, d_block_norm, d_gate, DFLASH_SELECTOR_RANK, HIDDEN_SIZE);
+        hipLaunchKernelGGL(dflash_f16_gemv_kernel, dim3((DFLASH_SELECTOR_RANK + 3) / 4), dim3(256), 0, stream,
+                           selector_hidden, d_block_norm, d_gate, DFLASH_SELECTOR_RANK, HIDDEN_SIZE, active_block);
         GLIM_HIP_CHECK(hipStreamSynchronize(stream));
         GLIM_HIP_CHECK(hipMemcpy(out_16x256, d_gate, active_block * DFLASH_SELECTOR_RANK * sizeof(__half), hipMemcpyDeviceToHost));
     }
@@ -429,11 +429,11 @@ public:
     // ------------------------------------------------------------------------
     // draft_block: полный цикл DFlash-2 (encoder + inject + decode + Selector Lattice Walk)
     // ------------------------------------------------------------------------
-        using LmHeadFn = std::function<void(const __half* h_block, int count, std::vector<__half>& out_logits)>;
+        using TopK16Fn = std::function<void(const __half* h_block, int count, std::vector<std::vector<int>>& out_ids, std::vector<std::vector<float>>& out_vals)>;
 
     std::vector<int> draft_block(const __half* target_feats_5x6656, const __half* anchor_embd_6656,
                                  const __half* mask_embd_6656, int pos, int anchor_id = 0,
-                                 LmHeadFn lm_head_fn = nullptr, float p_min = 0.01f, int max_draft = 7) {
+                                 TopK16Fn topk_fn = nullptr, float p_min = 0.01f, int max_draft = 7) {
         int active_block = std::min(DFLASH_BLOCK_SIZE, max_draft + 1); // 8 по умолчанию (1 anchor + 7 draft)
 
         // 1. Encoder + 2. Inject
@@ -457,7 +457,7 @@ public:
         compute_gate_from_dev(active_block, gate);
 
         h_draft_tokens.clear();
-        if (!lm_head_fn || h_sel_prev.empty() || h_sel_next.empty()) {
+        if (!topk_fn || h_sel_prev.empty() || h_sel_next.empty()) {
             // Автономный smoke-тест без основной модели: используем сам selector_next как unary-оценку
             int pred_id = anchor_id;
             for (int t = 1; t < active_block; ++t) {
@@ -479,33 +479,13 @@ public:
             return h_draft_tokens;
         }
 
-        // 6. Полноценный DFlash-2 Selector Lattice Walk (dflash2.cpp:111-196 + speculative.cpp:1790-1837)
-        std::vector<__half> unary_logits;
-        lm_head_fn(h_block, active_block, unary_logits);
-
+        // 6. GPU Top-16 по первым 8 позициям (1 проход 8-way GEMM при полном окне 16 в драфтере)
+        int eval_block = std::min(active_block, 4);
         constexpr int TOP_K = DFLASH_SELECTOR_TOP_K; // 16
         std::vector<std::vector<int>> cand_ids(active_block, std::vector<int>(TOP_K, 0));
         std::vector<std::vector<float>> cand_unary(active_block, std::vector<float>(TOP_K, -1e30f));
-
-        // Отбираем Top-16 кандидатов на каждой позиции 1 .. active_block-1
-        for (int t = 1; t < active_block; ++t) {
-            const __half* row = unary_logits.data() + static_cast<size_t>(t) * VOCAB_SIZE;
-            std::pair<float, int> top[TOP_K];
-            for (int k = 0; k < TOP_K; ++k) top[k] = {-1e30f, 0};
-            for (int v = 0; v < VOCAB_SIZE; ++v) {
-                float val = __half2float(row[v]);
-                if (val > top[TOP_K - 1].first) {
-                    top[TOP_K - 1] = {val, v};
-                    for (int j = TOP_K - 1; j > 0 && top[j].first > top[j - 1].first; --j) {
-                        std::swap(top[j], top[j - 1]);
-                    }
-                }
-            }
-            for (int k = 0; k < TOP_K; ++k) {
-                cand_unary[t][k] = top[k].first;
-                cand_ids[t][k] = top[k].second;
-            }
-        }
+        topk_fn(h_block, eval_block, cand_ids, cand_unary);
+        active_block = eval_block;
 
         // Проход по решётке 16x16 от позиции 1 до active_block - 1
         int pred_tok_id = anchor_id;

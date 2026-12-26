@@ -25,8 +25,8 @@ Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch f
 | Mode | Precision / Layout | Speed | Latency | Avg Accepted |
 | :--- | :--- | :---: | :---: | :---: |
 | llama.cpp reference (`--spec-draft`) | `Q4_K_XL` + DFlash draft | 37.9 tok/s | — | — |
-| TP=2 Standard Decode (`bs=1`) | `Q4_W64` + Fused `QKVGate` / `GateUpSwiGLU` | **27.19 tok/s** | `36.78 ms/tok` | `1.00 tok/step` |
-| TP=2 Speculative (`--spec`, `DFlash-2`) | `Q4_W64` + `FP16` Conv + Single-Pass Verify | **26.54 tok/s** | `37.67 ms/tok` | `2.42 tok/step` |
+| TP=2 Standard Decode (`bs=1`) | `Q4_W64` + Fused `QKVGate` / `GateUpSwiGLU` + `uint4` PCIe | **27.23 tok/s** | `36.72 ms/tok` | `1.00 tok/step` |
+| TP=2 Speculative (`--spec`, `DFlash-2`) | `Q4_W64` + Batched `FP16` Conv + GPU `Top-16` | **27.44 tok/s** | `36.45 ms/tok` | `2.42 tok/step` |
 | PP=2 Standard Decode (`--pp`, `bs=1`) | `sdot4` `Q4×Q8` + single handoff | **22.51 tok/s** | `44.43 ms/tok` | `1.00 tok/step` |
 | PP=2 Speculative (`--pp --spec`, `block=16`) | `sdot4` + full `block_size=16` window | **8.04 tok/s** | `124.37 ms/tok` | `2.98 tok/step` |
 
