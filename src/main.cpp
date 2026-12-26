@@ -326,7 +326,7 @@ int main(int argc, char** argv) {
                     int inject_pos = engine.kv[0].cur_seq_len;
                     engine.get_raw_token_embd(cur_tok, anchor_embd);
                     auto draft = srv_drafter.draft_block(engine.d_hidden_snap[0], anchor_embd.data(),
-                                                         srv_mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.06f, 4);
+                                                         srv_mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, 3);
                     int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
 
                     for (int a = 0; a < n_acc - 1; ++a) {
@@ -474,7 +474,7 @@ int main(int argc, char** argv) {
             engine.get_raw_token_embd(cur_tok, anchor_embd);
 
             auto draft = drafter.draft_block(engine.d_hidden_snap[0], anchor_embd.data(),
-                                             mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.06f, 4);
+                                             mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, 3);
             int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
 
             for (int a = 0; a < n_acc - 1; ++a) {

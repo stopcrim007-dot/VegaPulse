@@ -453,7 +453,7 @@ public:
     std::vector<int> draft_block(const __half* target_feats_5x6656, const __half* anchor_embd_6656,
                                  const __half* mask_embd_6656, int pos, int anchor_id = 0,
                                  TopK16Fn topk_fn = nullptr, float p_min = 0.01f, int max_draft = 7) {
-        int active_block = std::min(DFLASH_BLOCK_SIZE, 5); // 8 по умолчанию (1 anchor + 7 draft)
+        int active_block = std::min(DFLASH_BLOCK_SIZE, 6); // 8 по умолчанию (1 anchor + 7 draft)
 
         // 1. Encoder + 2. Inject
         __half enc_out[6656];
@@ -499,7 +499,7 @@ public:
         }
 
         // 6. GPU Top-16 по первым 8 позициям (1 проход 8-way GEMM при полном окне 16 в драфтере)
-        int eval_block = std::min(active_block, 5);
+        int eval_block = std::min(active_block, 4);
         constexpr int TOP_K = DFLASH_SELECTOR_TOP_K; // 16
         std::vector<std::vector<int>> cand_ids(active_block, std::vector<int>(TOP_K, 0));
         std::vector<std::vector<float>> cand_unary(active_block, std::vector<float>(TOP_K, -1e30f));
