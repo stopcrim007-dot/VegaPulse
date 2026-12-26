@@ -1,54 +1,92 @@
 # glimmer-gfx906
 
-Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch for **dual AMD Radeon Instinct MI50 32GB (`gfx906`, `wave64`)** on consumer motherboards (B760 `PCIe x16 + x4` without hardware P2P). Zero external ML runtime dependencies (`no llama.cpp, no PyTorch, no rocBLAS`).
+**English** · **Русский**
 
-## Key Engineering Highlights
-- **Custom `Q4_W64` Wave64 Kernels (`src/kernels_wave64.hip`):**
-  - Interleaved 64-element block layout eliminating LDS bank conflicts and VGPR spilling on Vega 20 (`gfx906`).
-  - **Fused `QKVGate` (`4352` rows)** and **Fused `Gate + Up + SwiGLU`** kernels cutting per-layer Q4 launches in half and avoiding redundant HBM2 reads.
-  - Up to **8-way register-unrolled batch GEMM (`acc[0..7]`)** and **2D-batched QK-Norm / RoPE / Gated Attention**.
-- **Zero-Copy Host-Mapped `TP=2` AllReduce (`src/comm_b760.hpp`):**
-  - Automatically detects PCIe P2P (`hipDeviceCanAccessPeer`); falls back to lock-free pinned host-mapped memory (`hipHostMallocMapped`) with `hipEventRecord` / `hipStreamWaitEvent` across asymmetric `x16 + x4` slots.
-- **Speculative Decoding (`DFlash-2`, `src/dflash.hpp`, `src/kernels_dflash.hip`):**
-  - 5-layer target-hidden-conditioned drafter (`t_layer_inp` from layers `{2, 14, 26, 38, 50}`) with dynamic grouped short-conv (`k=2`, `16` groups) and `16x16` `Selector Lattice Walk`.
-  - Single-pass batch verification (`[cur_tok, draft_0..K-1]`) with exact `TP=2` KV-cache rollback and multi-token drafter KV injection.
-- **OpenAI-Compatible HTTP / SSE Server (`src/server.hpp`, `src/tokenizer.hpp`):**
-  - Native POSIX socket server supporting `GET /health`, `GET /v1/models`, and `POST /v1/chat/completions` (`stream: true` via `text/event-stream` and `stream: false`) with built-in GPT-2 byte-level BPE tokenizer.
+> Custom C++20 / HIP inference engine written from scratch for **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** with native **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)**, and **DFlash-2 Speculative Decoding** over consumer PCIe x4/x8 (without XGMI/NVLink).
 
-- **Pipeline Parallelism (`PP=2`, `src/pp_engine.hpp`, `tools/repack_tp_to_pp.py`):**
-  - Repacks the `TP=2` shards into `PP=2` (GPU0 = `token_embd` + layers `0..25`, GPU1 = layers `26..51` + head) by byte-exact concat — **no requantization, zero precision loss**.
-  - Exactly **one** inter-GPU handoff per forward pass (`d_x [batch, 6656]` through a pinned host buffer) instead of 104 PCIe AllReduce barriers.
-  - All projections use the hardware `sdot4` (`v_dot4_i32_i8`) `Q4_W64 × Q8_W64` batch GEMM.
+Built in the paradigm of **AI-assisted systems engineering**: strict architectural invariants, bare-metal HBM2 bandwidth profiling, custom `wave64` register-only kernels, and reproducible benchmarks on real hardware.
 
-## Benchmarks (`Muse-Glimmer-1.5-30B` Dense 30B, 52 Layers, `2x MI50 16GB`)
+---
 
-| Mode | Precision / Layout | Speed | Latency | Avg Accepted |
-| :--- | :--- | :---: | :---: | :---: |
-| llama.cpp reference (`--spec-draft`) | `Q4_K_XL` + DFlash draft | 37.9 tok/s | — | — |
-| TP=2 Standard Decode (`bs=1`) | `Q4_W64` + Fused `QKVGate` / `GateUpSwiGLU` + `uint4` PCIe | **27.23 tok/s** | `36.72 ms/tok` | `1.00 tok/step` |
-| TP=2 Speculative (`--spec`, `DFlash-2`) | `Q4_W64` + Batched `FP16` Conv + GPU `Top-16` | **27.44 tok/s** | `36.45 ms/tok` | `2.42 tok/step` |
-| PP=2 Standard Decode (`--pp`, `bs=1`) | `sdot4` `Q4×Q8` + single handoff | **22.51 tok/s** | `44.43 ms/tok` | `1.00 tok/step` |
-| PP=2 Speculative (`--pp --spec`, `block=16`) | `sdot4` + full `block_size=16` window | **8.04 tok/s** | `124.37 ms/tok` | `2.98 tok/step` |
+### 🚀 Key Engineering Highlights & Architecture
 
-> **Summary:** `TP=2` (`27.19 tok/s` on `bs=1`, `26.62 tok/s` on `--spec`) outperforms `PP=2` because both MI50 cards read HBM2 concurrently, whereas full `block_size=16` verification increases acceptance to `2.98 tok/step` at the cost of 4x larger verification batch latency.
+* **Zero-LDS 2-Row High-Occupancy `sdot4` GEMM (`257.7 GB/s`):** eliminates shared-memory (`LDS`) bank conflicts and `__syncthreads()` barriers by keeping 2 weight rows × 4 activations in wave64 VGPRs (`__builtin_amdgcn_sdot4`).
+* **Split Decode / Prefill Kernel Dispatch (`dec4` vs `pf8`):**
+  * **Decode (`batch <= 4`):** 8-VGPR `2-Row sdot4` maximizes SIMD wave occupancy (`22.13 ms/tok`).
+  * **Batched Prefill (`chunk = 64`):** 2D-grid `sdot4` with local VRAM embedding lookup (`embed_lookup_rmsnorm_kernel`) reaches **`138.96 tok/s`** (`4.0×` faster than token-by-token prefill).
+* **Asymmetric DFlash-2 Speculative Decoding (`6 -> 4` Window):** runs the 5-layer bidirectional `DFlash-2` drafter over an `active_block = 6` context window (`avg 2.46 tok/step`) while verifying `3` draft tokens (`batch = 4`) in the 52-layer model. Zero-PCIe VRAM pipeline keeps `target_feats`, `anchor_embd`, and `block_norm` in `GPU0` HBM2.
+* **Custom Consumer-Board PCIe `AllReduce` (`comm_b760.hpp`):** overcomes disabled P2P (`can_peer == 0`) on B760/consumer chipsets via pinned host buffers and `wave64` grid sizing (`64` threads/block across all `64` CUs).
+* **Hybrid KV-Cache (`Global + SWA`):** interleaved Global Attention (`32K` context) and Sliding Window Attention (`2048` slots) with instant speculative rollback.
 
-## Build & Run
+---
+
+### 📊 Reproducible Benchmarks (Dual AMD Radeon Pro VII, `gfx906`, 32 GB HBM2)
+
+| Mode / Workload | Baseline (`v0.1`) | Current Release | Speedup / Notes |
+| :--- | :---: | :---: | :--- |
+| **Decode (`TP=2` + DFlash-2 `--spec`, 128 tok)** | `19.25 tok/s` | **`45.19 tok/s`** (`22.13 ms/tok`) | **+134.8%** (**+19.2%** faster than `llama.cpp` @ `37.9 tok/s`) |
+| **Prompt Prefill (`TP=2`, 1024 tok)** | `~35.00 tok/s` | **`138.96 tok/s`** (`7.36 s`) | **+297.0%** (**4.0×** faster via 64-tok 2D `sdot4` + VRAM lookup) |
+| **Decode (`PP=2` + DFlash-2 `--pp --spec`, 128 tok)** | `8.04 tok/s` | **`28.27 tok/s`** (`35.37 ms/tok`) | **+251.6%** (**3.5×** faster pipeline-parallel execution) |
+
+---
+
+### 🛠 Build & Run (Podman / ROCm)
+
 ```bash
-# Build inside ROCm gfx906 container
-mkdir -p build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release && make -j\$(nproc)
+# Build inside ROCm container targeting gfx906
+podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
+  -v ~/glimmer-gfx906:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.0 \
+  bash -c "mkdir -p /work/build && cd /work/build && cmake .. && make -j\$(nproc) glimmer-cli"
 
-# Standard CLI decode (bs=1)
-./glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128
-
-# Speculative DFlash-2 CLI decode
-./glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
-
-# Pipeline Parallelism (PP=2) — requires repacked weights:
-python3 tools/repack_tp_to_pp.py --weights ~/glimmer-gfx906/weights
-./glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --pp
-./glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --pp --spec
-
-# OpenAI-compatible HTTP/SSE server with DFlash-2
-./glimmer-cli --weights /work/weights --port 8089 --spec
+# Run TP=2 + DFlash-2 Speculative Decode (45.19 tok/s)
+podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
+  -v ~/glimmer-gfx906:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.0 \
+  /work/build/glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
 ```
+
+---
+
+### Русский
+
+> Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
+
+Проект создан в парадигме **AI-assisted systems engineering**: жёсткие архитектурные инварианты, низкоуровневое профилирование пропускной способности HBM2, регистровые `wave64` ядра без `LDS` и воспроизводимые замеры на реальном железе.
+
+---
+
+### 🚀 Ключевые инженерные решения и архитектура
+
+* **Регистровый 2-Row High-Occupancy `sdot4` GEMM без `LDS` (`257.7 ГБ/с`):** полный отказ от разделяемой памяти (`LDS`) и барьеров `__syncthreads()` за счёт удержания 2 строк весов × 4 активаций в VGPR-регистрах волны `wave64` (`__builtin_amdgcn_sdot4`).
+* **Раздельная диспетчеризация ядер для Decode и Prefill (`dec4` и `pf8`):**
+  * **Decode (`batch <= 4`):** компактное 8-регистровое ядро `2-Row sdot4` максимизирует occupancy волн на SIMD (`22.13 мс/ток`).
+  * **Пакетный Prefill (`chunk = 64`):** 2D-грид `sdot4` с локальным поиском эмбеддингов прямо в VRAM (`embed_lookup_rmsnorm_kernel`) выходит на **`138.96 tok/s`** (в **4.0 раза** быстрее по-токенного префилла).
+* **Асимметричное окно спекуляции DFlash-2 (`6 -> 4`):** 5-слойный двунаправленный драфтер `DFlash-2` работает на окне `active_block = 6` (`avg 2.46 tok/step`), тогда как 52-слойный верификатор и `LM Head` проверяют только `3` черновых токена (`batch = 4`). Zero-PCIe конвейер удерживает `target_feats`, `anchor_embd` и `block_norm` в HBM2 `GPU0`.
+* **Кастомный PCIe `AllReduce` для десктопных чипсетов (`comm_b760.hpp`):** обходит отсутствие аппаратного P2P (`can_peer == 0`) на чипсетах B760 через pinned host-буферы и размерность блока `wave64` (`64` потока под все `64` CU карты).
+* **Гибридный KV-кэш (`Global + SWA`):** чередующиеся слои Global Attention (`32K` контекст) и Sliding Window Attention (`2048` слотов) с мгновенным откатом (`rollback`).
+
+---
+
+### 📊 Воспроизводимые бенчмарки (2× AMD Radeon Pro VII, `gfx906`, 32 ГБ HBM2)
+
+| Режим / Нагрузка | Базовая версия (`v0.1`) | Текущий релиз | Ускорение / Примечание |
+| :--- | :---: | :---: | :--- |
+| **Генерация (`TP=2` + DFlash-2 `--spec`, 128 tok)** | `19.25 tok/s` | **`45.19 tok/s`** (`22.13 мс/ток`) | **+134.8%** (**+19.2%** быстрее `llama.cpp` @ `37.9 tok/s`) |
+| **Чтение промпта (`Prefill`, `TP=2`, 1024 tok)** | `~35.00 tok/s` | **`138.96 tok/s`** (`7.36 сек`) | **+297.0%** (**4.0×** быстрее за счёт 64-tok 2D `sdot4` + VRAM lookup) |
+| **Генерация (`PP=2` + DFlash-2 `--pp --spec`, 128 tok)** | `8.04 tok/s` | **`28.27 tok/s`** (`35.37 мс/ток`) | **+251.6%** (**3.5×** быстрее в режиме Pipeline Parallel) |
+
+---
+
+### 🛠 Сборка и запуск (Podman / ROCm)
+
+```bash
+# Запуск OpenAI-совместимого HTTP-сервера в фоне
+podman run -d --name glimmer-srv --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined -p 8080:8080 \
+  -v ~/glimmer-gfx906:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.0 \
+  /work/build/glimmer-cli --weights /work/weights --serve 8080 --spec
+```
+
+---
+
+### 📬 Contacts / Контакты
+* **Author:** [stopcrim007-dot](https://github.com)
+* **Live Station Telemetry & R&D Inquiries:** `@aurora_devbot`
