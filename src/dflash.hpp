@@ -108,6 +108,7 @@ struct DFlashKVCache {
 // DFlashDrafter
 // ----------------------------------------------------------------------------
 __global__ void quantize_f16_to_q8_w64_kernel(const __half*, BlockQ8W64*, int);
+__global__ void gemm_q4_q8_2row_pf8_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
 __global__ void gemm_q4_q8_2row_reg_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
 __global__ void fused_qkvg_2row_reg_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ8W64*, __half*, __half*, __half*, __half*, int, int, int, int, int);
 __global__ void swiglu_mul_f16_kernel(const __half*, const __half*, __half*, int);
@@ -249,7 +250,7 @@ public:
         GLIM_HIP_CHECK(hipMalloc(&d_ffn_up, DFLASH_BLOCK_SIZE * INTERMEDIATE_SIZE * sizeof(__half)));
         GLIM_HIP_CHECK(hipMalloc(&d_ffn_act, DFLASH_BLOCK_SIZE * INTERMEDIATE_SIZE * sizeof(__half)));
         GLIM_HIP_CHECK(hipMalloc(&d_ffn_up_buf, DFLASH_BLOCK_SIZE * INTERMEDIATE_SIZE * sizeof(__half)));
-        GLIM_HIP_CHECK(hipMalloc(&d_q8_buf, DFLASH_BLOCK_SIZE * (INTERMEDIATE_SIZE / 64) * sizeof(BlockQ8W64)));
+        GLIM_HIP_CHECK(hipMalloc(&d_q8_buf, DFLASH_BLOCK_SIZE * ((5 * HIDDEN_SIZE) / 64) * sizeof(BlockQ8W64)));
         GLIM_HIP_CHECK(hipMalloc(&d_ffn_out, DFLASH_BLOCK_SIZE * HIDDEN_SIZE * sizeof(__half)));
         GLIM_HIP_CHECK(hipMalloc(&d_conv_dyn, DFLASH_BLOCK_SIZE * 1664 * sizeof(__half)));
         GLIM_HIP_CHECK(hipMalloc(&d_conv_out, DFLASH_BLOCK_SIZE * HIDDEN_SIZE * sizeof(__half)));
@@ -311,6 +312,42 @@ public:
     // ------------------------------------------------------------------------
     // Inject: K/V проекции из enc_out [6656] -> запись в KV-кэш (позиция pos)
     // ------------------------------------------------------------------------
+
+    void encode_inject_batch_dev(const __half* d_snaps_cx5x6656, int pos_base, int count) {
+        GLIM_HIP_CHECK(hipSetDevice(gpu_id));
+        if (count >= 2 && count <= 16) {
+            hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3(((5 * HIDDEN_SIZE) / 64 + 3) / 4, count), dim3(256), 0, stream,
+                               d_snaps_cx5x6656, d_q8_buf, 5 * HIDDEN_SIZE);
+            hipLaunchKernelGGL(gemm_q4_q8_2row_pf8_kernel, dim3((HIDDEN_SIZE + 7) / 8), dim3(256), 0, stream,
+                               fc, d_q8_buf, d_block_h, HIDDEN_SIZE, 5 * HIDDEN_SIZE, count);
+        } else {
+            hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, stream,
+                               fc, d_snaps_cx5x6656, d_block_h, HIDDEN_SIZE, 5 * HIDDEN_SIZE);
+        }
+        hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(count), dim3(256), 0, stream,
+                           d_block_h, enc_norm, d_block_norm, HIDDEN_SIZE, RMS_EPS);
+        for (int c = 0; c < count; ++c) {
+            const __half* enc_c = d_block_norm + static_cast<size_t>(c) * HIDDEN_SIZE;
+            int write_slot = (pos_base + c) % kv.max_slots;
+            for (int i = 0; i < DFLASH_LAYERS; ++i) {
+                const auto& L = layers[i];
+                hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((DFLASH_KV_HEADS * HEAD_DIM + 3) / 4), dim3(256), 0, stream,
+                                   L.attn_k, enc_c, d_inject_k, DFLASH_KV_HEADS * HEAD_DIM, HIDDEN_SIZE);
+                hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((DFLASH_KV_HEADS * HEAD_DIM + 3) / 4), dim3(256), 0, stream,
+                                   L.attn_v, enc_c, d_inject_v, DFLASH_KV_HEADS * HEAD_DIM, HIDDEN_SIZE);
+                hipLaunchKernelGGL(dflash_qk_norm_kernel, dim3(DFLASH_KV_HEADS), dim3(64), 0, stream,
+                                   nullptr, d_inject_k, nullptr, L.k_norm, 0, DFLASH_KV_HEADS, HEAD_DIM, RMS_EPS);
+                hipLaunchKernelGGL(dflash_rope_kernel, dim3(DFLASH_KV_HEADS), dim3(64), 0, stream,
+                                   d_inject_k, pos_base + c, ROPE_THETA);
+                size_t kv_off = i * kv.layer_stride() + (static_cast<size_t>(write_slot) * DFLASH_KV_HEADS) * HEAD_DIM;
+                GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_k + kv_off, d_inject_k, DFLASH_KV_HEADS * HEAD_DIM * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+                GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_v + kv_off, d_inject_v, DFLASH_KV_HEADS * HEAD_DIM * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+            }
+        }
+        kv.cur_len = pos_base + count;
+        GLIM_HIP_CHECK(hipStreamSynchronize(stream));
+    }
+
     void inject(const __half* enc_out_6656, int pos) {
         GLIM_HIP_CHECK(hipSetDevice(gpu_id));
         GLIM_HIP_CHECK(hipMemcpy(d_enc_out, enc_out_6656, HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice));

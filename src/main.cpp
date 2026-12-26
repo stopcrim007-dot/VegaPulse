@@ -425,18 +425,22 @@ int main(int argc, char** argv) {
         engine.get_raw_token_embd(glimmer::DFLASH_MASK_TOKEN, mask_embd);
     }
 
-    // 1. Prefill промпта (при --spec заполняем KV-кэш драфтера на каждом токене промпта)
+    auto t_pf0 = std::chrono::high_resolution_clock::now();
     int next_tok = static_cast<int>(vocab.bos_id);
     __half enc_out[glimmer::HIDDEN_SIZE];
-    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+    constexpr size_t PF_CHUNK = 16;
+    for (size_t i = 0; i < prompt_ids.size(); i += PF_CHUNK) {
+        size_t cnt = std::min(PF_CHUNK, prompt_ids.size() - i);
+        bool is_last = (i + cnt == prompt_ids.size());
         engine.capture_hidden = use_spec;
-        next_tok = engine.forward_token(prompt_ids[i]);
+        next_tok = engine.forward_prefill_chunk(prompt_ids.data() + i, static_cast<int>(cnt), is_last);
         if (use_spec) {
-            drafter.encode(engine.d_hidden_snap[0], enc_out);
-            drafter.inject(enc_out, static_cast<int>(i));
+            drafter.encode_inject_batch_dev(engine.d_hidden_snap[0], static_cast<int>(i), static_cast<int>(cnt));
         }
     }
     engine.capture_hidden = false;
+    double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t_pf0).count();
+    printf("[perf] Prefill %zu tokens in %.2f ms -> %.2f tok/s\n", prompt_ids.size(), pf_ms, prompt_ids.size() * 1000.0 / pf_ms);
 
     // 2. Decode генерация (bs=1 или Speculative DFlash-2)
     printf("\n=== Generating %d tokens (TP=2, 52 layers, %s) ===\n",
