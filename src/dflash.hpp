@@ -390,7 +390,12 @@ public:
     // ------------------------------------------------------------------------
     void decode_block(const __half* block_embd_16x6656, __half* out_16x6656, int active_block = DFLASH_BLOCK_SIZE) {
         GLIM_HIP_CHECK(hipSetDevice(gpu_id));
-        GLIM_HIP_CHECK(hipMemcpy(d_block_embd, block_embd_16x6656, active_block * HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice));
+        if (anchor_on_dev) {
+            GLIM_HIP_CHECK(hipMemcpyAsync(d_block_embd, block_embd_16x6656, HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+            if (active_block > 1) GLIM_HIP_CHECK(hipMemcpyAsync(d_block_embd + HIDDEN_SIZE, block_embd_16x6656 + HIDDEN_SIZE, (active_block - 1) * HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice, stream));
+        } else {
+            GLIM_HIP_CHECK(hipMemcpy(d_block_embd, block_embd_16x6656, active_block * HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice));
+        }
         GLIM_HIP_CHECK(hipMemcpy(d_block_h, d_block_embd, active_block * HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice));
 
         int pos_base = std::max(0, kv.cur_len - 1);
@@ -486,6 +491,7 @@ public:
 
     std::function<void(const __half*, int, std::vector<std::vector<int>>&, std::vector<std::vector<float>>&)> topk_dev_fn = nullptr;
     bool target_feats_on_dev = false;
+    bool anchor_on_dev = false;
     __half* d_ffn_up_buf = nullptr;
     BlockQ8W64* d_q8_buf = nullptr;
     std::vector<int> draft_block(const __half* target_feats_5x6656, const __half* anchor_embd_6656,

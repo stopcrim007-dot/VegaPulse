@@ -365,6 +365,12 @@ public:
     // ------------------------------------------------------------------------
     // Вспомогательные методы для DFlashDrafter (эмбеддинг без norm и LM Head TP=2)
     // ------------------------------------------------------------------------
+    const __half* get_raw_token_embd_dev0_ptr(int token_id) const {
+        return (token_id < vocab_per_shard)
+            ? (d_emb_full[0][0] + static_cast<size_t>(token_id) * HIDDEN_SIZE)
+            : (d_emb_full[0][1] + static_cast<size_t>(token_id - vocab_per_shard) * HIDDEN_SIZE);
+    }
+
     void get_raw_token_embd(int token_id, std::vector<__half>& out) {
         out.resize(HIDDEN_SIZE);
         int owner = (token_id < vocab_per_shard) ? 0 : 1;
@@ -559,24 +565,12 @@ public:
         batch_toks[0] = cur_tok;
         for (int i = 0; i < num_draft; ++i) batch_toks[i + 1] = draft_tokens[i];
 
-        std::vector<__half> emb_buf(HIDDEN_SIZE);
-        for (int b = 0; b < batch_size; ++b) {
-            get_raw_token_embd(batch_toks[b], emb_buf);
-            double sq_sum = 0.0;
-            for (int k = 0; k < HIDDEN_SIZE; ++k) {
-                double v = __half2float(emb_buf[k]);
-                sq_sum += v * v;
-            }
-            float inv_rms = 1.0f / std::sqrt(static_cast<float>(sq_sum / HIDDEN_SIZE) + RMS_EPS);
-            for (int k = 0; k < HIDDEN_SIZE; ++k) emb_buf[k] = __float2half(__half2float(emb_buf[k]) * inv_rms);
-
-            for (int d = 0; d < 2; ++d) {
-                GLIM_HIP_CHECK(hipSetDevice(d));
-                GLIM_HIP_CHECK(hipMemcpyAsync(d_x_batch[d] + static_cast<size_t>(b) * HIDDEN_SIZE, emb_buf.data(),
-                                              HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice, streams[d]));
-            }
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            GLIM_HIP_CHECK(hipMemcpyAsync(d_toks_batch[d], batch_toks.data(), batch_size * sizeof(int), hipMemcpyHostToDevice, streams[d]));
+            hipLaunchKernelGGL(embed_lookup_rmsnorm_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                               d_emb_full[d][0], d_emb_full[d][1], d_toks_batch[d], d_x_batch[d], vocab_per_shard, HIDDEN_SIZE, RMS_EPS);
         }
-
         for (int i = 0; i < num_layers; ++i) {
             for (int t = 0; t < NUM_TARGET_LAYERS; ++t) {
                 if (TARGET_LAYERS[t] == i) {

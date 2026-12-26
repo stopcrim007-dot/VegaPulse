@@ -422,6 +422,7 @@ int main(int argc, char** argv) {
         drafter.load(weights_dir + "/dflash_gpu0.glim");
         drafter.target_feats_on_dev = true;
         engine.d_gpu0_topk_src = drafter.d_block_norm + glimmer::HIDDEN_SIZE;
+        drafter.anchor_on_dev = true;
         engine.get_raw_token_embd(glimmer::DFLASH_MASK_TOKEN, mask_embd);
     }
 
