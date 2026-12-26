@@ -1,4 +1,6 @@
-# glimmer-gfx906
+# VegaPulse
+
+*formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for AMD Vega 20 / gfx906*
 
 **English** · **Русский**
 
@@ -36,12 +38,12 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 # Build inside ROCm container targeting gfx906
 podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
   -v ~/glimmer-gfx906:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.0 \
-  bash -c "mkdir -p /work/build && cd /work/build && cmake .. && make -j\$(nproc) glimmer-cli"
+  bash -c "mkdir -p /work/build && cd /work/build && cmake .. && make -j\$(nproc) vegapulse-cli"
 
 # Run TP=2 + DFlash-2 Speculative Decode (45.19 tok/s)
 podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
   -v ~/glimmer-gfx906:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.0 \
-  /work/build/glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
+  /work/build/vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
 ```
 
 ---
@@ -80,9 +82,9 @@ podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=uncon
 
 ```bash
 # Запуск OpenAI-совместимого HTTP-сервера в фоне
-podman run -d --name glimmer-srv --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined -p 8080:8080 \
+podman run -d --name vegapulse-srv --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined -p 8080:8080 \
   -v ~/glimmer-gfx906:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.0 \
-  /work/build/glimmer-cli --weights /work/weights --serve 8080 --spec
+  /work/build/vegapulse-cli --weights /work/weights --serve 8080 --spec
 ```
 
 ---

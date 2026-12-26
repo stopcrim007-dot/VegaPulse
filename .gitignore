@@ -7,3 +7,5 @@ weights_test/
 *.glim
 *.gguf
 *.npy
+glimmer-cli
+vegapulse-cli
