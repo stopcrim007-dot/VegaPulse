@@ -75,6 +75,49 @@ __global__ void comm_p2p_reduce_kernel(
     }
 }
 
+
+// Слияние PCIe AllReduce (чтение peer_host) + Residual Add + RMSNorm (убирает 104 запуска ядра на 52 слоях!)
+__global__ void fused_pcie_allreduce_post_norm_kernel(
+    const __half* __restrict__ local_in,
+    const __half* __restrict__ peer_host,
+    const float* __restrict__ post_w,
+    __half* __restrict__ res,
+    const float* __restrict__ pre_w,
+    __half* __restrict__ norm_out,
+    int cols, float eps
+) {
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+    size_t off = static_cast<size_t>(b) * cols;
+    const __half* li = local_in + off;
+    const __half* ph = peer_host + off;
+    __half* rs = res + off;
+
+    float ss = 0.0f;
+    for (int i = tid; i < cols; i += 256) {
+        float sum_lr = __half2float(li[i]) + __half2float(ph[i]);
+        float v = __half2float(rs[i]) + sum_lr * post_w[i];
+        rs[i] = __float2half(v);
+        ss += v * v;
+    }
+    if (!pre_w || !norm_out) return;
+
+    __shared__ float s_red[4];
+    for (int o = 32; o > 0; o >>= 1) ss += __shfl_down(ss, o, 64);
+    if ((tid & 63) == 0) s_red[tid >> 6] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+        s_red[0] = rsqrtf(tot / cols + eps);
+    }
+    __syncthreads();
+    float rms = s_red[0];
+    __half* no = norm_out + off;
+    for (int i = tid; i < cols; i += 256) {
+        no[i] = __float2half(__half2float(rs[i]) * rms * pre_w[i]);
+    }
+}
+
 class CommBackend {
 public:
     int num_gpus = 1;
@@ -154,6 +197,26 @@ public:
                     d_in[d], h_buf[1 - d], d_out[d], num_elems
                 );
             }
+        }
+    }
+
+    void allreduce_fused_post_norm(__half* d_in[2], const float* post_w[2], __half* d_res[2],
+                                   const float* pre_w[2], __half* d_norm_out[2],
+                                   int batch_size, int cols, float eps, hipStream_t streams[2]) {
+        int num_elems = batch_size * cols;
+        int block = 256;
+        int grid_push = ((num_elems + 7) / 8 + block - 1) / block;
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            hipLaunchKernelGGL(comm_push_to_host_kernel, dim3(grid_push), dim3(block), 0, streams[d], d_in[d], h_buf[d], num_elems);
+            GLIM_HIP_CHECK(hipEventRecord(sync_ev[d], streams[d]));
+        }
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            GLIM_HIP_CHECK(hipStreamWaitEvent(streams[d], sync_ev[1 - d], 0));
+            hipLaunchKernelGGL(fused_pcie_allreduce_post_norm_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                               d_in[d], h_buf[1 - d], post_w[d], d_res[d], pre_w ? pre_w[d] : nullptr,
+                               d_norm_out ? d_norm_out[d] : nullptr, cols, eps);
         }
     }
 

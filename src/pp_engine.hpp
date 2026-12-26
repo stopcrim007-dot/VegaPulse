@@ -19,8 +19,18 @@ namespace glimmer {
 // No PCIe allreduce. All projections use hardware sdot4 (Q4_W64 x Q8_W64).
 // ============================================================================
 
+__global__ void swiglu_mul_f16_kernel(const __half*, const __half*, __half*, int);
+__global__ void qk_norm_rope_kv_batch_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, int, int, int, int, int, float, float);
+__global__ void gated_attn_batch_f16_kernel(const __half*, const __half*, const __half*, const __half*, __half*, int, int, int, int);
+
 __global__ void quantize_f16_to_q8_w64_kernel(const __half*, BlockQ8W64*, int);
+__global__ void gemm_q4_q8_4row_reg_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
+__global__ void fused_qkvg_4row_reg_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ8W64*, __half*, __half*, __half*, __half*, int, int, int, int, int);
+
 __global__ void gemm_q4_q8_sdot4_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
+__global__ void fused_qkvg_tiled32x8_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ8W64*, __half*, __half*, __half*, __half*, int, int, int, int, int);
+__global__ void gemm_q4_q8_tiled32x8_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
+__global__ void fused_gate_up_swiglu_tiled32x8_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
 __global__ void fused_qkvg_q4_q8_sdot4_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*,
     const BlockQ4W64*, const BlockQ8W64*, __half*, __half*, __half*, __half*, int, int, int, int, int);
 __global__ void fused_gate_up_swiglu_q4_q8_sdot4_kernel(const BlockQ4W64*, const BlockQ4W64*,
@@ -100,6 +110,7 @@ public:
 
     PPShardWeights shards[2];
     PPKVCache kv[2];
+    __half* d_up_mlp[2] = {nullptr, nullptr};
     hipStream_t streams[2]{};
 
     // Batch buffers per GPU: [batch, rows]
@@ -183,7 +194,8 @@ public:
             GLIM_HIP_CHECK(hipMalloc(&d_gate[d], static_cast<size_t>(MAX_BATCH) * 4096 * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_attn_act[d], static_cast<size_t>(MAX_BATCH) * 4096 * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_branch[d], static_cast<size_t>(MAX_BATCH) * HIDDEN_SIZE * sizeof(__half)));
-            GLIM_HIP_CHECK(hipMalloc(&d_fact[d], static_cast<size_t>(MAX_BATCH) * INTERMEDIATE_SIZE * sizeof(__half)));
+            __half* d_up_mlp_unused = nullptr; (void)d_up_mlp_unused; GLIM_HIP_CHECK(hipMalloc(&d_fact[d], static_cast<size_t>(MAX_BATCH) * INTERMEDIATE_SIZE * sizeof(__half)));
+            GLIM_HIP_CHECK(hipMalloc(&d_up_mlp[d], static_cast<size_t>(MAX_BATCH) * INTERMEDIATE_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_x_q8[d], static_cast<size_t>(MAX_BATCH) * (HIDDEN_SIZE / 64) * sizeof(BlockQ8W64)));
             GLIM_HIP_CHECK(hipMalloc(&d_attn_q8[d], static_cast<size_t>(MAX_BATCH) * (4096 / 64) * sizeof(BlockQ8W64)));
             GLIM_HIP_CHECK(hipMalloc(&d_fact_q8[d], static_cast<size_t>(MAX_BATCH) * (INTERMEDIATE_SIZE / 64) * sizeof(BlockQ8W64)));
@@ -246,36 +258,55 @@ public:
             hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[gpu],
                                d_x[gpu], L.attn_norm, d_h[gpu], HIDDEN_SIZE, RMS_EPS);
             quantize(d_h[gpu], d_x_q8[gpu], HIDDEN_SIZE, batch_size, streams[gpu]);
-            hipLaunchKernelGGL(fused_qkvg_q4_q8_sdot4_kernel, dim3((4096 + 2 * 256 + 4096 + 3) / 4), dim3(256), 0, streams[gpu],
-                               L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8[gpu],
-                               d_q[gpu], d_k[gpu], d_v[gpu], d_gate[gpu],
-                               4096, 256, 4096, HIDDEN_SIZE, batch_size);
-
-            for (int b = 0; b < batch_size; ++b) {
-                int slot = (write_slot_base + b) % max_slots;
-                hipLaunchKernelGGL(qk_norm_rope_kv_cache_kernel, dim3(NUM_HEADS + NUM_KV_HEADS), dim3(64), 0, streams[gpu],
-                                   d_q[gpu] + static_cast<size_t>(b) * 4096, d_k[gpu] + static_cast<size_t>(b) * 256,
-                                   d_v[gpu] + static_cast<size_t>(b) * 256,
-                                   L.q_norm, L.k_norm, K.layers[li].d_k, K.layers[li].d_v,
-                                   NUM_HEADS, NUM_KV_HEADS, base_pos + b, slot, ROPE_THETA, RMS_EPS);
-                hipLaunchKernelGGL(gated_attn_decode_f16_kernel, dim3(NUM_HEADS), dim3(64), 0, streams[gpu],
-                                   d_q[gpu] + static_cast<size_t>(b) * 4096, K.layers[li].d_k, K.layers[li].d_v,
-                                   d_gate[gpu] + static_cast<size_t>(b) * 4096, d_attn_act[gpu] + static_cast<size_t>(b) * 4096,
-                                   NUM_HEADS, NUM_KV_HEADS, attn_len_base + b + 1, max_slots);
+            if (batch_size >= 2 && batch_size <= 6) {
+                hipLaunchKernelGGL(fused_qkvg_4row_reg_kernel, dim3((4096 + 2 * 256 + 4096 + 15) / 16), dim3(256), 0, streams[gpu],
+                                   L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8[gpu],
+                                   d_q[gpu], d_k[gpu], d_v[gpu], d_gate[gpu],
+                                   4096, 256, 4096, HIDDEN_SIZE, batch_size);
+            } else {
+                hipLaunchKernelGGL(fused_qkvg_q4_q8_sdot4_kernel, dim3((4096 + 2 * 256 + 4096 + 3) / 4), dim3(256), 0, streams[gpu],
+                                   L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8[gpu],
+                                   d_q[gpu], d_k[gpu], d_v[gpu], d_gate[gpu],
+                                   4096, 256, 4096, HIDDEN_SIZE, batch_size);
             }
 
+            if (false) hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(NUM_HEADS + NUM_KV_HEADS, batch_size), dim3(64), 0, streams[gpu],
+                               d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, K.layers[li].d_k, K.layers[li].d_v,
+                               NUM_HEADS, NUM_KV_HEADS, base_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS);
+            if (false) hipLaunchKernelGGL(gated_attn_batch_f16_kernel, dim3(NUM_HEADS, batch_size), dim3(64), 0, streams[gpu],
+                               d_q[gpu], K.layers[li].d_k, K.layers[li].d_v, d_gate[gpu], d_attn_act[gpu],
+                               NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots);
+
             quantize(d_attn_act[gpu], d_attn_q8[gpu], 4096, batch_size, streams[gpu]);
-            hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[gpu],
-                               L.attn_out, d_attn_q8[gpu], d_branch[gpu], HIDDEN_SIZE, 4096, batch_size);
+            if (batch_size >= 2 && batch_size <= 6) {
+                hipLaunchKernelGGL(gemm_q4_q8_4row_reg_kernel, dim3((HIDDEN_SIZE + 15) / 16), dim3(256), 0, streams[gpu],
+                                   L.attn_out, d_attn_q8[gpu], d_branch[gpu], HIDDEN_SIZE, 4096, batch_size);
+            } else {
+                hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[gpu],
+                                   L.attn_out, d_attn_q8[gpu], d_branch[gpu], HIDDEN_SIZE, 4096, batch_size);
+            }
             hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[gpu],
                                d_branch[gpu], L.post_attn_norm, d_x[gpu], L.ffn_norm, d_h[gpu], HIDDEN_SIZE, RMS_EPS);
-
             quantize(d_h[gpu], d_x_q8[gpu], HIDDEN_SIZE, batch_size, streams[gpu]);
-            hipLaunchKernelGGL(fused_gate_up_swiglu_q4_q8_sdot4_kernel, dim3((INTERMEDIATE_SIZE + 3) / 4), dim3(256), 0, streams[gpu],
-                               L.ffn_gate, L.ffn_up, d_x_q8[gpu], d_fact[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
+            if (batch_size >= 2 && batch_size <= 6) {
+                hipLaunchKernelGGL(gemm_q4_q8_4row_reg_kernel, dim3((INTERMEDIATE_SIZE + 15) / 16), dim3(256), 0, streams[gpu],
+                                   L.ffn_gate, d_x_q8[gpu], d_fact[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(gemm_q4_q8_4row_reg_kernel, dim3((INTERMEDIATE_SIZE + 15) / 16), dim3(256), 0, streams[gpu],
+                                   L.ffn_up, d_x_q8[gpu], d_up_mlp[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(swiglu_mul_f16_kernel, dim3((batch_size * INTERMEDIATE_SIZE + 255) / 256), dim3(256), 0, streams[gpu],
+                                   d_fact[gpu], d_up_mlp[gpu], d_fact[gpu], batch_size * INTERMEDIATE_SIZE);
+            } else {
+                hipLaunchKernelGGL(fused_gate_up_swiglu_q4_q8_sdot4_kernel, dim3((INTERMEDIATE_SIZE + 3) / 4), dim3(256), 0, streams[gpu],
+                                   L.ffn_gate, L.ffn_up, d_x_q8[gpu], d_fact[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
+            }
             quantize(d_fact[gpu], d_fact_q8[gpu], INTERMEDIATE_SIZE, batch_size, streams[gpu]);
-            hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[gpu],
-                               L.ffn_down, d_fact_q8[gpu], d_branch[gpu], HIDDEN_SIZE, INTERMEDIATE_SIZE, batch_size);
+            if (batch_size >= 2 && batch_size <= 6) {
+                hipLaunchKernelGGL(gemm_q4_q8_4row_reg_kernel, dim3((HIDDEN_SIZE + 15) / 16), dim3(256), 0, streams[gpu],
+                                   L.ffn_down, d_fact_q8[gpu], d_branch[gpu], HIDDEN_SIZE, INTERMEDIATE_SIZE, batch_size);
+            } else {
+                hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[gpu],
+                                   L.ffn_down, d_fact_q8[gpu], d_branch[gpu], HIDDEN_SIZE, INTERMEDIATE_SIZE, batch_size);
+            }
             hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[gpu],
                                d_branch[gpu], L.post_ffw_norm, d_x[gpu], nullptr, nullptr, HIDDEN_SIZE, RMS_EPS);
         }
@@ -301,13 +332,14 @@ public:
             // GPU0 holds target layers 2,14 (t=0,1); GPU1 holds 26,38,50 (t=2,3,4).
             // d_hidden_snap[d] is already in the same (b*5+t)*HIDDEN layout, but
             // only its own slots are valid; copy slot-by-slot to be safe.
-            for (int t = 0; t < NUM_TARGET_LAYERS; ++t) {
-                bool mine = (d == 0) ? (TARGET_LAYERS[t] < 26) : (TARGET_LAYERS[t] >= 26);
-                if (!mine) continue;
-                for (int b = 0; b < batch_size; ++b) {
+            std::vector<__half> tmp_snap(static_cast<size_t>(batch_size) * NUM_TARGET_LAYERS * HIDDEN_SIZE);
+            GLIM_HIP_CHECK(hipMemcpy(tmp_snap.data(), d_hidden_snap[d], tmp_snap.size() * sizeof(__half), hipMemcpyDeviceToHost));
+            for (int b = 0; b < batch_size; ++b) {
+                for (int t = 0; t < NUM_TARGET_LAYERS; ++t) {
+                    bool mine = (d == 0) ? (TARGET_LAYERS[t] < 26) : (TARGET_LAYERS[t] >= 26);
+                    if (!mine) continue;
                     size_t off = (static_cast<size_t>(b) * NUM_TARGET_LAYERS + t) * HIDDEN_SIZE;
-                    GLIM_HIP_CHECK(hipMemcpy(h_hidden_snap.data() + off, d_hidden_snap[d] + off,
-                                             HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToHost));
+                    std::memcpy(h_hidden_snap.data() + off, tmp_snap.data() + off, HIDDEN_SIZE * sizeof(__half));
                 }
             }
         }
@@ -318,8 +350,13 @@ public:
         hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[1],
                            d_x[1], shards[1].output_norm, d_h[1], HIDDEN_SIZE, RMS_EPS);
         quantize(d_h[1], d_x_q8[1], HIDDEN_SIZE, batch_size, streams[1]);
-        hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((VOCAB_SIZE + 3) / 4), dim3(256), 0, streams[1],
-                           shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, batch_size);
+        if (batch_size >= 2 && batch_size <= 6) {
+            hipLaunchKernelGGL(gemm_q4_q8_4row_reg_kernel, dim3((VOCAB_SIZE + 15) / 16), dim3(256), 0, streams[1],
+                               shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, batch_size);
+        } else {
+            hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((VOCAB_SIZE + 3) / 4), dim3(256), 0, streams[1],
+                               shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, batch_size);
+        }
         hipLaunchKernelGGL(apply_logit_scale_softcap_kernel,
                            dim3((static_cast<size_t>(batch_size) * VOCAB_SIZE + 255) / 256), dim3(256), 0, streams[1],
                            d_logits[1], batch_size * VOCAB_SIZE, LOGIT_SCALE, LOGIT_SOFTCAP);
@@ -359,6 +396,31 @@ public:
     // LM Head for drafter unary logits (GPU1 only). Mirrors
     // GlimmerEngine::compute_batch_logits_from_hidden: NO output_norm (h_block
     // is already the drafter's residual output, same as in the TP path).
+    template <typename VIds, typename VVals>
+    void compute_batch_topk16_from_dev(const __half* d_dev_on_gpu1, int count, VIds& out_ids, VVals& out_vals) {
+        GLIM_HIP_CHECK(hipSetDevice(1));
+        quantize(d_dev_on_gpu1, d_x_q8[1], HIDDEN_SIZE, count, streams[1]);
+        if (count >= 2 && count <= 6) {
+            hipLaunchKernelGGL(gemm_q4_q8_4row_reg_kernel, dim3((VOCAB_SIZE + 15) / 16), dim3(256), 0, streams[1],
+                               shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, count);
+        } else {
+            hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((VOCAB_SIZE + 3) / 4), dim3(256), 0, streams[1],
+                               shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, count);
+        }
+        hipLaunchKernelGGL(apply_logit_scale_softcap_kernel,
+                           dim3((static_cast<size_t>(count) * VOCAB_SIZE + 255) / 256), dim3(256), 0, streams[1],
+                           d_logits[1], count * VOCAB_SIZE, LOGIT_SCALE, LOGIT_SOFTCAP);
+        hipLaunchKernelGGL(dflash_shard_topk16_stage1_kernel, dim3(32, count), dim3(256), 0, streams[1],
+                           d_logits[1], d_topk_pvals_1, d_topk_pids_1, VOCAB_SIZE, 0);
+        hipLaunchKernelGGL(dflash_shard_topk16_stage2_kernel, dim3(1, count), dim3(256), 0, streams[1],
+                           d_topk_pvals_1, d_topk_pids_1, d_topk_vals_1, d_topk_ids_1, 32 * 16);
+        float h_vals[MAX_BATCH * 16]; int h_ids[MAX_BATCH * 16];
+        GLIM_HIP_CHECK(hipMemcpyAsync(h_vals, d_topk_vals_1, count * 16 * sizeof(float), hipMemcpyDeviceToHost, streams[1]));
+        GLIM_HIP_CHECK(hipMemcpyAsync(h_ids, d_topk_ids_1, count * 16 * sizeof(int), hipMemcpyDeviceToHost, streams[1]));
+        GLIM_HIP_CHECK(hipStreamSynchronize(streams[1]));
+        for (int b = 1; b < count; ++b) for (int k = 0; k < 16; ++k) { out_vals[b][k] = h_vals[b * 16 + k]; out_ids[b][k] = h_ids[b * 16 + k]; }
+    }
+
     void compute_batch_topk16_from_hidden(const __half* h_host, int count,
                                           std::vector<std::vector<int>>& out_ids,
                                           std::vector<std::vector<float>>& out_vals) {
@@ -366,8 +428,13 @@ public:
         GLIM_HIP_CHECK(hipMemcpyAsync(d_x[1], h_host, static_cast<size_t>(count) * HIDDEN_SIZE * sizeof(__half),
                                        hipMemcpyHostToDevice, streams[1]));
         quantize(d_x[1], d_x_q8[1], HIDDEN_SIZE, count, streams[1]);
-        hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((VOCAB_SIZE + 3) / 4), dim3(256), 0, streams[1],
-                           shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, count);
+        if (false) {
+            hipLaunchKernelGGL(gemm_q4_q8_tiled32x8_kernel, dim3((VOCAB_SIZE + 31) / 32), dim3(256), 0, streams[1],
+                               shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, count);
+        } else {
+            hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((VOCAB_SIZE + 3) / 4), dim3(256), 0, streams[1],
+                               shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, count);
+        }
         hipLaunchKernelGGL(apply_logit_scale_softcap_kernel,
                            dim3((static_cast<size_t>(count) * VOCAB_SIZE + 255) / 256), dim3(256), 0, streams[1],
                            d_logits[1], count * VOCAB_SIZE, LOGIT_SCALE, LOGIT_SOFTCAP);

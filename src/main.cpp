@@ -136,6 +136,8 @@ int main(int argc, char** argv) {
         if (use_spec) {
             drafter.init(0);
             drafter.load(weights_dir + "/dflash_gpu0.glim");
+        drafter.target_feats_on_dev = true;
+            drafter.target_feats_on_dev = true;
             pp_engine.get_raw_token_embd(glimmer::DFLASH_MASK_TOKEN, mask_embd);
         }
 
@@ -145,7 +147,7 @@ int main(int argc, char** argv) {
             pp_engine.capture_hidden = use_spec;
             next_tok = pp_engine.forward_token(prompt_ids[i]);
             if (use_spec) {
-                drafter.encode(pp_engine.h_hidden_snap.data(), enc_out);
+                drafter.encode(pp_engine.d_hidden_snap[0], enc_out);
                 drafter.inject(enc_out, static_cast<int>(i));
             }
         }
@@ -182,20 +184,20 @@ int main(int argc, char** argv) {
                 int inject_pos = pp_engine.kv[0].cur_seq_len;
                 pp_engine.get_raw_token_embd(cur_tok, anchor_embd);
                 // Full DFlash-2 window: block_size = 16 (1 anchor + up to 15 draft)
-                auto draft = drafter.draft_block(pp_engine.h_hidden_snap.data(), anchor_embd.data(),
+                auto draft = drafter.draft_block(pp_engine.d_hidden_snap[0], anchor_embd.data(),
                                                  mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, 15);
                 int n_acc = pp_engine.forward_speculative(cur_tok, draft, accepted);
 
                 for (int a = 0; a < n_acc - 1; ++a) {
-                    const __half* snap_a = pp_engine.h_hidden_snap.data()
+                    const __half* snap_a = pp_engine.d_hidden_snap[0]
                         + static_cast<size_t>(a + 1) * 5 * glimmer::HIDDEN_SIZE;
                     drafter.encode(snap_a, enc_out);
                     drafter.inject(enc_out, inject_pos + 1 + a);
                 }
                 if (n_acc > 1) {
-                    const __half* last_snap = pp_engine.h_hidden_snap.data()
+                    const __half* last_snap = pp_engine.d_hidden_snap[0]
                         + static_cast<size_t>(n_acc - 1) * 5 * glimmer::HIDDEN_SIZE;
-                    std::memcpy(pp_engine.h_hidden_snap.data(), last_snap, 5 * glimmer::HIDDEN_SIZE * sizeof(__half));
+                    std::memcpy(pp_engine.d_hidden_snap[0], last_snap, 5 * glimmer::HIDDEN_SIZE * sizeof(__half));
                 }
                 auto t1 = std::chrono::high_resolution_clock::now();
                 decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -293,7 +295,7 @@ int main(int argc, char** argv) {
                 engine.capture_hidden = use_spec;
                 next_tok = engine.forward_token(prompt_ids[i]);
                 if (use_spec) {
-                    srv_drafter.encode(engine.h_hidden_snap.data(), enc_buf);
+                    srv_drafter.encode(engine.d_hidden_snap[0], enc_buf);
                     srv_drafter.inject(enc_buf, static_cast<int>(i));
                 }
             }
@@ -323,18 +325,18 @@ int main(int argc, char** argv) {
 
                     int inject_pos = engine.kv[0].cur_seq_len;
                     engine.get_raw_token_embd(cur_tok, anchor_embd);
-                    auto draft = srv_drafter.draft_block(engine.h_hidden_snap.data(), anchor_embd.data(),
-                                                         srv_mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.08f, 3);
+                    auto draft = srv_drafter.draft_block(engine.d_hidden_snap[0], anchor_embd.data(),
+                                                         srv_mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.06f, 4);
                     int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
 
                     for (int a = 0; a < n_acc - 1; ++a) {
-                        const __half* snap_a = engine.h_hidden_snap.data() + static_cast<size_t>(a + 1) * 5 * glimmer::HIDDEN_SIZE;
+                        const __half* snap_a = engine.d_hidden_snap[0] + static_cast<size_t>(a + 1) * 5 * glimmer::HIDDEN_SIZE;
                         srv_drafter.encode(snap_a, enc_buf);
                         srv_drafter.inject(enc_buf, inject_pos + 1 + a);
                     }
                     if (n_acc > 1) {
-                        const __half* last_snap = engine.h_hidden_snap.data() + static_cast<size_t>(n_acc - 1) * 5 * glimmer::HIDDEN_SIZE;
-                        std::memcpy(engine.h_hidden_snap.data(), last_snap, 5 * glimmer::HIDDEN_SIZE * sizeof(__half));
+                        const __half* last_snap = engine.d_hidden_snap[0] + static_cast<size_t>(n_acc - 1) * 5 * glimmer::HIDDEN_SIZE;
+                        GLIM_HIP_CHECK(hipMemcpy(engine.d_hidden_snap[0], last_snap, 5 * glimmer::HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice));
                     }
 
                     for (int a = 0; a < n_acc - 1 && gen < max_toks; ++a) {
@@ -418,6 +420,7 @@ int main(int argc, char** argv) {
     if (use_spec) {
         drafter.init(0);
         drafter.load(weights_dir + "/dflash_gpu0.glim");
+        drafter.target_feats_on_dev = true;
         engine.get_raw_token_embd(glimmer::DFLASH_MASK_TOKEN, mask_embd);
     }
 
@@ -428,7 +431,7 @@ int main(int argc, char** argv) {
         engine.capture_hidden = use_spec;
         next_tok = engine.forward_token(prompt_ids[i]);
         if (use_spec) {
-            drafter.encode(engine.h_hidden_snap.data(), enc_out);
+            drafter.encode(engine.d_hidden_snap[0], enc_out);
             drafter.inject(enc_out, static_cast<int>(i));
         }
     }
@@ -469,18 +472,18 @@ int main(int argc, char** argv) {
             int inject_pos = engine.kv[0].cur_seq_len;
             engine.get_raw_token_embd(cur_tok, anchor_embd);
 
-            auto draft = drafter.draft_block(engine.h_hidden_snap.data(), anchor_embd.data(),
-                                             mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.08f, 3);
+            auto draft = drafter.draft_block(engine.d_hidden_snap[0], anchor_embd.data(),
+                                             mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.06f, 4);
             int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
 
             for (int a = 0; a < n_acc - 1; ++a) {
-                const __half* snap_a = engine.h_hidden_snap.data() + static_cast<size_t>(a + 1) * 5 * glimmer::HIDDEN_SIZE;
+                const __half* snap_a = engine.d_hidden_snap[0] + static_cast<size_t>(a + 1) * 5 * glimmer::HIDDEN_SIZE;
                 drafter.encode(snap_a, enc_out);
                 drafter.inject(enc_out, inject_pos + 1 + a);
             }
             if (n_acc > 1) {
-                const __half* last_snap = engine.h_hidden_snap.data() + static_cast<size_t>(n_acc - 1) * 5 * glimmer::HIDDEN_SIZE;
-                std::memcpy(engine.h_hidden_snap.data(), last_snap, 5 * glimmer::HIDDEN_SIZE * sizeof(__half));
+                const __half* last_snap = engine.d_hidden_snap[0] + static_cast<size_t>(n_acc - 1) * 5 * glimmer::HIDDEN_SIZE;
+                GLIM_HIP_CHECK(hipMemcpy(engine.d_hidden_snap[0], last_snap, 5 * glimmer::HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice));
             }
             auto t1 = std::chrono::high_resolution_clock::now();
 

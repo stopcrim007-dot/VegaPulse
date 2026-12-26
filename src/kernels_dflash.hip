@@ -142,20 +142,15 @@ __global__ void dflash_f16_gemv_kernel(
     for (int c = lane; c < cols2; c += 64) {
         float2 wv = __half22float2(w2[c]);
         #pragma unroll
-        for (int b = 0; b < 16; ++b) {
-            if (b < batch_size) {
+        for (int b = 0; b < batch_size; ++b) {
                 const __half2* x2 = reinterpret_cast<const __half2*>(x + static_cast<size_t>(b) * cols);
                 float2 xv = __half22float2(x2[c]);
                 acc[b] += wv.x * xv.x + wv.y * xv.y;
-            }
         }
     }
-    #pragma unroll
-    for (int b = 0; b < 16; ++b) {
-        if (b < batch_size) {
+    for (int b = 0; b < batch_size; ++b) {
             for (int o = 32; o > 0; o >>= 1) acc[b] += __shfl_down(acc[b], o, 64);
             if (lane == 0) y[static_cast<size_t>(b) * rows + row] = __float2half(acc[b]);
-        }
     }
 }
 
