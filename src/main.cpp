@@ -428,7 +428,7 @@ int main(int argc, char** argv) {
     auto t_pf0 = std::chrono::high_resolution_clock::now();
     int next_tok = static_cast<int>(vocab.bos_id);
     __half enc_out[glimmer::HIDDEN_SIZE];
-    constexpr size_t PF_CHUNK = 16;
+    constexpr size_t PF_CHUNK = 64;
     for (size_t i = 0; i < prompt_ids.size(); i += PF_CHUNK) {
         size_t cnt = std::min(PF_CHUNK, prompt_ids.size() - i);
         bool is_last = (i + cnt == prompt_ids.size());
