@@ -1,5 +1,7 @@
 **English** | [Русский](README.ru.md)
 
+![VEGAPULSE](docs/assets/banner.svg)
+
 [![Release v1.0.0](https://img.shields.io/badge/Release-v1.0.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.0.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 45.19 tok/s](https://img.shields.io/badge/Decode-45.19_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
