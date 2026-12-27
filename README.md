@@ -1,8 +1,10 @@
+**English** | [Русский](README.ru.md)
+
+[![Release v1.0.0](https://img.shields.io/badge/Release-v1.0.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.0.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 45.19 tok/s](https://img.shields.io/badge/Decode-45.19_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for AMD Vega 20 / gfx906*
 
-**English** · **Русский**
 
 > Custom C++20 / HIP inference engine written from scratch for **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** with native **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)**, and **DFlash-2 Speculative Decoding** over consumer PCIe x4/x8 (without XGMI/NVLink).
 
@@ -37,58 +39,28 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 ```bash
 # Build inside ROCm container targeting gfx906
 podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
-  -v ~/glimmer-gfx906:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.0 \
+  -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
   bash -c "mkdir -p /work/build && cd /work/build && cmake .. && make -j\$(nproc) vegapulse-cli"
 
 # Run TP=2 + DFlash-2 Speculative Decode (45.19 tok/s)
 podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
-  -v ~/glimmer-gfx906:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.0 \
+  -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
   /work/build/vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
 ```
 
 ---
 
-### Русский
-
-> Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
-
-Проект создан в парадигме **AI-assisted systems engineering**: жёсткие архитектурные инварианты, низкоуровневое профилирование пропускной способности HBM2, регистровые `wave64` ядра без `LDS` и воспроизводимые замеры на реальном железе.
-
 ---
 
-### 🚀 Ключевые инженерные решения и архитектура
+## Aurora · Dev & R&D Ecosystem
 
-* **Регистровый 2-Row High-Occupancy `sdot4` GEMM без `LDS` (`257.7 ГБ/с`):** полный отказ от разделяемой памяти (`LDS`) и барьеров `__syncthreads()` за счёт удержания 2 строк весов × 4 активаций в VGPR-регистрах волны `wave64` (`__builtin_amdgcn_sdot4`).
-* **Раздельная диспетчеризация ядер для Decode и Prefill (`dec4` и `pf8`):**
-  * **Decode (`batch <= 4`):** компактное 8-регистровое ядро `2-Row sdot4` максимизирует occupancy волн на SIMD (`22.13 мс/ток`).
-  * **Пакетный Prefill (`chunk = 64`):** 2D-грид `sdot4` с локальным поиском эмбеддингов прямо в VRAM (`embed_lookup_rmsnorm_kernel`) выходит на **`138.96 tok/s`** (в **4.0 раза** быстрее по-токенного префилла).
-* **Асимметричное окно спекуляции DFlash-2 (`6 -> 4`):** 5-слойный двунаправленный драфтер `DFlash-2` работает на окне `active_block = 6` (`avg 2.46 tok/step`), тогда как 52-слойный верификатор и `LM Head` проверяют только `3` черновых токена (`batch = 4`). Zero-PCIe конвейер удерживает `target_feats`, `anchor_embd` и `block_norm` в HBM2 `GPU0`.
-* **Кастомный PCIe `AllReduce` для десктопных чипсетов (`comm_b760.hpp`):** обходит отсутствие аппаратного P2P (`can_peer == 0`) на чипсетах B760 через pinned host-буферы и размерность блока `wave64` (`64` потока под все `64` CU карты).
-* **Гибридный KV-кэш (`Global + SWA`):** чередующиеся слои Global Attention (`32K` контекст) и Sliding Window Attention (`2048` слотов) с мгновенным откатом (`rollback`).
+Part of an integrated open-source stack for local LLM inference, hardware telemetry, and resilient self-hosted infrastructure by [@stopcrim007-dot](https://github.com/stopcrim007-dot):
 
----
+- **[VegaPulse](https://github.com/stopcrim007-dot/VegaPulse)** — Custom C++20/HIP inference engine for dual AMD `gfx906` (`TP=2`, `PP=2`, DFlash-2 @ `45.19 tok/s`).
+- **[strata-qwen4-gfx906-ubuntu26-guide](https://github.com/stopcrim007-dot/strata-qwen4-gfx906-ubuntu26-guide)** — Official Strata Manager runbook (PR #279) & benchmarks for `Qwen4-35B-A3B` on dual MI50 (`131K–1M` context).
+- **[strata-gfx906-ubuntu26-guide](https://github.com/stopcrim007-dot/strata-gfx906-ubuntu26-guide)** — Baseline runbook for `Qwen3.8-Flash-Next` (`IQ3_XXS`, DFlash2) on `gfx906` + Ubuntu 26.04.
+- **[pulsedash](https://github.com/stopcrim007-dot/pulsedash)** — Real-time operational telemetry dashboard (`TTFT`, HBM2 load, active agent logs) for local LLM nodes.
+- **[aurora-gateway-oss](https://github.com/stopcrim007-dot/aurora-gateway-oss)** — Hardened async Python Telegram gateway with live GPU heartbeat showcase and failover egress.
+- **[auto-vps-vpn](https://github.com/stopcrim007-dot/auto-vps-vpn)** — One-command dual-stack `VLESS+REALITY` + `Hysteria 2` deployment CLI with Cloudflare Tunnel failover.
 
-### 📊 Воспроизводимые бенчмарки (2× AMD Radeon Pro VII, `gfx906`, 32 ГБ HBM2)
-
-| Режим / Нагрузка | Базовая версия (`v0.1`) | Текущий релиз | Ускорение / Примечание |
-| :--- | :---: | :---: | :--- |
-| **Генерация (`TP=2` + DFlash-2 `--spec`, 128 tok)** | `19.25 tok/s` | **`45.19 tok/s`** (`22.13 мс/ток`) | **+134.8%** (**+19.2%** быстрее `llama.cpp` @ `37.9 tok/s`) |
-| **Чтение промпта (`Prefill`, `TP=2`, 1024 tok)** | `~35.00 tok/s` | **`138.96 tok/s`** (`7.36 сек`) | **+297.0%** (**4.0×** быстрее за счёт 64-tok 2D `sdot4` + VRAM lookup) |
-| **Генерация (`PP=2` + DFlash-2 `--pp --spec`, 128 tok)** | `8.04 tok/s` | **`28.27 tok/s`** (`35.37 мс/ток`) | **+251.6%** (**3.5×** быстрее в режиме Pipeline Parallel) |
-
----
-
-### 🛠 Сборка и запуск (Podman / ROCm)
-
-```bash
-# Запуск OpenAI-совместимого HTTP-сервера в фоне
-podman run -d --name vegapulse-srv --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined -p 8080:8080 \
-  -v ~/glimmer-gfx906:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.0 \
-  /work/build/vegapulse-cli --weights /work/weights --serve 8080 --spec
-```
-
----
-
-### 📬 Contacts / Контакты
-* **Author:** [stopcrim007-dot](https://github.com)
-* **Live Station Telemetry & R&D Inquiries:** `@aurora_devbot`
+**Live Station Telemetry & R&D Inquiries:** [@aurora_devbot](https://t.me/aurora_devbot) · `info@radarlot.ru`
