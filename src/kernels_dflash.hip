@@ -291,6 +291,44 @@ __global__ void dflash_rope_ptr_kernel(__half* __restrict__ vec, const int* __re
     vec[off + i1] = __float2half(v1 * cos_a + v0 * sin_a);
 }
 
+// v1.5.1: RoPE для 1 токена (b = 0), позиция из d_pos_info[0] — для HIP Graph
+// encode_inject_dev (замена hipMemcpyAsync с динамическим pos).
+__global__ void dflash_rope_single_ptr_kernel(__half* __restrict__ vec, const int* __restrict__ d_pos_info, float theta) {
+    int pos = d_pos_info[0];
+    int head = blockIdx.x;
+    int num_heads = gridDim.x;
+    int lane = threadIdx.x;
+    if (lane >= 64) return;
+
+    size_t off = static_cast<size_t>(head) * 128;  // b = 0
+    int i0 = lane * 2, i1 = i0 + 1;
+    float v0 = __half2float(vec[off + i0]);
+    float v1 = __half2float(vec[off + i1]);
+
+    float angle = static_cast<float>(pos) / powf(theta, static_cast<float>(lane) / 64.0f);
+    float cos_a = cosf(angle), sin_a = sinf(angle);
+
+    vec[off + i0] = __float2half(v0 * cos_a - v1 * sin_a);
+    vec[off + i1] = __float2half(v1 * cos_a + v0 * sin_a);
+}
+
+// v1.5.1: запись K/V в KV-кэш драфтера с чтением слота с устройства
+// (slot = d_pos_info[0] & (max_slots - 1)) — замена hipMemcpyAsync с
+// динамическим смещением; k_cache/v_cache уже смещены на слой (layer_stride).
+__global__ void dflash_kv_write_ptr_kernel(
+    const __half* __restrict__ k_in, const __half* __restrict__ v_in,
+    __half* __restrict__ k_cache, __half* __restrict__ v_cache,
+    const int* __restrict__ d_pos_info, int max_slots
+) {
+    int slot = d_pos_info[0] & (max_slots - 1);
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = DFLASH_KV_HEADS * HEAD_DIM;
+    if (idx >= total) return;
+    size_t off = static_cast<size_t>(slot) * total + idx;
+    k_cache[off] = k_in[idx];
+    v_cache[off] = v_in[idx];
+}
+
 // Top-k из unary logits (упрощённая версия для selector)
 // logits [vocab_size] -> top_k indices и values
 __global__ void dflash_topk_unary_kernel(

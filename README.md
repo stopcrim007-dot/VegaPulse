@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v1.4.0](https://img.shields.io/badge/Release-v1.4.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.4.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v1.5.0](https://img.shields.io/badge/Release-v1.5.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.5.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -34,6 +34,16 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 
 ---
 
+### 🆕 v1.5.0 — INT8 PCIe AllReduce, 64-bit Q8 Loads, Fused LM Head Argmax, DFlash HIP Graphs
+
+* **Peak decode record: `54.93–56.58 tok/s`** (`17.67–18.21 ms/tok`), speculative step duration **`46.1 ms`** — **`17.7%` faster** than v1.2.0 and **`+49.3%` faster** than baseline `llama.cpp`. Short-prompt prefill: **`120.39 tok/s`**.
+* **8-bit block-compressed PCIe AllReduce (`CommBlockQ8`, `68B`)** across all `64` CUs: `FP16 → INT8` with per-block (64-element) scaling cuts desktop PCIe x16+x4 bus traffic by **`47%`** with no accuracy loss.
+* **Adjacent `BlockQ8W64` layout + 36-byte aligned `BlockQ4W64` in VRAM:** all `sdot4` kernels switch to 64-bit `global_load_dwordx2` (`uint2`) and 32-bit `global_load_dword` loads for better HBM2 coalescing on `gfx906`.
+* **Fused LM Head Argmax (`gemm_q4_q8_2row_argmax_kernel`):** Top-1 search is built into the GEMM epilogue — eliminates the `808 KB` logits write/read in HBM2 and the separate `verifier_top1_stage1_kernel` launch.
+* **Two single-GPU HIP Graphs (`g_draft_exec` + `g_enc_inject_exec`) + offline `Q8` (`sdot4`) for the `DFlash-2` drafter on `GPU0`:** the whole `encode_inject_dev` pipeline (18 sequential kernel launches) replays as a single `hipGraphLaunch`.
+
+---
+
 ### 🚀 Key Engineering Highlights & Architecture
 
 * **Zero-LDS 2-Row High-Occupancy `sdot4` GEMM (`257.7 GB/s`):** eliminates shared-memory (`LDS`) bank conflicts and `__syncthreads()` barriers by keeping 2 weight rows × 4 activations in wave64 VGPRs (`__builtin_amdgcn_sdot4`).
@@ -51,7 +61,7 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 
 | Mode / Workload | Baseline (`v0.1`) | Current Release | Speedup / Notes |
 | :--- | :---: | :---: | :--- |
-| **Decode (`TP=2` + DFlash-2 `--spec`, peak ctx=17)** | `19.25 tok/s` | **`56.58 tok/s`** (`17.67 ms/tok`) | **+194.0%** (**+49.3%** faster than vanilla `llama.cpp` @ `37.9 tok/s`; `45.01` @ 4K, `34.36` @ 16K with Q8_0 KV) |
+| **Decode (`TP=2` + DFlash-2 `--spec`, peak ctx=17)** | `19.25 tok/s` | **`54.93–56.58 tok/s`** (`17.67–18.21 ms/tok`, spec step `46.1 ms`) | **+194.0%** (**+49.3%** faster than vanilla `llama.cpp` @ `37.9 tok/s`; `45.01` @ 4K, `34.36` @ 16K with Q8_0 KV) |
 | **Prompt Prefill (`TP=2`, 1024 tok)** | `~35.00 tok/s` | **`145.67 tok/s`** (`7.03 s`) | **+316.2%** (**4.2×** faster via `PF_CHUNK=256` + VRAM lookup) |
 | **Decode (`PP=2` + DFlash-2 `--pp --spec`, 128 tok)** | `8.04 tok/s` | **`36.76 tok/s`** | **+357.2%** (**4.6×** faster pipeline-parallel; PP Prefill `122.07 tok/s` @ 1K) |
 
@@ -65,7 +75,7 @@ podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=uncon
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
   bash -c "mkdir -p /work/build && cd /work/build && cmake .. && make -j\$(nproc) vegapulse-cli"
 
-# Run TP=2 + DFlash-2 Speculative Decode (53.60 tok/s peak)
+# Run TP=2 + DFlash-2 Speculative Decode (56.58 tok/s peak)
 podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
   /work/build/vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
@@ -84,7 +94,7 @@ podman run -d --name vegapulse-srv --device=/dev/kfd --device=/dev/dri --securit
 
 Part of an integrated open-source stack for local LLM inference, hardware telemetry, and resilient self-hosted infrastructure by [@stopcrim007-dot](https://github.com/stopcrim007-dot):
 
-- **[VegaPulse](https://github.com/stopcrim007-dot/VegaPulse)** — Custom C++20/HIP inference engine for dual AMD `gfx906` (`TP=2`, `PP=2`, DFlash-2 @ `53.60 tok/s`).
+- **[VegaPulse](https://github.com/stopcrim007-dot/VegaPulse)** — Custom C++20/HIP inference engine for dual AMD `gfx906` (`TP=2`, `PP=2`, DFlash-2 @ `56.58 tok/s`).
 - **[strata-qwen4-gfx906-ubuntu26-guide](https://github.com/stopcrim007-dot/strata-qwen4-gfx906-ubuntu26-guide)** — Official Strata Manager runbook (PR #279) & benchmarks for `Qwen4-35B-A3B` on dual MI50 (`131K–1M` context).
 - **[strata-gfx906-ubuntu26-guide](https://github.com/stopcrim007-dot/strata-gfx906-ubuntu26-guide)** — Baseline runbook for `Qwen3.8-Flash-Next` (`IQ3_XXS`, DFlash2) on `gfx906` + Ubuntu 26.04.
 - **[pulsedash](https://github.com/stopcrim007-dot/pulsedash)** — Real-time operational telemetry dashboard (`TTFT`, HBM2 load, active agent logs) for local LLM nodes.

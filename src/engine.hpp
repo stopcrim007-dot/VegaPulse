@@ -29,6 +29,7 @@ __global__ void dflash_shard_topk16_stage1_kernel(const __half*, float*, int*, i
 __global__ void dflash_shard_topk16_stage2_kernel(const float*, const int*, float*, int*, int);
 __global__ void verifier_top1_stage1_kernel(const __half*, float*, int*, int, int);
 __global__ void verifier_top1_stage2_kernel(const float*, const int*, float*, int*, int);
+__global__ void gemm_q4_q8_2row_argmax_kernel(const BlockQ4W64*, const BlockQ8W64*, float*, int*, int, int, int, int);
 
 struct LayerDevicePtrs {
     const float* attn_norm = nullptr;
@@ -268,8 +269,11 @@ public:
             GLIM_HIP_CHECK(hipMalloc(&d_ffn_part_batch[d], MAX_VERIFY_BATCH * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_ffn_sum_batch[d], MAX_VERIFY_BATCH * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_logits_batch[d], MAX_VERIFY_BATCH * vocab_per_shard * sizeof(__half)));
-            GLIM_HIP_CHECK(hipMalloc(&d_topk_pvals[d], MAX_VERIFY_BATCH * 32 * 16 * sizeof(float)));
-            GLIM_HIP_CHECK(hipMalloc(&d_topk_pids[d], MAX_VERIFY_BATCH * 32 * 16 * sizeof(int)));
+            // v1.5.1: частичные argmax от gemm_q4_q8_2row_argmax_kernel —
+            // grid_lm = (vocab_per_shard + 7) / 8 = 12628 частей на токен.
+            // Запас: MAX_VERIFY_BATCH * 16384 >= 256 * 12628 элементов.
+            GLIM_HIP_CHECK(hipMalloc(&d_topk_pvals[d], MAX_VERIFY_BATCH * 16384 * sizeof(float)));
+            GLIM_HIP_CHECK(hipMalloc(&d_topk_pids[d], MAX_VERIFY_BATCH * 16384 * sizeof(int)));
             GLIM_HIP_CHECK(hipMalloc(&d_topk_vals[d], MAX_VERIFY_BATCH * 16 * sizeof(float)));
             GLIM_HIP_CHECK(hipMalloc(&d_topk_ids[d], MAX_VERIFY_BATCH * 16 * sizeof(int)));
         }
@@ -794,15 +798,21 @@ public:
             hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d], d_x_batch[d], shards[d].output_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
             if (batch_size >= 2 && batch_size <= 4) {
                 hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
-                hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((vocab_per_shard + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[d], shards[d].output_head, d_x_q8_tp[d], d_logits_batch[d], vocab_per_shard, HIDDEN_SIZE, batch_size);
+                // v1.5.1: Fused LM Head + Top-1 Argmax — GEMM и частичный argmax в одном
+                // ядре; нет записи/чтения d_logits_batch (808 КБ) и verifier_top1_stage1_kernel.
+                int grid_lm = (vocab_per_shard + 7) / 8;  // 12628
+                hipLaunchKernelGGL(gemm_q4_q8_2row_argmax_kernel, dim3(grid_lm, 1), dim3(256), 0, streams[d], shards[d].output_head, d_x_q8_tp[d], d_topk_pvals[d], d_topk_pids[d], vocab_per_shard, HIDDEN_SIZE, batch_size, d * vocab_per_shard);
+                hipLaunchKernelGGL(verifier_top1_stage2_kernel, dim3(1, batch_size), dim3(256), 0, streams[d], d_topk_pvals[d], d_topk_pids[d], d_topk_vals[d], d_topk_ids[d], grid_lm);
             } else if (batch_size >= 5 && batch_size <= 8) {
                 hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
                 hipLaunchKernelGGL(gemm_q4_q8_2row_pf8_kernel, dim3((vocab_per_shard + 7) / 8, (batch_size + 7) / 8), dim3(256), 0, streams[d], shards[d].output_head, d_x_q8_tp[d], d_logits_batch[d], vocab_per_shard, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(verifier_top1_stage1_kernel, dim3(64, batch_size), dim3(256), 0, streams[d], d_logits_batch[d], d_topk_pvals[d], d_topk_pids[d], vocab_per_shard, d * vocab_per_shard);
+                hipLaunchKernelGGL(verifier_top1_stage2_kernel, dim3(1, batch_size), dim3(256), 0, streams[d], d_topk_pvals[d], d_topk_pids[d], d_topk_vals[d], d_topk_ids[d], 64);
             } else {
                 hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((vocab_per_shard + 3) / 4), dim3(256), 0, streams[d], shards[d].output_head, d_h_batch[d], d_logits_batch[d], vocab_per_shard, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(verifier_top1_stage1_kernel, dim3(64, batch_size), dim3(256), 0, streams[d], d_logits_batch[d], d_topk_pvals[d], d_topk_pids[d], vocab_per_shard, d * vocab_per_shard);
+                hipLaunchKernelGGL(verifier_top1_stage2_kernel, dim3(1, batch_size), dim3(256), 0, streams[d], d_topk_pvals[d], d_topk_pids[d], d_topk_vals[d], d_topk_ids[d], 64);
             }
-            hipLaunchKernelGGL(verifier_top1_stage1_kernel, dim3(64, batch_size), dim3(256), 0, streams[d], d_logits_batch[d], d_topk_pvals[d], d_topk_pids[d], vocab_per_shard, d * vocab_per_shard);
-            hipLaunchKernelGGL(verifier_top1_stage2_kernel, dim3(1, batch_size), dim3(256), 0, streams[d], d_topk_pvals[d], d_topk_pids[d], d_topk_vals[d], d_topk_ids[d], 64);
         }
         float h_v[2][MAX_VERIFY_BATCH]; int h_id[2][MAX_VERIFY_BATCH];
         for (int d = 0; d < 2; ++d) {

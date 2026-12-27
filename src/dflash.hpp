@@ -56,6 +56,8 @@ __global__ void rmsnorm_f16_kernel(const __half*, const float*, __half*, int, fl
 __global__ void swiglu_f16_kernel(const __half*, const __half*, __half*, int);
 __global__ void dflash_dyn_conv_f16_kernel(const __half*, const __half*, const float*, const __half*, __half*, int, int, int, int);
 __global__ void dflash_rope_kernel(__half*, int, float);
+__global__ void dflash_rope_single_ptr_kernel(__half*, const int*, float);
+__global__ void dflash_kv_write_ptr_kernel(const __half*, const __half*, __half*, __half*, const int*, int);
 __global__ void dflash_topk_unary_kernel(const __half*, int*, float*, int, int);
 
 // ----------------------------------------------------------------------------
@@ -170,6 +172,7 @@ public:
     // HIP Graph: pos/cache_len через device-буфер (ptr-ядра читают оттуда)
     int* d_pos_info = nullptr;              // [2] int: [0]=pos_base, [1]=cache_len
     hipGraphExec_t g_draft_exec[17] = {};   // кэш графов по active_block (1..16)
+    hipGraphExec_t g_enc_inject_exec = nullptr;  // v1.5.1: граф encode_inject_dev
 
     void load(const std::string& path) {
         GLIM_HIP_CHECK(hipSetDevice(gpu_id));
@@ -424,6 +427,8 @@ public:
             if (g_draft_exec[b]) hipGraphExecDestroy(g_draft_exec[b]);
             g_draft_exec[b] = nullptr;
         }
+        if (g_enc_inject_exec) hipGraphExecDestroy(g_enc_inject_exec);
+        g_enc_inject_exec = nullptr;
         if (stream) hipStreamDestroy(stream);
     }
 
@@ -459,42 +464,57 @@ public:
         GLIM_HIP_CHECK(hipMemcpyAsync(d_enc_in, target_feats_5x6656, 5 * HIDDEN_SIZE * sizeof(__half),
                                       hipMemcpyDeviceToDevice, stream));
 
-        // 2. fc: [6656, 33280] Q4 @ [33280] -> d_enc_out
-        hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, stream,
-                           fc, d_enc_in, d_enc_out, HIDDEN_SIZE, 5 * HIDDEN_SIZE);
+        // 2. pos -> d_pos_info[0] (RoPE и kv_write читают позицию с устройства)
+        GLIM_HIP_CHECK(hipMemcpyAsync(d_pos_info, &pos, sizeof(int), hipMemcpyHostToDevice, stream));
 
-        // 3. enc_norm: RMSNorm [6656] (in-place в d_enc_out)
-        hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(1), dim3(256), 0, stream,
-                           d_enc_out, enc_norm, d_enc_out, HIDDEN_SIZE, RMS_EPS);
+        auto run_enc_inject = [&]() {
+            // 3. fc: [6656, 33280] Q4 @ [33280] -> d_enc_out
+            hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, stream,
+                               fc, d_enc_in, d_enc_out, HIDDEN_SIZE, 5 * HIDDEN_SIZE);
 
-        // 4. Inject: K/V проекции читают d_enc_out напрямую, запись в KV-кэш (позиция pos)
-        int write_slot = pos % kv.max_slots;
-        for (int i = 0; i < DFLASH_LAYERS; ++i) {
-            const auto& L = layers[i];
+            // 4. enc_norm: RMSNorm [6656] (in-place в d_enc_out)
+            hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(1), dim3(256), 0, stream,
+                               d_enc_out, enc_norm, d_enc_out, HIDDEN_SIZE, RMS_EPS);
 
-            // K = attn_k @ d_enc_out [1024, 6656] -> [1024]
-            hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((DFLASH_KV_HEADS * HEAD_DIM + 3) / 4), dim3(256), 0, stream,
-                               L.attn_k, d_enc_out, d_inject_k, DFLASH_KV_HEADS * HEAD_DIM, HIDDEN_SIZE);
+            // 5. Inject: K/V проекции читают d_enc_out напрямую, запись в KV-кэш
+            for (int i = 0; i < DFLASH_LAYERS; ++i) {
+                const auto& L = layers[i];
 
-            // V = attn_v @ d_enc_out [1024, 6656] -> [1024]
-            hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((DFLASH_KV_HEADS * HEAD_DIM + 3) / 4), dim3(256), 0, stream,
-                               L.attn_v, d_enc_out, d_inject_v, DFLASH_KV_HEADS * HEAD_DIM, HIDDEN_SIZE);
+                // K = attn_k @ d_enc_out [1024, 6656] -> [1024]
+                hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((DFLASH_KV_HEADS * HEAD_DIM + 3) / 4), dim3(256), 0, stream,
+                                   L.attn_k, d_enc_out, d_inject_k, DFLASH_KV_HEADS * HEAD_DIM, HIDDEN_SIZE);
 
-            // K-norm: per-head RMSNorm [8 heads, 128]
-            hipLaunchKernelGGL(dflash_qk_norm_kernel, dim3(DFLASH_KV_HEADS), dim3(64), 0, stream,
-                               nullptr, d_inject_k, nullptr, L.k_norm, 0, DFLASH_KV_HEADS, HEAD_DIM, RMS_EPS);
+                // V = attn_v @ d_enc_out [1024, 6656] -> [1024]
+                hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((DFLASH_KV_HEADS * HEAD_DIM + 3) / 4), dim3(256), 0, stream,
+                                   L.attn_v, d_enc_out, d_inject_v, DFLASH_KV_HEADS * HEAD_DIM, HIDDEN_SIZE);
 
-            // RoPE для K (позиция pos)
-            hipLaunchKernelGGL(dflash_rope_kernel, dim3(DFLASH_KV_HEADS), dim3(64), 0, stream,
-                               d_inject_k, pos, ROPE_THETA);
+                // K-norm: per-head RMSNorm [8 heads, 128]
+                hipLaunchKernelGGL(dflash_qk_norm_kernel, dim3(DFLASH_KV_HEADS), dim3(64), 0, stream,
+                                   nullptr, d_inject_k, nullptr, L.k_norm, 0, DFLASH_KV_HEADS, HEAD_DIM, RMS_EPS);
 
-            // Запись в KV-кэш: [max_slots, 8, 128]
-            size_t kv_off = i * kv.layer_stride() + (static_cast<size_t>(write_slot) * DFLASH_KV_HEADS) * HEAD_DIM;
-            GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_k + kv_off, d_inject_k, DFLASH_KV_HEADS * HEAD_DIM * sizeof(__half),
-                                          hipMemcpyDeviceToDevice, stream));
-            GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_v + kv_off, d_inject_v, DFLASH_KV_HEADS * HEAD_DIM * sizeof(__half),
-                                          hipMemcpyDeviceToDevice, stream));
+                // RoPE для K (позиция из d_pos_info[0], b = 0)
+                hipLaunchKernelGGL(dflash_rope_single_ptr_kernel, dim3(DFLASH_KV_HEADS), dim3(64), 0, stream,
+                                   d_inject_k, d_pos_info, ROPE_THETA);
+
+                // Запись в KV-кэш: [max_slots, 8, 128], слот = d_pos_info[0] & (max_slots - 1)
+                hipLaunchKernelGGL(dflash_kv_write_ptr_kernel, dim3((DFLASH_KV_HEADS * HEAD_DIM + 255) / 256), dim3(256), 0, stream,
+                                   d_inject_k, d_inject_v,
+                                   kv.d_k + i * kv.layer_stride(), kv.d_v + i * kv.layer_stride(),
+                                   d_pos_info, kv.max_slots);
+            }
+        };
+
+        // v1.5.1: HIP Graph — захват конвейера один раз, затем replay
+        // (18 последовательных запусков ядер с хоста -> 1 hipGraphLaunch).
+        if (g_enc_inject_exec == nullptr) {
+            hipGraph_t graph;
+            GLIM_HIP_CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+            run_enc_inject();
+            GLIM_HIP_CHECK(hipStreamEndCapture(stream, &graph));
+            GLIM_HIP_CHECK(hipGraphInstantiate(&g_enc_inject_exec, graph, nullptr, nullptr, 0));
+            GLIM_HIP_CHECK(hipGraphDestroy(graph));
         }
+        GLIM_HIP_CHECK(hipGraphLaunch(g_enc_inject_exec, stream));
 
         kv.cur_len = std::max(kv.cur_len, pos + 1);
         // БЕЗ hipStreamSynchronize: очередь stream гарантирует порядок,

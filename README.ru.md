@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v1.4.0](https://img.shields.io/badge/Release-v1.4.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.4.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v1.5.0](https://img.shields.io/badge/Release-v1.5.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.5.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -31,6 +31,16 @@
 
 ---
 
+### 🆕 v1.5.0 — INT8 PCIe AllReduce, 64-битные Q8-загрузки, встроенный Argmax LM Head, HIP Graph драфтера
+
+* **Рекордная скорость генерации: `54.93–56.58 tok/s`** (`17.67–18.21 мс/ток`), длительность спекулятивного шага **`46.1 мс`** — на **`17.7%` быстрее** v1.2.0 и на **`+49.3%` быстрее** базового `llama.cpp`. Prefill на коротком промпте: **`120.39 tok/s`**.
+* **8-битное блочное сжатие PCIe AllReduce (`CommBlockQ8`, `68B`)** на всех `64` CU: `FP16 → INT8` с поблочным (64 элемента) масштабированием сокращает трафик десктопной шины PCIe x16+x4 на **`47%`** без потери точности.
+* **Смежная раскладка `BlockQ8W64` + 36-байтное выравнивание `BlockQ4W64` в VRAM:** переход на 64-битные `global_load_dwordx2` (`uint2`) и 32-битные `global_load_dword` во всех `sdot4`-ядрах — лучший коалесинг HBM2 на `gfx906`.
+* **Встроенный `Argmax` в эпилоге LM Head (`gemm_q4_q8_2row_argmax_kernel`):** поиск Top-1 встроен прямо в GEMM-ядро — исключены запись/чтение `808 КБ` логитов в HBM2 и отдельный запуск `verifier_top1_stage1_kernel`.
+* **Два одноплатных `HIP Graph` (`g_draft_exec` + `g_enc_inject_exec`) + офлайн-`Q8` (`sdot4`) для драфтера `DFlash-2` на `GPU0`:** весь конвейер `encode_inject_dev` (18 последовательных запусков ядер) реплеится одним `hipGraphLaunch`.
+
+---
+
 ### 🚀 Ключевые инженерные решения и архитектура
 
 * **Регистровый 2-Row High-Occupancy `sdot4` GEMM без `LDS` (`257.7 ГБ/с`):** полный отказ от разделяемой памяти (`LDS`) и барьеров `__syncthreads()` за счёт удержания 2 строк весов × 4 активаций в VGPR-регистрах волны `wave64` (`__builtin_amdgcn_sdot4`).
@@ -48,7 +58,7 @@
 
 | Режим / Нагрузка | Базовая версия (`v0.1`) | Текущий релиз | Ускорение / Примечание |
 | :--- | :---: | :---: | :--- |
-| **Генерация (`TP=2` + DFlash-2 `--spec`, пик ctx=17)** | `19.25 tok/s` | **`56.58 tok/s`** (`17.67 мс/ток`) | **+194.0%** (**+49.3%** быстрее ванильного `llama.cpp` @ `37.9 tok/s`; `45.01` @ 4K, `34.36` @ 16K с Q8_0 KV) |
+| **Генерация (`TP=2` + DFlash-2 `--spec`, пик ctx=17)** | `19.25 tok/s` | **`54.93–56.58 tok/s`** (`17.67–18.21 мс/ток`, spec step `46.1 мс`) | **+194.0%** (**+49.3%** быстрее ванильного `llama.cpp` @ `37.9 tok/s`; `45.01` @ 4K, `34.36` @ 16K с Q8_0 KV) |
 | **Чтение промпта (`Prefill`, `TP=2`, 1024 tok)** | `~35.00 tok/s` | **`145.67 tok/s`** (`7.03 сек`) | **+316.2%** (**4.2×** быстрее за счёт `PF_CHUNK=256` + VRAM lookup) |
 | **Генерация (`PP=2` + DFlash-2 `--pp --spec`, 128 tok)** | `8.04 tok/s` | **`36.76 tok/s`** | **+357.2%** (**4.6×** быстрее в Pipeline Parallel; PP Prefill `122.07 tok/s` @ 1K) |
 
@@ -62,7 +72,7 @@ podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=uncon
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
   bash -c "mkdir -p /work/build && cd /work/build && cmake .. && make -j\$(nproc) vegapulse-cli"
 
-# Запуск TP=2 + DFlash-2 Speculative Decode (53.60 tok/s пик)
+# Запуск TP=2 + DFlash-2 Speculative Decode (56.58 tok/s пик)
 podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
   /work/build/vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
@@ -85,7 +95,7 @@ podman run -d --name vegapulse-srv --device=/dev/kfd --device=/dev/dri --securit
 
 Проект входит в единый стек инструментов для локального инференса LLM, телеметрии оборудования и отказоустойчивой инфраструктуры от [@stopcrim007-dot](https://github.com/stopcrim007-dot):
 
-- **[VegaPulse](https://github.com/stopcrim007-dot/VegaPulse)** — кастомный C++20/HIP движок инференса для двух AMD `gfx906` (`TP=2`, `PP=2`, DFlash-2 на `53.60 tok/s`).
+- **[VegaPulse](https://github.com/stopcrim007-dot/VegaPulse)** — кастомный C++20/HIP движок инференса для двух AMD `gfx906` (`TP=2`, `PP=2`, DFlash-2 на `56.58 tok/s`).
 - **[strata-qwen4-gfx906-ubuntu26-guide](https://github.com/stopcrim007-dot/strata-qwen4-gfx906-ubuntu26-guide)** — официальный гайд в документации Strata Manager (PR #279) и бенчмарки `Qwen4-35B-A3B` на двух MI50 (контекст `131K–1M`).
 - **[strata-gfx906-ubuntu26-guide](https://github.com/stopcrim007-dot/strata-gfx906-ubuntu26-guide)** — базовое руководство по запуску `Qwen3.8-Flash-Next` (`IQ3_XXS`, DFlash2) на `gfx906` и Ubuntu 26.04.
 - **[pulsedash](https://github.com/stopcrim007-dot/pulsedash)** — операционный дашборд телеметрии (`TTFT`, загрузка HBM2, логи агентов) для локальных LLM-узлов.

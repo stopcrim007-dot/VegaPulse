@@ -1280,6 +1280,94 @@ __global__ void gemm_q4_q8_2row_reg_kernel(
 }
 
 // ============================================================================
+// v1.5.1: Fused LM Head + Top-1 Argmax (GEMM + частичный argmax в одном ядре)
+// Математика 1-в-1 идентична gemm_q4_q8_2row_reg_kernel, но вместо записи
+// logits в HBM2 (808 КБ) каждый блок пишет лишь свой локальный максимум.
+// Эпилог: 4 волны -> s_v/s_i[4][4] -> tid 0..3 выбирают максимум по волнам.
+// ============================================================================
+__global__ void gemm_q4_q8_2row_argmax_kernel(
+    const BlockQ4W64* __restrict__ W, const BlockQ8W64* __restrict__ X,
+    float* __restrict__ part_vals, int* __restrict__ part_ids,
+    int rows, int cols, int batch_size, int id_offset
+) {
+    int tid = threadIdx.x, wave_id = tid >> 6, lane = tid & 63;
+    int row_base = (blockIdx.x * 4 + wave_id) * 2;
+    // grid.y == 1: m_base = 0, batch_size <= 4 покрывается m = 0..3
+
+    int num_blocks = cols >> 6, sub_blk = lane >> 3, sub_lane = lane & 7, byte_off = sub_lane * 4;
+    float acc[2][4] = {{0.0f}};
+
+    for (int b = sub_blk; b < num_blocks; b += 8) {
+        int32_t w_lo[2], w_hi[2]; float dw[2];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            if (row_base + r < rows) {
+                const BlockQ4W64* blk = W + static_cast<size_t>(row_base + r) * num_blocks + b;
+                dw[r] = __half2float(__ushort_as_half(blk->d_fp16));
+                uint32_t pk = *reinterpret_cast<const uint32_t*>(blk->qs + byte_off);
+                w_lo[r] = static_cast<int32_t>(((pk & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                w_hi[r] = static_cast<int32_t>((((pk >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+            } else { dw[r] = 0.0f; w_lo[r] = 0; w_hi[r] = 0; }
+        }
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            int gm = m;  // m_base = 0
+            if (gm < batch_size) {
+                const BlockQ8W64* xb = X + static_cast<size_t>(gm) * num_blocks + b;
+                float dx = __half2float(__ushort_as_half(xb->d_fp16));
+                uint2 xpair = *reinterpret_cast<const uint2*>(&xb->qs[sub_lane * 2]);
+                int32_t xlo = static_cast<int32_t>(xpair.x), xhi = static_cast<int32_t>(xpair.y);
+                #pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    int32_t isum = __builtin_amdgcn_sdot4(w_lo[r], xlo, 0, false);
+                    isum = __builtin_amdgcn_sdot4(w_hi[r], xhi, isum, false);
+                    acc[r][m] += (dw[r] * dx) * static_cast<float>(isum);
+                }
+            }
+        }
+    }
+
+    // Редукция по волне (как в 2row_reg), затем локальный argmax по своим 2 строкам
+    __shared__ float s_v[4][4];
+    __shared__ int s_i[4][4];
+
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) if (row_base + r < rows) {
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (m < batch_size) {
+                for (int o = 32; o > 0; o >>= 1) acc[r][m] += __shfl_down(acc[r][m], o, 64);
+            }
+        }
+    }
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            float bv = -1e30f; int bi = 0;
+            if (m < batch_size) {
+                if (row_base + 0 < rows) { bv = acc[0][m]; bi = row_base + 0 + id_offset; }
+                if (row_base + 1 < rows && acc[1][m] > bv) { bv = acc[1][m]; bi = row_base + 1 + id_offset; }
+            }
+            s_v[m][wave_id] = bv;
+            s_i[m][wave_id] = bi;
+        }
+    }
+    __syncthreads();
+
+    // Потоки tid = 0..3 (по одному на каждый m < batch_size) выбирают максимум из 4 волн
+    if (tid < batch_size) {
+        float bv = -1e30f; int bi = 0;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (s_v[tid][w] > bv) { bv = s_v[tid][w]; bi = s_i[tid][w]; }
+        }
+        part_vals[tid * gridDim.x + blockIdx.x] = bv;
+        part_ids[tid * gridDim.x + blockIdx.x] = bi;
+    }
+}
+
+// ============================================================================
 // Аппаратный sdot4 GEMM: Q8_W64 x Q8_W64 (2 строки W на wave64, 4 токена X
 // в регистрах, 0 LDS). Полная аналогия gemm_q4_q8_2row_reg_kernel, но W уже
 // в BlockQ8W64: qs[sub_lane] = элементы 0..31, qs[sub_lane+8] = 32..63 —
@@ -1609,8 +1697,17 @@ __global__ void verifier_top1_stage2_kernel(
 ) {
     int b = blockIdx.y;
     int tid = threadIdx.x;
-    float best_v = (tid < total_parts) ? part_vals[b * total_parts + tid] : -1e30f;
-    int best_i = (tid < total_parts) ? part_ids[b * total_parts + tid] : 0;
+    // v1.5.1: цикл по i с шагом blockDim.x — поддерживает total_parts > 256
+    // (например, 12628 частичных максимумов от gemm_q4_q8_2row_argmax_kernel).
+    float best_v = -1e30f;
+    int best_i = 0;
+    for (int i = tid; i < total_parts; i += blockDim.x) {
+        float v = part_vals[b * total_parts + i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = part_ids[b * total_parts + i];
+        }
+    }
 
     __shared__ float s_v[256];
     __shared__ int s_i[256];

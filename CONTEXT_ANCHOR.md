@@ -1,6 +1,6 @@
 # glimmer-gfx906
 
-> **Текущий статус: VegaPulse v1.4.0** (27.12.2026). Ключевые замеры: Decode **56.58 tok/s** (пик, ctx=17, `17.67 ms/tok`, `2.61 tok/step`), 45.01 tok/s @ 4K, 34.36 tok/s @ 16K (Q8_0 KV), Prefill **145.67 tok/s** (TP=2) / **122.07 tok/s** (PP=2 @ 1K), PP=2 Decode **36.76 tok/s**, спекулятивный шаг **47.8 мс** (пик 56.58 tok/s @ 128 токенов), KV-кэш **442.30 MB на GPU @ 128K** (Q8_0). Полный журнал экспериментов v0.1 → v1.4.0 — в разделе «Журнал экспериментов» ниже; релиз v1.4.0 — см. README; оперативный статус — [`STATUS-2026-12-27.md`](STATUS-2026-12-27.md).
+> **Текущий статус: VegaPulse v1.5.0** (27.12.2026). Ключевые замеры: Decode **54.93–56.58 tok/s** (пик, ctx=17, `17.67–18.21 ms/tok`), спекулятивный шаг **46.1 мс** (на 17.7% быстрее v1.2.0), Prefill на коротком промпте **120.39 tok/s**, 45.01 tok/s @ 4K, 34.36 tok/s @ 16K (Q8_0 KV), Prefill **145.67 tok/s** (TP=2) / **122.07 tok/s** (PP=2 @ 1K), PP=2 Decode **36.76 tok/s**, KV-кэш **442.30 MB на GPU @ 128K** (Q8_0). Полный журнал экспериментов v0.1 → v1.5.0 — в разделе «Журнал экспериментов» ниже; релиз v1.5.0 — см. README; оперативный статус — [`STATUS-2026-12-27.md`](STATUS-2026-12-27.md).
 
 Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch for **dual AMD Radeon Instinct MI50 32GB (`gfx906`, `wave64`)** on consumer motherboards (B760 `PCIe x16 + x4` without hardware P2P). Путь `TP=2` полностью самодостаточен (no llama.cpp, no PyTorch, no rocBLAS — чистый HIP C++20 с аппаратными `sdot4`-интринсиками); единственная внешняя библиотека — rocBLAS, используемый исключительно для пакетного префилла `PP=2` (batch ≥ 32) FP16-GEMM поверх предварительно деквантованных весов (с v1.2.0).
 
@@ -83,6 +83,14 @@ Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch f
 3. **Ускорение драфтера `DFlash-2` на `GPU0`:** офлайн-квантование матриц свёртки (`attn_conv_proj`, `ffn_conv_proj`) и `selector_hidden` в `Q8_W64` (`sdot4` вместо FP16 GEMV), плюс одноплатный `HIP Graph` для 5 слоёв драфтера (кэш `g_draft_exec[17]` по `active_block`, `d_pos_info` на GPU0 для `pos_base` и `cache_len`) — замена ~95 последовательных `hipLaunchKernelGGL` одним `hipGraphLaunch`.
 4. **Новый рекорд пиковой генерации:** **56.58 tok/s** (`17.67 ms/tok`, `2.61 tok/step`, **+49.3% быстрее** базового `llama.cpp` @ `37.9 tok/s`).
 
+### v1.5.0 — INT8 PCIe AllReduce, 64-битные uint2 Q8-загрузки, Fused LM Head Argmax, DFlash HIP Graphs → 54.93–56.58 tok/s
+
+1. **8-битное блочное сжатие PCIe AllReduce (`CommBlockQ8`, 68B; `src/comm_b760.hpp`):** `FP16 → INT8` с поблочным (64 элемента) масштабированием; ядра `comm_push_q8_to_host_kernel` + `comm_pull_q8_and_reduce_kernel` на всех 64 CU (1 волна = 64 потока = 1 блок, 0 байт LDS) — сокращение трафика десктопной шины PCIe x16+x4 на **47%** (68B против 128B на блок) без потери точности.
+2. **Смежная раскладка `BlockQ8W64` + 36-байтное выравнивание `BlockQ4W64` в VRAM:** все `sdot4`-ядра переведены на 64-битные `global_load_dwordx2` (`uint2`) и 32-битные `global_load_dword` (производители: `quantize_f16_to_q8_w64`, `fused_rmsnorm_quantize_q8`, `fused_post_res_pre_norm_q8`, `fused_swiglu_quantize_q8` и офлайн-квантование DFlash при загрузке).
+3. **Встроенный Argmax в эпилоге LM Head (`gemm_q4_q8_2row_argmax_kernel`):** поиск Top-1 встроен прямо в GEMM-ядро (4 волны → `__shared__ s_v/s_i[4][4]` → потоки `tid 0..3` выбирают максимум) — исключены запись/чтение 808 КБ логитов в HBM2 и запуск `verifier_top1_stage1_kernel` для batch 2..4; `verifier_top1_stage2_kernel` теперь поддерживает до 12628 частичных максимумов (цикл с шагом `blockDim.x`).
+4. **Два одноплатных HIP Graph на GPU0:** `g_draft_exec[17]` (5 слоёв драфтера) + `g_enc_inject_exec` (весь конвейер `encode_inject_dev`: fc + enc_norm + 5 слоёв K/V/norm/rope/kv_write — 18 последовательных запусков ядер → 1 `hipGraphLaunch`); позиция передаётся через `d_pos_info[0]` (`dflash_rope_single_ptr_kernel` + `dflash_kv_write_ptr_kernel` вместо `hipMemcpyAsync` с динамическим смещением).
+5. **Замеры:** **54.93–56.58 tok/s** (`17.67–18.21 ms/tok`), спекулятивный шаг **46.1 мс** (на **17.7%** быстрее v1.2.0, **+49.3%** быстрее базового `llama.cpp`), Prefill на коротком промпте **120.39 tok/s**.
+
 ### Антипаттерны и уроки (v0.1 → v1.2.0, НЕ повторять!)
 
 1. **4-Row `sdot4` (20 VGPR / 20 float-аккумуляторов)**: проигрывает 2-Row (8 VGPR; `1.54 ms` / `178.5 GB/s` против `1.386 ms` / `257.7 GB/s`) из-за падения SIMD wave occupancy на `gfx906` (коммит `ee2a0ea`, заменён в `c62309b`).
@@ -106,7 +114,7 @@ Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch f
 
 ### Главные резервы для следующего релиза
 
-1. Сокращение 104 синхронных AllReduce через хост-RAM на проход TP=2 (слияние/пайпелинизация barrier'ов) — главный барьер B760.
+1. Дальнейшее сокращение 104 синхронных AllReduce через хост-RAM на проход TP=2 (слияние/пайпелинизация barrier'ов) — с v1.5.0 трафик уже сжат на 47% (`CommBlockQ8` INT8), но число барьеров не изменилось.
 2. Углубление дерева кандидатов драфтера (при принятии 1.22–1.60 tok/step на смешанном BPE запас есть).
 3. Обгон llama-muse по Prefill на смешанном BPE (181.9–260.1 tok/s против 118.6–145.67 tok/s).
 
