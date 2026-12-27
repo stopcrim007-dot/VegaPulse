@@ -74,3 +74,7 @@ podman run -d --name vegapulse-srv --device=/dev/kfd --device=/dev/dri --securit
 - **[auto-vps-vpn](https://github.com/stopcrim007-dot/auto-vps-vpn)** — CLI-утилита развёртывания dual-stack шлюза (`VLESS+REALITY` + `Hysteria 2`) с резервированием через Cloudflare Tunnel.
 
 **Живая телеметрия станции и запросы на R&D:** [@aurora_devbot](https://t.me/aurora_devbot) · `info@radarlot.ru`
+
+## Лицензия
+
+MIT — см. [LICENSE](LICENSE).
