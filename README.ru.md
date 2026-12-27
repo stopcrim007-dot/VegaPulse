@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v1.3.0](https://img.shields.io/badge/Release-v1.3.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.3.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 53.60 tok/s](https://img.shields.io/badge/Decode-53.60_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v1.4.0](https://img.shields.io/badge/Release-v1.4.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.4.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -19,6 +19,15 @@
 * **Без-CPU конвейер DFlash-2, полностью в VRAM:** `anchor_on_dev` (якорь на устройстве, без хостового `memcpy`), `encode_inject_dev` (слитые encode+inject на GPU, без `hipStreamSynchronize`) и батчевый `encode_inject_batch_dev` для принятых черновиков — тот же без-CPU путь теперь управляет и HTTP-сервером (`--port`).
 * **Ускорение prefill и FFN:** `rocBLAS` FP16 GEMM на prefill-чанках (`count >= 32`), слитное ядро `fused_swiglu_quantize_q8_kernel` и побитовые маски слотов (`t & (max_slots-1)`) во внимании Flash-Decoding.
 * **Зафиксированные инварианты:** не включать `-funsafe-math-optimizations` (неточные `expf`/`rsqrtf` роняют принятие DFlash-2 с `3.00` до ~`2.10` tok/step); оставаться в тайле `batch_size = 4` (`2row_reg`) на `gfx906` (большие тайлы дают VGPR spill и деградацию); межкартный захват HIP Graph отключён на ROCm 6.0 (memory faults единого `hipGraphExec_t`) — вместо него прямой запуск ядер.
+
+---
+
+### 🆕 v1.4.0 — 56.58 tok/s, 36B выравнивание Q4_W64, слитные межслойные Norm+Q8, одноплатный DFlash HIP Graph
+
+* **Новый рекорд пиковой генерации: `56.58 tok/s`** (`17.67 мс/ток`, `2.61 tok/step`, **+49.3% быстрее** базового `llama.cpp` @ `37.9 tok/s`).
+* **36-байтное выравнивание `BlockQ4W64` в VRAM** при загрузке `.glim`: дисковый формат остаётся 34 байта (`BlockQ4W64Disk`), но веса распаковываются в 36-байтный `BlockQ4W64` с `uint16_t pad` для одиночных 32-битных `global_load_dword` вместо парных 16-битных `global_load_ushort` — лучший коалесинг HBM2 на `gfx906`.
+* **Сквозное слияние нормализаций и квантования (`fused_post_res_pre_norm_q8_kernel`):** объединение `post_attn_norm + ffn_norm + Q8` внутри слоя и `post_ffw_norm(i) + attn_norm(i+1) + Q8` между слоями `0..50` — экономия **154 запусков ядер** и **154 проходов по HBM2** на каждый спекулятивный шаг.
+* **Ускорение драфтера `DFlash-2` на `GPU0`:** офлайн-квантование матриц свёртки (`attn_conv_proj`, `ffn_conv_proj`) и `selector_hidden` в `Q8_W64` (`sdot4`), плюс одноплатный `HIP Graph` для 5 слоёв драфтера (кэш `g_draft_exec[17]`, `d_pos_info` на GPU0).
 
 ---
 
@@ -39,7 +48,7 @@
 
 | Режим / Нагрузка | Базовая версия (`v0.1`) | Текущий релиз | Ускорение / Примечание |
 | :--- | :---: | :---: | :--- |
-| **Генерация (`TP=2` + DFlash-2 `--spec`, пик ctx=17)** | `19.25 tok/s` | **`53.60 tok/s`** (`18.66 мс/ток`) | **+178.4%** (**+41.4%** быстрее ванильного `llama.cpp` @ `37.9 tok/s`; `45.01` @ 4K, `34.36` @ 16K с Q8_0 KV) |
+| **Генерация (`TP=2` + DFlash-2 `--spec`, пик ctx=17)** | `19.25 tok/s` | **`56.58 tok/s`** (`17.67 мс/ток`) | **+194.0%** (**+49.3%** быстрее ванильного `llama.cpp` @ `37.9 tok/s`; `45.01` @ 4K, `34.36` @ 16K с Q8_0 KV) |
 | **Чтение промпта (`Prefill`, `TP=2`, 1024 tok)** | `~35.00 tok/s` | **`145.67 tok/s`** (`7.03 сек`) | **+316.2%** (**4.2×** быстрее за счёт `PF_CHUNK=256` + VRAM lookup) |
 | **Генерация (`PP=2` + DFlash-2 `--pp --spec`, 128 tok)** | `8.04 tok/s` | **`36.76 tok/s`** | **+357.2%** (**4.6×** быстрее в Pipeline Parallel; PP Prefill `122.07 tok/s` @ 1K) |
 

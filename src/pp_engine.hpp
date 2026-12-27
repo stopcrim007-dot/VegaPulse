@@ -152,9 +152,29 @@ public:
             buf.resize(info.size_bytes);
             f.seekg(info.offset, std::ios::beg);
             f.read(reinterpret_cast<char*>(buf.data()), info.size_bytes);
+
+            // Патч 1.4.2b: распаковка BlockQ4W64Disk (34 байта) -> BlockQ4W64 (36 байт, выравнивание для 32-битных загрузок)
             void* d_ptr = nullptr;
-            GLIM_HIP_CHECK(hipMalloc(&d_ptr, info.size_bytes));
-            GLIM_HIP_CHECK(hipMemcpy(d_ptr, buf.data(), info.size_bytes, hipMemcpyHostToDevice));
+            size_t upload_size = info.size_bytes;
+            std::vector<BlockQ4W64> aligned_buf;
+            if (info.dtype == static_cast<uint32_t>(GlimDType::Q4_W64)) {
+                const BlockQ4W64Disk* disk = reinterpret_cast<const BlockQ4W64Disk*>(buf.data());
+                size_t num_blocks = info.size_bytes / sizeof(BlockQ4W64Disk);
+                aligned_buf.resize(num_blocks);
+                for (size_t i = 0; i < num_blocks; ++i) {
+                    aligned_buf[i].d_fp16 = disk[i].d_fp16;
+                    aligned_buf[i].pad = 0;
+                    std::memcpy(aligned_buf[i].qs, disk[i].qs, 32);
+                }
+                upload_size = aligned_buf.size() * sizeof(BlockQ4W64);
+            }
+
+            GLIM_HIP_CHECK(hipMalloc(&d_ptr, upload_size));
+            if (info.dtype == static_cast<uint32_t>(GlimDType::Q4_W64)) {
+                GLIM_HIP_CHECK(hipMemcpy(d_ptr, aligned_buf.data(), upload_size, hipMemcpyHostToDevice));
+            } else {
+                GLIM_HIP_CHECK(hipMemcpy(d_ptr, buf.data(), info.size_bytes, hipMemcpyHostToDevice));
+            }
             sw.all_allocs.push_back(d_ptr);
             std::string name(info.name);
             if (name == "token_embd.weight") sw.token_embd = (const __half*)d_ptr;

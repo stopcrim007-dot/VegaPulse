@@ -67,6 +67,59 @@ __global__ void dflash_noncausal_attn_f16_kernel(
     reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn(acc0 * inv_sum, acc1 * inv_sum);
 }
 
+// Non-causal attention ptr-вариант: cache_len читается из d_pos_info[1] (для HIP Graph capture)
+__global__ void dflash_noncausal_attn_f16_ptr_kernel(
+    const __half* __restrict__ q, const __half* __restrict__ k_blk, const __half* __restrict__ v_blk,
+    const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
+    __half* __restrict__ out, const int* __restrict__ d_pos_info, int max_slots, int block_size
+) {
+    int cache_len = d_pos_info[1];
+    int q_head = blockIdx.x, b_pos = blockIdx.y, lane = threadIdx.x;
+    if (q_head >= DFLASH_HEADS || b_pos >= block_size) return;
+    int kv_head = q_head / (DFLASH_HEADS / DFLASH_KV_HEADS);
+
+    size_t q_off2 = (static_cast<size_t>(b_pos) * DFLASH_HEADS + q_head) * 64;
+    float2 qf = __half22float2(reinterpret_cast<const __half2*>(q)[q_off2 + lane]);
+    float scale = rsqrtf(128.0f), max_score = -1e30f, sum_exp = 0.0f, acc0 = 0.0f, acc1 = 0.0f;
+
+    const __half2* kc2 = reinterpret_cast<const __half2*>(k_cache);
+    const __half2* vc2 = reinterpret_cast<const __half2*>(v_cache);
+    int t_start = (cache_len > max_slots) ? (cache_len - max_slots) : 0;
+
+    for (int t = t_start; t < cache_len; ++t) {
+        size_t kv_off2 = (static_cast<size_t>(t % max_slots) * DFLASH_KV_HEADS + kv_head) * 64;
+        float2 kf = __half22float2(kc2[kv_off2 + lane]);
+        float dot = (qf.x * kf.x + qf.y * kf.y) * scale;
+        for (int offset = 32; offset > 0; offset >>= 1) dot += __shfl_down(dot, offset, 64);
+        float score = __shfl(dot, 0, 64);
+        float new_max = fmaxf(max_score, score), exp_diff = expf(max_score - new_max), p = expf(score - new_max);
+        float2 vf = __half22float2(vc2[kv_off2 + lane]);
+        sum_exp = sum_exp * exp_diff + p;
+        acc0 = acc0 * exp_diff + p * vf.x;
+        acc1 = acc1 * exp_diff + p * vf.y;
+        max_score = new_max;
+    }
+
+    const __half2* kb2 = reinterpret_cast<const __half2*>(k_blk);
+    const __half2* vb2 = reinterpret_cast<const __half2*>(v_blk);
+    for (int j = 0; j < block_size; ++j) {
+        size_t kv_off2 = (static_cast<size_t>(j) * DFLASH_KV_HEADS + kv_head) * 64;
+        float2 kf = __half22float2(kb2[kv_off2 + lane]);
+        float dot = (qf.x * kf.x + qf.y * kf.y) * scale;
+        for (int offset = 32; offset > 0; offset >>= 1) dot += __shfl_down(dot, offset, 64);
+        float score = __shfl(dot, 0, 64);
+        float new_max = fmaxf(max_score, score), exp_diff = expf(max_score - new_max), p = expf(score - new_max);
+        float2 vf = __half22float2(vb2[kv_off2 + lane]);
+        sum_exp = sum_exp * exp_diff + p;
+        acc0 = acc0 * exp_diff + p * vf.x;
+        acc1 = acc1 * exp_diff + p * vf.y;
+        max_score = new_max;
+    }
+
+    float inv_sum = 1.0f / sum_exp;
+    reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn(acc0 * inv_sum, acc1 * inv_sum);
+}
+
 __global__ void dflash_selector_vocab_logits_kernel(
     const __half* __restrict__ h_rank256, const __half* __restrict__ sel_table,
     __half* __restrict__ logits, int vocab_size
@@ -199,6 +252,27 @@ __global__ void dflash_dyn_conv_f16_kernel(
 
 // RoPE для одного заголовка (позиция pos, theta)
 __global__ void dflash_rope_kernel(__half* __restrict__ vec, int pos, float theta) {
+    int b = blockIdx.y;
+    int head = blockIdx.x;
+    int num_heads = gridDim.x;
+    int lane = threadIdx.x;
+    if (lane >= 64) return;
+
+    size_t off = (static_cast<size_t>(b) * num_heads + head) * 128;
+    int i0 = lane * 2, i1 = i0 + 1;
+    float v0 = __half2float(vec[off + i0]);
+    float v1 = __half2float(vec[off + i1]);
+
+    float angle = static_cast<float>(pos + b) / powf(theta, static_cast<float>(lane) / 64.0f);
+    float cos_a = cosf(angle), sin_a = sinf(angle);
+
+    vec[off + i0] = __float2half(v0 * cos_a - v1 * sin_a);
+    vec[off + i1] = __float2half(v1 * cos_a + v0 * sin_a);
+}
+
+// RoPE ptr-вариант: позиция читается из d_pos_info[0] (для HIP Graph capture)
+__global__ void dflash_rope_ptr_kernel(__half* __restrict__ vec, const int* __restrict__ d_pos_info, float theta) {
+    int pos = d_pos_info[0];
     int b = blockIdx.y;
     int head = blockIdx.x;
     int num_heads = gridDim.x;

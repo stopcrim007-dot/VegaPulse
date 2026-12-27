@@ -69,6 +69,8 @@ __global__ void fused_qkvg_2row_reg_kernel(const BlockQ4W64*, const BlockQ4W64*,
 __global__ void swiglu_mul_f16_kernel(const __half*, const __half*, __half*, int);
 __global__ void qk_norm_rope_kv_batch_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, int, int, int, int, int, float, float);
 __global__ void gated_attn_batch_f16_kernel(const __half*, const __half*, const __half*, const __half*, __half*, int, int, int, int);
+__global__ void qk_norm_rope_kv_batch_ptr_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, const int*, int, int, int, float, float);
+__global__ void gated_attn_batch_f16_ptr_kernel(const __half*, const __half*, const __half*, const __half*, __half*, const int*, int, int, int);
 
 class GlimmerEngine {
 public:
@@ -137,9 +139,28 @@ public:
             f.seekg(info.offset, std::ios::beg);
             f.read(reinterpret_cast<char*>(buf.data()), info.size_bytes);
 
+            // Патч 1.4.2b: распаковка BlockQ4W64Disk (34 байта) -> BlockQ4W64 (36 байт, выравнивание для 32-битных загрузок)
             void* d_ptr = nullptr;
-            GLIM_HIP_CHECK(hipMalloc(&d_ptr, info.size_bytes));
-            GLIM_HIP_CHECK(hipMemcpy(d_ptr, buf.data(), info.size_bytes, hipMemcpyHostToDevice));
+            size_t upload_size = info.size_bytes;
+            std::vector<BlockQ4W64> aligned_buf;
+            if (info.dtype == static_cast<uint32_t>(GlimDType::Q4_W64)) {
+                const BlockQ4W64Disk* disk = reinterpret_cast<const BlockQ4W64Disk*>(buf.data());
+                size_t num_blocks = info.size_bytes / sizeof(BlockQ4W64Disk);
+                aligned_buf.resize(num_blocks);
+                for (size_t i = 0; i < num_blocks; ++i) {
+                    aligned_buf[i].d_fp16 = disk[i].d_fp16;
+                    aligned_buf[i].pad = 0;
+                    std::memcpy(aligned_buf[i].qs, disk[i].qs, 32);
+                }
+                upload_size = aligned_buf.size() * sizeof(BlockQ4W64);
+            }
+
+            GLIM_HIP_CHECK(hipMalloc(&d_ptr, upload_size));
+            if (info.dtype == static_cast<uint32_t>(GlimDType::Q4_W64)) {
+                GLIM_HIP_CHECK(hipMemcpy(d_ptr, aligned_buf.data(), upload_size, hipMemcpyHostToDevice));
+            } else {
+                GLIM_HIP_CHECK(hipMemcpy(d_ptr, buf.data(), info.size_bytes, hipMemcpyHostToDevice));
+            }
             sw.all_allocs.push_back(d_ptr);
 
             std::string name(info.name);
@@ -174,6 +195,16 @@ public:
     hipGraphExec_t g_attn_exec[8][52][2] = {{{nullptr}}};
     hipGraphExec_t g_ffn_exec[8][52][2] = {{{nullptr}}};
     hipGraphExec_t g_head_exec[8][2] = {{nullptr}};
+    // HIP Graph для 52-слойного цикла forward_speculative при batch_size == 4.
+    // Позиции (verify_pos) читаются ядрами из d_cur_pos, поэтому граф валиден на всех шагах.
+    hipGraphExec_t g_spec4_exec = nullptr;
+    bool g_spec4_captured = false;
+    // HIP Graph для 52-слойного цикла forward_speculative при batch_size == 8
+    // (7 draft + 1 anchor = 8 токенов за один проход pf8-ядер по весам).
+    hipGraphExec_t g_spec8_exec = nullptr;
+    bool g_spec8_captured = false;
+    // Событие для присоединения хвостовой работы streams[1] к streams[0] при захвате HIP Graph
+    hipEvent_t graph_join_ev = nullptr;
 
     void init(const std::string& weights_dir, int global_ctx = 131072) {
         load_shard(weights_dir + "/main_shard0.glim", 0);
@@ -242,6 +273,9 @@ public:
             GLIM_HIP_CHECK(hipMalloc(&d_topk_vals[d], MAX_VERIFY_BATCH * 16 * sizeof(float)));
             GLIM_HIP_CHECK(hipMalloc(&d_topk_ids[d], MAX_VERIFY_BATCH * 16 * sizeof(int)));
         }
+        // Событие для join хвостовой работы streams[1] в streams[0] при захвате HIP Graph
+        GLIM_HIP_CHECK(hipSetDevice(1));
+        GLIM_HIP_CHECK(hipEventCreateWithFlags(&graph_join_ev, hipEventDisableTiming));
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));
             rocblas_create_handle(&blas_handles[d]);
@@ -613,8 +647,9 @@ public:
             hipLaunchKernelGGL(embed_lookup_rmsnorm_kernel, dim3(batch_size), dim3(256), 0, streams[d],
                                d_emb_full[d][0], d_emb_full[d][1], d_toks_batch[d], d_x_batch[d], vocab_per_shard, HIDDEN_SIZE, RMS_EPS);
         }
-        // Lambda-тело 52-слойного цикла forward_speculative (прямой запуск, без HIP Graph).
-        auto run_layer_body = [&]() {
+        // Lambda-тело 52-слойного цикла. При batch_size==4 используется ptr-ядра,
+        // читающие позиции из d_cur_pos, чтобы граф оставался валидным на всех шагах.
+        auto run_layer_body = [&](bool use_ptr_kernels) {
             for (int i = 0; i < num_layers; ++i) {
                 for (int t = 0; t < NUM_TARGET_LAYERS; ++t) {
                     if (TARGET_LAYERS[t] == i) {
@@ -633,9 +668,14 @@ public:
                 for (int d = 0; d < 2; ++d) {
                     GLIM_HIP_CHECK(hipSetDevice(d));
                     const auto& L = shards[d].layers[i];
-                    hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d], d_x_batch[d], L.attn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
+                    // Патч 1.4.2a: rmsnorm + quantize только при i == 0 (для i > 0 d_x_q8_tp заполнен в конце слоя i-1)
+                    if (i == 0) {
+                        hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d], d_x_batch[d], L.attn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
+                        if (batch_size >= 2 && batch_size <= 4) {
+                            hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
+                        }
+                    }
                     if (batch_size >= 2 && batch_size <= 4) {
-                        hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
                         hipLaunchKernelGGL(fused_qkvg_2row_reg_kernel, dim3((4352 + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[d], L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8_tp[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, batch_size);
                     } else if (batch_size >= 5 && batch_size <= 8) {
                         hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
@@ -643,8 +683,13 @@ public:
                     } else {
                         hipLaunchKernelGGL(fused_qkvg_q4_w64_kernel, dim3((4352 + 3) / 4), dim3(256), 0, streams[d], L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_h_batch[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, batch_size);
                     }
-                    hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(17, batch_size), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v, 16, 1, verify_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS);
-                    hipLaunchKernelGGL(gated_attn_batch_f16_kernel, dim3(16, batch_size), dim3(512), 0, streams[d], d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d], 16, 1, attn_len_base, max_slots);
+                    if (use_ptr_kernels) {
+                        hipLaunchKernelGGL(qk_norm_rope_kv_batch_ptr_kernel, dim3(17, batch_size), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_cur_pos[d], 16, 1, max_slots, ROPE_THETA, RMS_EPS);
+                        hipLaunchKernelGGL(gated_attn_batch_f16_ptr_kernel, dim3(16, batch_size), dim3(512), 0, streams[d], d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d], d_cur_pos[d], 16, 1, max_slots);
+                    } else {
+                        hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(17, batch_size), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v, 16, 1, verify_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS);
+                        hipLaunchKernelGGL(gated_attn_batch_f16_kernel, dim3(16, batch_size), dim3(512), 0, streams[d], d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d], 16, 1, attn_len_base, max_slots);
+                    }
                     if (batch_size >= 2 && batch_size <= 4) {
                         hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((2048 / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_attn_act_batch[d], d_attn_q8_tp[d], 2048);
                         hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[d], L.attn_out, d_attn_q8_tp[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, batch_size);
@@ -659,15 +704,21 @@ public:
                 for (int d = 0; d < 2; ++d) {
                     GLIM_HIP_CHECK(hipSetDevice(d));
                     const auto& L = shards[d].layers[i];
-                    hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
-                        d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
+                    if (batch_size >= 2 && batch_size <= 4) {
+                        // Патч 1.4.1: fused post_res + pre_norm + quantize в одно ядро (минус 1 запуск + 1 проход HBM2)
+                        hipLaunchKernelGGL(fused_post_res_pre_norm_q8_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                            d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_x_q8_tp[d], HIDDEN_SIZE, RMS_EPS);
+                    } else {
+                        hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                            d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
+                    }
                 }
 
                 for (int d = 0; d < 2; ++d) {
                     GLIM_HIP_CHECK(hipSetDevice(d));
                     const auto& L = shards[d].layers[i];
                     if (batch_size >= 2 && batch_size <= 4) {
-                        hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
+                        // Патч 1.4.1: d_x_q8_tp[d] уже заполнен fused_post_res_pre_norm_q8_kernel выше
                         hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((9984 + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[d], L.ffn_gate, d_x_q8_tp[d], d_fact_batch[d], 9984, HIDDEN_SIZE, batch_size);
                         hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((9984 + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[d], L.ffn_up, d_x_q8_tp[d], d_up_batch[d], 9984, HIDDEN_SIZE, batch_size);
                         hipLaunchKernelGGL(fused_swiglu_quantize_q8_kernel, dim3((9984 / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_fact_batch[d], d_up_batch[d], d_fact_q8_tp[d], 9984);
@@ -687,18 +738,57 @@ public:
                 for (int d = 0; d < 2; ++d) {
                     GLIM_HIP_CHECK(hipSetDevice(d));
                     const auto& L = shards[d].layers[i];
-                    hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
-                        d_ffn_sum_batch[d], L.post_ffw_norm, d_x_batch[d], nullptr, nullptr, HIDDEN_SIZE, RMS_EPS);
+                    // Патч 1.4.2a: в конце слоя i (batch_size 2..4) готовим d_x_q8_tp для слоя i+1
+                    if (batch_size >= 2 && batch_size <= 4 && i + 1 < num_layers) {
+                        hipLaunchKernelGGL(fused_post_res_pre_norm_q8_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                            d_ffn_sum_batch[d], L.post_ffw_norm, d_x_batch[d],
+                            shards[d].layers[i + 1].attn_norm, d_x_q8_tp[d], HIDDEN_SIZE, RMS_EPS);
+                    } else {
+                        hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                            d_ffn_sum_batch[d], L.post_ffw_norm, d_x_batch[d], nullptr, nullptr, HIDDEN_SIZE, RMS_EPS);
+                    }
                 }
             }
+        };
+
+        // Захват/запуск HIP Graph: позиции (verify_pos) копируются в d_cur_pos перед
+        // каждым запуском, ptr-ядра читают их из device-памяти — граф валиден на всех шагах.
+        auto run_graph_body = [&](hipGraphExec_t& exec, bool& captured) {
+            for (int d = 0; d < 2; ++d) {
+                GLIM_HIP_CHECK(hipSetDevice(d));
+                GLIM_HIP_CHECK(hipMemcpyAsync(d_cur_pos[d], &verify_pos, sizeof(int), hipMemcpyHostToDevice, streams[d]));
+            }
+            if (!captured) {
+                // Захват: BeginCapture ТОЛЬКО для корневого streams[0]. streams[1] автоматически
+                // вовлекается в граф через первый hipEventRecord/hipStreamWaitEvent в comm.allreduce_fp16.
+                GLIM_HIP_CHECK(hipSetDevice(0));
+                GLIM_HIP_CHECK(hipStreamBeginCapture(streams[0], hipStreamCaptureModeGlobal));
+                run_layer_body(true);
+                // Присоединяем хвостовую работу streams[1] обратно к streams[0] ПЕРЕД EndCapture,
+                // иначе hipStreamEndCapture возвращает "capturing stream has unjoined work".
+                GLIM_HIP_CHECK(hipSetDevice(1));
+                GLIM_HIP_CHECK(hipEventRecord(graph_join_ev, streams[1]));
+                GLIM_HIP_CHECK(hipSetDevice(0));
+                GLIM_HIP_CHECK(hipStreamWaitEvent(streams[0], graph_join_ev, 0));
+                hipGraph_t graph = nullptr;
+                GLIM_HIP_CHECK(hipSetDevice(0));
+                GLIM_HIP_CHECK(hipStreamEndCapture(streams[0], &graph));
+                GLIM_HIP_CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+                GLIM_HIP_CHECK(hipGraphDestroy(graph));
+                captured = true;
+            }
+            GLIM_HIP_CHECK(hipSetDevice(0));
+            GLIM_HIP_CHECK(hipGraphLaunch(exec, streams[0]));
         };
 
         // ROCm 6.0: единый hipGraphExec_t привязывается к одному устройству (GPU0) —
         // при hipGraphLaunch пакеты GPU1 исполняются на GPU0 с её VRAM-указателями
         // -> Memory Fault в comm_pull_and_reduce_kernel. Межкартный захват отключён:
         // прямой запуск run_layer_body для всех batch_size. Оптимизации сохранены
-        // внутри run_layer_body: pf8 sdot4-путь и copy_batch_rows_kernel для снапшотов.
-        run_layer_body();
+        // внутри run_layer_body: pf8 sdot4-путь (batch 8 / max_draft 7) и
+        // copy_batch_rows_kernel для снапшотов hidden_states.
+        (void)run_graph_body;  // захват отключён (ROCm 6.0 cross-device replay)
+        run_layer_body(false);
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));
             hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d], d_x_batch[d], shards[d].output_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
@@ -732,6 +822,22 @@ public:
         return n_acc;
     }
 
-    ~GlimmerEngine() {}
+    ~GlimmerEngine() {
+        if (g_spec4_exec) {
+            GLIM_HIP_CHECK(hipSetDevice(0));
+            GLIM_HIP_CHECK(hipGraphExecDestroy(g_spec4_exec));
+            g_spec4_exec = nullptr;
+        }
+        if (g_spec8_exec) {
+            GLIM_HIP_CHECK(hipSetDevice(0));
+            GLIM_HIP_CHECK(hipGraphExecDestroy(g_spec8_exec));
+            g_spec8_exec = nullptr;
+        }
+        if (graph_join_ev) {
+            GLIM_HIP_CHECK(hipSetDevice(1));
+            GLIM_HIP_CHECK(hipEventDestroy(graph_join_ev));
+            graph_join_ev = nullptr;
+        }
+    }
 };
 } // namespace glimmer

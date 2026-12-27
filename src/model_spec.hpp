@@ -52,10 +52,19 @@ enum class GlimDType : uint32_t {
 };
 
 // Ровно 34 байта на 64 веса (выравнивание строки матрицы кратно 64)
-struct __attribute__((packed)) BlockQ4W64 {
+struct __attribute__((packed)) BlockQ4W64Disk {
     uint16_t d_fp16;   // FP16 масштаб блока
     uint8_t  qs[32];   // qs[t]: low nibble = w[t] + 8, high nibble = w[t + 32] + 8
 };
+static_assert(sizeof(BlockQ4W64Disk) == 34, "BlockQ4W64Disk must be 34 bytes");
+
+// VRAM-структура: выровнена до 36 байт (padding после d_fp16) для 32-битных загрузок
+struct __attribute__((packed)) BlockQ4W64 {
+    uint16_t d_fp16;   // FP16 масштаб блока
+    uint16_t pad;      // выравнивание до 36 байт (для global_load_dword в ядрах)
+    uint8_t  qs[32];   // qs[t]: low nibble = w[t] + 8, high nibble = w[t + 32] + 8
+};
+static_assert(sizeof(BlockQ4W64) == 36, "BlockQ4W64 must be 36 bytes");
 
 struct BlockQ8W64 {
     uint16_t d_fp16;
@@ -63,8 +72,6 @@ struct BlockQ8W64 {
     int32_t qs[16]; // 64 signed int8 значений (qs[0..7] = 0..31, qs[8..15] = 32..63)
 };
 static_assert(sizeof(BlockQ8W64) == 68, "BlockQ8W64 must be 68 bytes");
-
-static_assert(sizeof(BlockQ4W64) == 34, "BlockQ4W64 must be exactly 34 bytes");
 
 constexpr int Q4_W64_GROUP_SIZE = 64;
 

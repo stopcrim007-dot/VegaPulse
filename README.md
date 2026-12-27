@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v1.3.0](https://img.shields.io/badge/Release-v1.3.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.3.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 53.60 tok/s](https://img.shields.io/badge/Decode-53.60_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v1.4.0](https://img.shields.io/badge/Release-v1.4.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.4.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -25,6 +25,15 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 
 ---
 
+### 🆕 v1.4.0 — 56.58 tok/s, 36B Aligned Q4_W64, Fused Inter-Layer Norm+Q8, Single-GPU DFlash HIP Graph
+
+* **New peak decode record: `56.58 tok/s`** (`17.67 ms/tok`, `2.61 tok/step`, **+49.3% faster** than baseline `llama.cpp` @ `37.9 tok/s`).
+* **36-byte aligned `BlockQ4W64` in VRAM** during `.glim` load: disk format stays 34 bytes (`BlockQ4W64Disk`), but weights are unpacked to 36-byte `BlockQ4W64` with `uint16_t pad` for single `global_load_dword` (32-bit) reads instead of paired 16-bit `global_load_ushort` — better HBM2 coalescing on `gfx906`.
+* **Fused inter-layer Norm+Q8 (`fused_post_res_pre_norm_q8_kernel`):** merges `post_attn_norm + ffn_norm + Q8` within a layer and `post_ffw_norm(i) + attn_norm(i+1) + Q8` across layers `0..50` — saves **154 kernel launches** and **154 HBM2 passes** per speculative step.
+* **Accelerated `DFlash-2` drafter on `GPU0`:** offline quantization of conv matrices (`attn_conv_proj`, `ffn_conv_proj`) and `selector_hidden` to `Q8_W64` (`sdot4`), plus single-GPU `HIP Graph` capture for 5 drafter layers (`g_draft_exec[17]` cache, `d_pos_info` on GPU0).
+
+---
+
 ### 🚀 Key Engineering Highlights & Architecture
 
 * **Zero-LDS 2-Row High-Occupancy `sdot4` GEMM (`257.7 GB/s`):** eliminates shared-memory (`LDS`) bank conflicts and `__syncthreads()` barriers by keeping 2 weight rows × 4 activations in wave64 VGPRs (`__builtin_amdgcn_sdot4`).
@@ -42,7 +51,7 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 
 | Mode / Workload | Baseline (`v0.1`) | Current Release | Speedup / Notes |
 | :--- | :---: | :---: | :--- |
-| **Decode (`TP=2` + DFlash-2 `--spec`, peak ctx=17)** | `19.25 tok/s` | **`53.60 tok/s`** (`18.66 ms/tok`) | **+178.4%** (**+41.4%** faster than vanilla `llama.cpp` @ `37.9 tok/s`; `45.01` @ 4K, `34.36` @ 16K with Q8_0 KV) |
+| **Decode (`TP=2` + DFlash-2 `--spec`, peak ctx=17)** | `19.25 tok/s` | **`56.58 tok/s`** (`17.67 ms/tok`) | **+194.0%** (**+49.3%** faster than vanilla `llama.cpp` @ `37.9 tok/s`; `45.01` @ 4K, `34.36` @ 16K with Q8_0 KV) |
 | **Prompt Prefill (`TP=2`, 1024 tok)** | `~35.00 tok/s` | **`145.67 tok/s`** (`7.03 s`) | **+316.2%** (**4.2×** faster via `PF_CHUNK=256` + VRAM lookup) |
 | **Decode (`PP=2` + DFlash-2 `--pp --spec`, 128 tok)** | `8.04 tok/s` | **`36.76 tok/s`** | **+357.2%** (**4.6×** faster pipeline-parallel; PP Prefill `122.07 tok/s` @ 1K) |
 
