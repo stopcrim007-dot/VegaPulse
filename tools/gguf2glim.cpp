@@ -922,9 +922,132 @@ int main(int argc, char** argv) {
 
     gguf_file.close();
 
-    // Write .glim files
-    write_glim_file(out_dir + "/main_shard0.glim", 0, 2, 1, shard0_tensors);
-    write_glim_file(out_dir + "/main_shard1.glim", 1, 2, 1, shard1_tensors);
+    // Write .glim files based on mode
+    if (mode == "pp") {
+        // PP=2 mode: split by layers
+        int split_layer = (pp_split >= 0) ? pp_split : 26;  // Default: 26 for 52 layers
+        
+        std::vector<GlimTensor> pp0_tensors, pp1_tensors;
+        
+        // Add token_embd to pp0 (full matrix, no split)
+        for (const auto& t : shard0_tensors) {
+            if (t.name == "token_embd.weight") {
+                pp0_tensors.push_back(t);
+            }
+        }
+        
+        // Add layers 0..split_layer-1 to pp0, split_layer..end to pp1
+        for (const auto& t : shard0_tensors) {
+            if (t.name.find("blk.") == 0) {
+                // Extract layer number
+                int layer_num = std::stoi(t.name.substr(4, t.name.find('.', 4) - 4));
+                if (layer_num < split_layer) {
+                    pp0_tensors.push_back(t);
+                } else {
+                    pp1_tensors.push_back(t);
+                }
+            }
+        }
+        
+        // Add output_norm and output.weight to pp1
+        for (const auto& t : shard0_tensors) {
+            if (t.name == "output_norm.weight" || t.name == "output.weight") {
+                pp1_tensors.push_back(t);
+            }
+        }
+        
+        write_glim_file(out_dir + "/pp_shard0.glim", 0, 2, split_layer, pp0_tensors);
+        write_glim_file(out_dir + "/pp_shard1.glim", 1, 2, 52 - split_layer, pp1_tensors);
+    } else {
+        // TP=2 mode (default)
+        write_glim_file(out_dir + "/main_shard0.glim", 0, 2, 1, shard0_tensors);
+        write_glim_file(out_dir + "/main_shard1.glim", 1, 2, 1, shard1_tensors);
+    }
+
+    // Handle draft model if provided
+    if (!draft_path.empty()) {
+        std::cout << "[gguf2glim] Processing draft model: " << draft_path << "\n";
+        
+        GGUFFile draft_gguf;
+        if (!parse_gguf(draft_path, draft_gguf)) {
+            std::cerr << "[gguf2glim] ERROR: failed to parse draft GGUF\n";
+            return 1;
+        }
+        
+        std::ifstream draft_file(draft_path, std::ios::binary);
+        if (!draft_file) {
+            std::cerr << "[gguf2glim] ERROR: cannot reopen draft GGUF\n";
+            return 1;
+        }
+        
+        std::vector<GlimTensor> dflash_tensors;
+        
+        for (const auto& tensor_info : draft_gguf.tensors) {
+            std::cout << "[gguf2glim] Processing draft tensor: " << tensor_info.name << "\n";
+            
+            draft_file.seekg(draft_gguf.data_offset + tensor_info.offset);
+            size_t num_elements = 1;
+            for (uint32_t d = 0; d < tensor_info.n_dims; ++d) {
+                num_elements *= tensor_info.shape[d];
+            }
+            
+            std::vector<uint8_t> raw_data(num_elements * 4);
+            draft_file.read(reinterpret_cast<char*>(raw_data.data()), raw_data.size());
+            
+            std::vector<float> float_data(num_elements);
+            dequantize_row(raw_data.data(), float_data.data(), num_elements, tensor_info.ggml_type);
+            
+            GlimTensor gt;
+            gt.name = tensor_info.name;
+            
+            // Determine dtype based on tensor name
+            if (tensor_info.name.find("norm") != std::string::npos) {
+                gt.dtype = 0;  // F32 for norms
+            } else if (tensor_info.name.find("mask_embd") != std::string::npos) {
+                gt.dtype = 1;  // F16 for mask_embd
+            } else if (tensor_info.name.find("conv_proj") != std::string::npos || 
+                       tensor_info.name.find("selector_hidden") != std::string::npos) {
+                gt.dtype = 1;  // F16 for conv_proj and selector_hidden
+            } else {
+                gt.dtype = 2;  // Q4_W64 for other matrices
+            }
+            
+            if (gt.dtype == 0) {
+                // F32
+                gt.rows = 1;
+                gt.cols = num_elements;
+                gt.data.resize(num_elements * 4);
+                std::memcpy(gt.data.data(), float_data.data(), num_elements * 4);
+            } else if (gt.dtype == 1) {
+                // F16
+                gt.rows = 1;
+                gt.cols = num_elements;
+                gt.data.resize(num_elements * 2);
+                for (size_t i = 0; i < num_elements; ++i) {
+                    uint16_t fp16 = float_to_fp16_bits(float_data[i]);
+                    std::memcpy(&gt.data[i * 2], &fp16, 2);
+                }
+            } else {
+                // Q4_W64
+                uint32_t rows = tensor_info.shape[0];
+                uint32_t cols = tensor_info.n_dims > 1 ? tensor_info.shape[1] : 1;
+                gt.rows = rows;
+                gt.cols = cols;
+                
+                std::vector<uint8_t> blocks(rows * ((cols + 63) / 64) * 34);
+                for (uint32_t r = 0; r < rows; ++r) {
+                    quantize_row_q4_w64(&float_data[r * cols], blocks.data() + r * ((cols + 63) / 64) * 34, cols);
+                }
+                gt.data = std::move(blocks);
+            }
+            
+            dflash_tensors.push_back(gt);
+        }
+        
+        draft_file.close();
+        
+        write_glim_file(out_dir + "/dflash_gpu0.glim", 0, 1, 1, dflash_tensors);
+    }
 
     std::cout << "[gguf2glim] Conversion complete\n";
 
