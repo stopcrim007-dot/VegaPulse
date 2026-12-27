@@ -815,7 +815,17 @@ public:
             std::vector<std::vector<float>> sub_vals(eval_block - 1, std::vector<float>(16, 0.0f));
             if (topk_dev_fn) topk_dev_fn(d_block_norm + HIDDEN_SIZE, eval_block - 1, sub_ids, sub_vals);
             else topk_fn(h_block + HIDDEN_SIZE, eval_block - 1, sub_ids, sub_vals);
-            for (int t = 1; t < eval_block; ++t) { cand_ids[t] = std::move(sub_ids[t - 1]); cand_unary[t] = std::move(sub_vals[t - 1]); }
+            for (int t = 1; t < eval_block; ++t) {
+                cand_ids[t] = std::move(sub_ids[t - 1]);
+                cand_unary[t] = std::move(sub_vals[t - 1]);
+                // v1.6.0: GPU top-16 теперь отдаёт сырые логиты (softcap убран из
+                // compute_batch_topk16_from_hidden как строго монотонная функция). Применяем
+                // softcap на CPU к 16 кандидатам, восстанавливая оригинальную семантику
+                // для scores и порога уверенности p_min (формула совпадает с GPU-ядром).
+                for (int j = 0; j < TOP_K; ++j) {
+                    cand_unary[t][j] = LOGIT_SOFTCAP * std::tanh(cand_unary[t][j] * LOGIT_SCALE / LOGIT_SOFTCAP);
+                }
+            }
         }
         active_block = eval_block;
 

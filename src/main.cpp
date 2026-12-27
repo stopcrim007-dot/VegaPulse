@@ -550,48 +550,45 @@ int main(int argc, char** argv) {
             bool in_thought = true;
             std::string channel_state; // накопленный текст канала после <|start|>assistant
 
+            // v1.6.0: единая обработка токена — очистка служебного префикса для reasoning_content,
+            // детекция перехода на канал пользователя и маршрутизация в on_reasoning / on_piece.
+            // НЕ делает continue/сброс cur_tok — управлением потоком занимается вызывающий цикл.
+            auto emit_token_piece = [&](const std::string& tok_str) {
+                if (in_thought) {
+                    channel_state += tok_str;
+                    // Переход на канал пользователя: <|start|>assistant...<|message|>
+                    if (channel_state.find("<|start|>assistant") != std::string::npos) {
+                        size_t start_pos = channel_state.find("<|start|>assistant");
+                        size_t msg_pos = channel_state.find("<|message|>", start_pos);
+                        if (msg_pos != std::string::npos) {
+                            in_thought = false;
+                            std::string user_text = channel_state.substr(msg_pos + 11);
+                            if (!user_text.empty()) on_piece(user_text);
+                            channel_state.clear();
+                            return;
+                        }
+                    }
+                    // Ещё в размышлениях — в reasoning_content с очисткой служебного префикса
+                    if (on_reasoning && !tok_str.empty()) {
+                        std::string clean = tok_str;
+                        if (clean.find("to=self<|message|>") == 0) {
+                            clean = clean.substr(17);
+                        } else if (clean.find(" to=self<|message|>") == 0) {
+                            clean = clean.substr(18);
+                        }
+                        if (!clean.empty()) on_reasoning(clean);
+                    }
+                } else {
+                    on_piece(tok_str);
+                }
+            };
+
             int gen = 0;
             if (!use_spec) {
                 while (gen < max_toks) {
                     if (static_cast<uint32_t>(next_tok) == vocab.eos_id || next_tok == 200008) break;
-                    
                     std::string token_str = vocab.decode_token(next_tok);
-                    
-                    // Отслеживаем состояние канала
-                    if (in_thought) {
-                        channel_state += token_str;
-                        // Ищем переход на канал пользователя: <|start|>assistant...<|message|>
-                        if (channel_state.find("<|start|>assistant") != std::string::npos) {
-                            // После <|start|>assistant может быть <|recipient|>user и затем <|message|>
-                            size_t start_pos = channel_state.find("<|start|>assistant");
-                            size_t msg_pos = channel_state.find("<|message|>", start_pos);
-                            if (msg_pos != std::string::npos) {
-                                // Канал переключен на пользователя — извлекаем текст после <|message|>
-                                in_thought = false;
-                                std::string user_text = channel_state.substr(msg_pos + 11);
-                                if (!user_text.empty()) on_piece(user_text);
-                                channel_state.clear();
-                                gen++;
-                                next_tok = engine.forward_token(next_tok);
-                                continue;
-                            }
-                        }
-                        // Если ещё в размышлениях — отправляем в reasoning_content (очищая служебный префикс)
-                        if (on_reasoning && !token_str.empty()) {
-                            std::string clean = token_str;
-                            // Удаляем "to=self<|message|>" и " to=self<|message|>" в начале
-                            if (clean.find("to=self<|message|>") == 0) {
-                                clean = clean.substr(17);
-                            } else if (clean.find(" to=self<|message|>") == 0) {
-                                clean = clean.substr(18);
-                            }
-                            if (!clean.empty()) on_reasoning(clean);
-                        }
-                    } else {
-                        // Уже в канале пользователя — отправляем в content
-                        on_piece(token_str);
-                    }
-                    
+                    emit_token_piece(token_str);
                     gen++;
                     next_tok = engine.forward_token(next_tok);
                 }
@@ -609,34 +606,10 @@ int main(int argc, char** argv) {
 
                 while (gen < max_toks) {
                     if (static_cast<uint32_t>(cur_tok) == vocab.eos_id || cur_tok == 200008) break;
-                    
                     std::string token_str = vocab.decode_token(cur_tok);
-                    
-                    // Отслеживаем состояние канала (speculative decoding)
-                    if (in_thought) {
-                        channel_state += token_str;
-                        // Ищем переход на канал пользователя: <|start|>assistant...<|message|>
-                        if (channel_state.find("<|start|>assistant") != std::string::npos) {
-                            size_t start_pos = channel_state.find("<|start|>assistant");
-                            size_t msg_pos = channel_state.find("<|message|>", start_pos);
-                            if (msg_pos != std::string::npos) {
-                                in_thought = false;
-                                std::string user_text = channel_state.substr(msg_pos + 11);
-                                if (!user_text.empty()) on_piece(user_text);
-                                channel_state.clear();
-                                gen++;
-                                // Пропускаем speculative decoding для этого токена
-                                cur_tok = accepted.empty() ? cur_tok : accepted[0];
-                                continue;
-                            }
-                        }
-                        if (on_reasoning && !token_str.empty()) {
-                            on_reasoning(token_str);
-                        }
-                    } else {
-                        on_piece(token_str);
-                    }
-                    
+                    // v1.6.0: единая обработка (очистка префикса + переход канала). Убран багованный
+                    // сброс cur_tok = accepted[0] с continue — управление потоком идёт обычным путём.
+                    emit_token_piece(token_str);
                     gen++;
                     if (gen >= max_toks) break;
 
@@ -679,38 +652,8 @@ int main(int argc, char** argv) {
                             cur_tok = accepted[a];
                             break;
                         }
-                        
                         std::string acc_str = vocab.decode_token(accepted[a]);
-                        
-                        // Отслеживаем состояние канала для speculative токенов
-                        if (in_thought) {
-                            channel_state += acc_str;
-                            if (channel_state.find("<|start|>assistant") != std::string::npos) {
-                                size_t start_pos = channel_state.find("<|start|>assistant");
-                                size_t msg_pos = channel_state.find("<|message|>", start_pos);
-                                if (msg_pos != std::string::npos) {
-                                    in_thought = false;
-                                    std::string user_text = channel_state.substr(msg_pos + 11);
-                                    if (!user_text.empty()) on_piece(user_text);
-                                    channel_state.clear();
-                                    gen++;
-                                    continue;
-                                }
-                            }
-                            if (on_reasoning && !acc_str.empty()) {
-                                std::string clean = acc_str;
-                                // Удаляем "to=self<|message|>" и " to=self<|message|>" в начале
-                                if (clean.find("to=self<|message|>") == 0) {
-                                    clean = clean.substr(17);
-                                } else if (clean.find(" to=self<|message|>") == 0) {
-                                    clean = clean.substr(18);
-                                }
-                                if (!clean.empty()) on_reasoning(clean);
-                            }
-                        } else {
-                            on_piece(acc_str);
-                        }
-                        
+                        emit_token_piece(acc_str);
                         gen++;
                     }
                     if (static_cast<uint32_t>(cur_tok) == vocab.eos_id || cur_tok == 200008) break;

@@ -108,6 +108,20 @@ static float bf16_bits_to_float(uint16_t b) {
 // GGML dequantization (F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K)
 // ============================================================================
 
+// v1.6.0: каноничная распаковка 6-битных scale/min из 12 байт scales (K-квантование).
+// Точная копия get_scale_min_k4 из llama.cpp (ggml-quants.c). 8 scales + 8 mins
+// упакованы в 12 байт без зазоров: для j<4 — младшие 6 бит байтов j и j+4;
+// для j>=4 — scale добирается старшими 2 битами байта j-4, min — байтов j и j+4.
+static inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
+    if (j < 4) {
+        *d = q[j] & 63;
+        *m = q[j + 4] & 63;
+    } else {
+        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        *m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
+    }
+}
+
 static void dequantize_row(const uint8_t* src, float* dst, size_t n, uint32_t ggml_type) {
     switch (ggml_type) {
         case GGML_TYPE_F32:
@@ -219,6 +233,10 @@ static void dequantize_row(const uint8_t* src, float* dst, size_t n, uint32_t gg
         }
         case GGML_TYPE_Q4_K: {
             // 256 elements per superblock: 144 bytes (fp16 d, fp16 dmin, uint8 scales[12], uint8 qs[128])
+            // v1.6.0: точная распаковка через get_scale_min_k4 + цикл по всем 256 элементам
+            // (8 подблоков по 32). Раскладка совпадает с quantize_row_q4_K_ref из llama.cpp:
+            // 4 чанка по 64 элемента, каждый = 2 подблока по 32, делящих 32 байта qs
+            // (младший nibble = первый подблок, старший nibble = второй подблок).
             size_t num_blocks = n / 256;
             for (size_t b = 0; b < num_blocks; ++b) {
                 const uint8_t* block = src + b * 144;
@@ -226,32 +244,31 @@ static void dequantize_row(const uint8_t* src, float* dst, size_t n, uint32_t gg
                 std::memcpy(&d_fp16, block, 2);
                 std::memcpy(&dmin_fp16, block + 2, 2);
                 float d = fp16_bits_to_float(d_fp16);
-                float min = fp16_bits_to_float(dmin_fp16);
+                float dmin = fp16_bits_to_float(dmin_fp16);
                 const uint8_t* scales = block + 4;
                 const uint8_t* qs = block + 16;
 
-                // Unpack scales (6-bit each, 8 scales for 256 elements = 32 elements per scale)
-                float scale[8], mins[8];
-                for (int i = 0; i < 8; ++i) {
-                    scale[i] = d * (scales[i] & 0x3F);
-                    mins[i] = min * (scales[i] >> 6);
-                }
-
-                // Unpack 4-bit quantized values (2 per byte, 128 bytes = 256 values)
-                for (int i = 0; i < 32; ++i) {
-                    int scale_idx = i / 4;
-                    float s = scale[scale_idx];
-                    float m = mins[scale_idx];
-                    int q0 = qs[i] & 0x0F;
-                    int q1 = qs[i] >> 4;
-                    dst[b * 256 + i] = s * q0 - m;
-                    dst[b * 256 + i + 32] = s * q1 - m;
+                const uint8_t* q = qs;
+                for (int j = 0; j < 256; j += 64) {
+                    uint8_t sc, m;
+                    get_scale_min_k4(j / 32 + 0, scales, &sc, &m);
+                    float d1 = d * sc, m1 = dmin * m;
+                    get_scale_min_k4(j / 32 + 1, scales, &sc, &m);
+                    float d2 = d * sc, m2 = dmin * m;
+                    for (int l = 0; l < 32; ++l) {
+                        dst[b * 256 + j + l]      = d1 * (q[l] & 0xF) - m1;
+                        dst[b * 256 + j + l + 32] = d2 * (q[l] >> 4) - m2;
+                    }
+                    q += 32;
                 }
             }
             break;
         }
         case GGML_TYPE_Q5_K: {
             // 256 elements per superblock: 176 bytes (fp16 d, fp16 dmin, uint8 scales[12], uint8 qh[32], uint8 qs[128])
+            // v1.6.0: точная распаковка через get_scale_min_k4 + цикл по всем 256 элементам
+            // (8 подблоков по 32). Точная копия dequantize_row_q5_K из llama.cpp: 5-й бит
+            // из qh[l] масками u1/u2 (1,4,16,64 и 2,8,32,128), раскладка qs как в Q4_K.
             size_t num_blocks = n / 256;
             for (size_t b = 0; b < num_blocks; ++b) {
                 const uint8_t* block = src + b * 176;
@@ -259,27 +276,27 @@ static void dequantize_row(const uint8_t* src, float* dst, size_t n, uint32_t gg
                 std::memcpy(&d_fp16, block, 2);
                 std::memcpy(&dmin_fp16, block + 2, 2);
                 float d = fp16_bits_to_float(d_fp16);
-                float min = fp16_bits_to_float(dmin_fp16);
+                float dmin = fp16_bits_to_float(dmin_fp16);
                 const uint8_t* scales = block + 4;
                 const uint8_t* qh = block + 16;
-                const uint8_t* qs = block + 48;
+                const uint8_t* ql = block + 48;
 
-                float scale[8], mins[8];
-                for (int i = 0; i < 8; ++i) {
-                    scale[i] = d * (scales[i] & 0x3F);
-                    mins[i] = min * (scales[i] >> 6);
-                }
-
-                for (int i = 0; i < 32; ++i) {
-                    int scale_idx = i / 4;
-                    float s = scale[scale_idx];
-                    float m = mins[scale_idx];
-                    int q0 = qs[i] & 0x0F;
-                    int q1 = qs[i] >> 4;
-                    q0 += ((qh[i >> 3] >> (i & 7)) & 1) * 16;
-                    q1 += ((qh[(i + 32) >> 3] >> ((i + 32) & 7)) & 1) * 16;
-                    dst[b * 256 + i] = s * q0 - m;
-                    dst[b * 256 + i + 32] = s * q1 - m;
+                int is = 0;
+                uint8_t u1 = 1, u2 = 2;
+                for (int j = 0; j < 256; j += 64) {
+                    uint8_t sc, m;
+                    get_scale_min_k4(is + 0, scales, &sc, &m);
+                    float d1 = d * sc, m1 = dmin * m;
+                    get_scale_min_k4(is + 1, scales, &sc, &m);
+                    float d2 = d * sc, m2 = dmin * m;
+                    for (int l = 0; l < 32; ++l) {
+                        dst[b * 256 + j + l]      = d1 * ((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) - m1;
+                        dst[b * 256 + j + l + 32] = d2 * ((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m2;
+                    }
+                    ql += 32;
+                    is += 2;
+                    u1 <<= 2;
+                    u2 <<= 2;
                 }
             }
             break;

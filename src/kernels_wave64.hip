@@ -801,161 +801,48 @@ __global__ void qk_norm_rope_kv_batch_kernel(
         if (lane == 0) reinterpret_cast<__half2*>(reinterpret_cast<int8_t*>(k_cache) + th * 128)[hidx] = __floats2half2_rn(skv, svv);
     }
 }
+// ============================================================================
+// Восстановленный скоростной 1-головый 8-волновой Flash-Decoding (из 48390fb).
+// gridDim.x = n_q_heads (по блоку на Q-голову), blockDim.x = 512 (8 волн по 64).
+// Все 64 потока волны активны через char2 (2 int8 на поток, 64*2 = 128 = HEAD_DIM),
+// 0 лишнего LDS. Совместим с TP=2 (n_q_heads=16) и PP=2 (NUM_HEADS=32).
+// ============================================================================
 __global__ void gated_attn_batch_f16_kernel(
     const __half* __restrict__ q, const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
     const __half* __restrict__ gate, __half* __restrict__ out, int n_q_heads, int n_kv_heads, int attn_len_base, int max_slots
 ) {
-    // Вариант A: GQA 16:1 (16 Q-голов на 1 KV-голову), 4 подгруппы по 4 Q-головы
-    // gridDim.x = n_kv_heads * (gqa / 4) = 1 * 4 = 4 блока на токен батча
-    int gqa = n_q_heads / n_kv_heads;              // 16
-    int subgroups_per_kv = gqa / 4;                // 4
-    int kv_h = blockIdx.x / subgroups_per_kv;      // 0 (одна KV-голова на шард)
-    int sub_g = blockIdx.x % subgroups_per_kv;     // 0..3 (подгруппа Q-голов)
-    int q_h_base = kv_h * gqa + sub_g * 4;         // 0, 4, 8, 12
-    int b = blockIdx.y, tid = threadIdx.x, wave_id = tid >> 6, lane = tid & 63;
-    
-    // Загрузка Q и Gate для 4 Q-голов подгруппы (lane < 32, 32 * 4 = 128 = HEAD_DIM)
-    float q_reg[4][4], gate_reg[4][4];
-    float max_s[4], sum_s[4], acc[4][4];
-    
-    if (lane < 32) {
-        #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            int q_h = q_h_base + g;
-            size_t q_off = (static_cast<size_t>(b) * n_q_heads + q_h) * 128 + lane * 4;
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                q_reg[g][i] = __half2float(q[q_off + i]);
-                gate_reg[g][i] = __half2float(gate[q_off + i]);
-            }
-            max_s[g] = -1e30f;
-            sum_s[g] = 0.0f;
-            acc[g][0] = acc[g][1] = acc[g][2] = acc[g][3] = 0.0f;
-        }
-    }
-    
-    float scale = rsqrtf(128.0f);
+    int qh = blockIdx.x, b = blockIdx.y, tid = threadIdx.x, wave_id = tid >> 6, lane = tid & 63;
+    int kvh = qh / (n_q_heads / n_kv_heads);
+    size_t q_off2 = (static_cast<size_t>(b) * n_q_heads + qh) * 64;
+    float2 qf = __half22float2(reinterpret_cast<const __half2*>(q)[q_off2 + lane]);
+    float scale = rsqrtf(128.0f), max_s = -1e30f, sum_e = 0.0f, a0 = 0.0f, a1 = 0.0f;
     int seq_len = attn_len_base + b + 1;
     size_t th = static_cast<size_t>(max_slots) * n_kv_heads;
-    const int32_t* kb = reinterpret_cast<const int32_t*>(k_cache);
-    const int32_t* vb = reinterpret_cast<const int32_t*>(v_cache);
+    const char2* kb = reinterpret_cast<const char2*>(k_cache);
+    const char2* vb = reinterpret_cast<const char2*>(v_cache);
     const __half2* sc = reinterpret_cast<const __half2*>(reinterpret_cast<const int8_t*>(k_cache) + th * 128);
-    
-    // Цикл по слотам KV-кэша (8 волн, wave-strided)
     for (int t = wave_id; t < seq_len; t += 8) {
-        size_t hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kv_h;
+        size_t hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kvh;
         float2 s2 = __half22float2(sc[hidx]);
-        float k_scale = __half2float(s2.x) * scale;
-        float v_scale = __half2float(s2.y);
-        
-        // 32-битная загрузка K (lane < 32, 32 * 4 = 128 элементов)
-        int8_t k0, k1, k2, k3;
-        if (lane < 32) {
-            int32_t k_pack = kb[hidx * 32 + lane];
-            k0 = static_cast<int8_t>(k_pack & 0xFF);
-            k1 = static_cast<int8_t>((k_pack >> 8) & 0xFF);
-            k2 = static_cast<int8_t>((k_pack >> 16) & 0xFF);
-            k3 = static_cast<int8_t>((k_pack >> 24) & 0xFF);
-        }
-        
-        // Online Softmax для всех 4 Q-голов
-        float w[4];
-        #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            if (lane < 32) {
-                float dot = (q_reg[g][0] * k0 + q_reg[g][1] * k1 + q_reg[g][2] * k2 + q_reg[g][3] * k3) * k_scale;
-                // Редукция по 32 потокам
-                for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor(dot, o, 32);
-                float score = __shfl(dot, 0, 32);
-                
-                float new_max = fmaxf(max_s[g], score);
-                float rescale = expf(max_s[g] - new_max);
-                w[g] = expf(score - new_max);
-                
-                sum_s[g] = sum_s[g] * rescale + w[g];
-                max_s[g] = new_max;
-                acc[g][0] *= rescale;
-                acc[g][1] *= rescale;
-                acc[g][2] *= rescale;
-                acc[g][3] *= rescale;
-            }
-        }
-        
-        // 32-битная загрузка V и накопление для всех 4 Q-голов
-        if (lane < 32) {
-            int32_t v_pack = vb[hidx * 32 + lane];
-            int8_t v0 = static_cast<int8_t>(v_pack & 0xFF);
-            int8_t v1 = static_cast<int8_t>((v_pack >> 8) & 0xFF);
-            int8_t v2 = static_cast<int8_t>((v_pack >> 16) & 0xFF);
-            int8_t v3 = static_cast<int8_t>((v_pack >> 24) & 0xFF);
-            
-            #pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                float wv = w[g] * v_scale;
-                acc[g][0] += wv * v0;
-                acc[g][1] += wv * v1;
-                acc[g][2] += wv * v2;
-                acc[g][3] += wv * v3;
-            }
-        }
+        char2 kc = kb[hidx * 64 + lane], vc = vb[hidx * 64 + lane];
+        float dot = (qf.x * kc.x + qf.y * kc.y) * (s2.x * scale);
+        for (int o = 32; o > 0; o >>= 1) dot += __shfl_down(dot, o, 64);
+        float s = __shfl(dot, 0, 64), nm = fmaxf(max_s, s), ed = expf(max_s - nm), p = expf(s - nm);
+        sum_e = sum_e * ed + p; a0 = a0 * ed + p * (vc.x * s2.y); a1 = a1 * ed + p * (vc.y * s2.y); max_s = nm;
     }
-    
-    // Cross-wave редукция по 8 волнам через shared memory
-    __shared__ float s_max[4][8], s_sum[4][8];
-    __shared__ float s_acc[4][8][128];
-    
-    if (lane < 32) {
-        #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            s_acc[g][wave_id][lane * 4 + 0] = acc[g][0];
-            s_acc[g][wave_id][lane * 4 + 1] = acc[g][1];
-            s_acc[g][wave_id][lane * 4 + 2] = acc[g][2];
-            s_acc[g][wave_id][lane * 4 + 3] = acc[g][3];
-        }
-    }
-    if (lane == 0) {
-        #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            s_max[g][wave_id] = max_s[g];
-            s_sum[g][wave_id] = sum_s[g];
-        }
-    }
-    __syncthreads();
-    
-    // Первые 4 волны (wave_id = 0..3) объединяют 8 волн и записывают результат
-    if (wave_id < 4 && lane < 32) {
-        int g = wave_id;  // Q-голова внутри подгруппы
-        int q_h = q_h_base + g;
-        
-        // Online Softmax редукция по 8 волнам
+    __shared__ float s_max[8], s_sum[8]; __shared__ float2 s_out[8][64];
+    if (lane == 0) { s_max[wave_id] = max_s; s_sum[wave_id] = sum_e; }
+    s_out[wave_id][lane] = make_float2(a0, a1); __syncthreads();
+    if (wave_id == 0) {
         float m_all = -1e30f;
         #pragma unroll
-        for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, s_max[g][w]);
-        
-        float ts = 0.0f;
-        float f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, s_max[w]);
+        float ts = 0.0f, f0 = 0.0f, f1 = 0.0f;
         #pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            if (s_sum[g][w] > 0.0f) {
-                float c = expf(s_max[g][w] - m_all);
-                ts += s_sum[g][w] * c;
-                f[0] += s_acc[g][w][lane * 4 + 0] * c;
-                f[1] += s_acc[g][w][lane * 4 + 1] * c;
-                f[2] += s_acc[g][w][lane * 4 + 2] * c;
-                f[3] += s_acc[g][w][lane * 4 + 3] * c;
-            }
-        }
-        
+        for (int w = 0; w < 8; ++w) if (s_sum[w] > 0.0f) { float c = expf(s_max[w] - m_all); ts += s_sum[w] * c; f0 += s_out[w][lane].x * c; f1 += s_out[w][lane].y * c; }
         float inv = (ts > 0.0f) ? (1.0f / ts) : 0.0f;
-        
-        // Запись результата с gate
-        size_t out_off = (static_cast<size_t>(b) * n_q_heads + q_h) * 128 + lane * 4;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float gate_val = gate_reg[g][i];
-            float sigmoid = 1.0f / (1.0f + expf(-gate_val));
-            out[out_off + i] = __float2half(f[i] * inv * sigmoid);
-        }
+        float2 gf = __half22float2(reinterpret_cast<const __half2*>(gate)[q_off2 + lane]);
+        reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn((f0 * inv) / (1.0f + expf(-gf.x)), (f1 * inv) / (1.0f + expf(-gf.y)));
     }
 }
 
@@ -1176,176 +1063,6 @@ __global__ void gated_attn_splitk_reduce_kernel(
     float gate_val = __half2float(gate[out_off]);
     float sigmoid = 1.0f / (1.0f + expf(-gate_val));
     out[out_off] = __float2half(acc_d * inv * sigmoid);
-}
-
-// ============================================================================
-// Tiled FlashAttention Prefill (count >= 32)
-// ============================================================================
-
-// Каждый блок обрабатывает тайл из 16 токенов Q × 4 Q-головы GQA-подгруппы
-// gridDim.x = n_kv_heads * (gqa/4) = 4, gridDim.y = (count + 15) / 16
-// blockDim.x = 256 (16 строк × 16 потоков: q_local = tid >> 4, lane16 = tid & 15)
-__global__ void gated_attn_prefill_tiled_kernel(
-    const __half* __restrict__ q, const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
-    const __half* __restrict__ gate, __half* __restrict__ out,
-    int n_q_heads, int n_kv_heads, int attn_len_base, int max_slots, int count
-) {
-    int gqa = n_q_heads / n_kv_heads;
-    int subgroups_per_kv = gqa / 4;
-    int kv_h = blockIdx.x / subgroups_per_kv;
-    int sub_g = blockIdx.x % subgroups_per_kv;
-    int q_h_base = kv_h * gqa + sub_g * 4;
-    
-    int tid = threadIdx.x;
-    int q_local = tid >> 4;   // 0..15 (токен в тайле)
-    int lane16 = tid & 15;    // 0..15 (каждый поток отвечает за 8 смежных элементов)
-    int b = blockIdx.y * 16 + q_local;
-    bool active = (b < count);  // все 256 потоков доходим до __syncthreads() на некратных 16 чанках
-    
-    // Shared memory для тайла KV (8.25 КБ LDS)
-    __shared__ int8_t s_k[32][128];
-    __shared__ int8_t s_v[32][128];
-    __shared__ float s_ks[32];
-    __shared__ float s_vs[32];
-    
-    // Загрузка Q и Gate для 4 Q-голов (каждый поток загружает свои 8 элементов)
-    float q_reg[4][8], gate_reg[4][8];
-    float max_s[4], sum_s[4], acc[4][8];
-    
-    #pragma unroll
-    for (int g = 0; g < 4; ++g) {
-        int q_h = q_h_base + g;
-        max_s[g] = -1e30f;
-        sum_s[g] = 0.0f;
-        acc[g][0] = acc[g][1] = acc[g][2] = acc[g][3] = 0.0f;
-        acc[g][4] = acc[g][5] = acc[g][6] = acc[g][7] = 0.0f;
-        if (active) {
-            size_t q_off = (static_cast<size_t>(b) * n_q_heads + q_h) * 128 + lane16 * 8;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                q_reg[g][i] = __half2float(q[q_off + i]);
-                gate_reg[g][i] = __half2float(gate[q_off + i]);
-            }
-        }
-    }
-    
-    float scale = rsqrtf(128.0f);
-    size_t th = static_cast<size_t>(max_slots) * n_kv_heads;
-    const int32_t* kb = reinterpret_cast<const int32_t*>(k_cache);
-    const int32_t* vb = reinterpret_cast<const int32_t*>(v_cache);
-    const __half2* sc = reinterpret_cast<const __half2*>(reinterpret_cast<const int8_t*>(k_cache) + th * 128);
-    
-    int max_seq_in_tile = attn_len_base + (blockIdx.y * 16 + 15) + 1;  // максимальный seq_len в тайле
-    
-    // Внешний цикл по тайлам KV-кэша
-    for (int t_tile = 0; t_tile < max_seq_in_tile; t_tile += 32) {
-        // Кооперативная загрузка 32 слотов K и V в LDS (256 потоков, по 4 int32_t на поток)
-        if (t_tile + tid / 8 < max_seq_in_tile) {
-            int t = t_tile + tid / 8;
-            int offset = tid % 8;
-            size_t hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kv_h;
-            
-            // Загрузка K (4 int32_t на поток)
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                int32_t k_pack = kb[hidx * 32 + offset * 4 + i];
-                s_k[t % 32][offset * 16 + i * 4 + 0] = static_cast<int8_t>(k_pack & 0xFF);
-                s_k[t % 32][offset * 16 + i * 4 + 1] = static_cast<int8_t>((k_pack >> 8) & 0xFF);
-                s_k[t % 32][offset * 16 + i * 4 + 2] = static_cast<int8_t>((k_pack >> 16) & 0xFF);
-                s_k[t % 32][offset * 16 + i * 4 + 3] = static_cast<int8_t>((k_pack >> 24) & 0xFF);
-            }
-            
-            // Загрузка V (4 int32_t на поток)
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                int32_t v_pack = vb[hidx * 32 + offset * 4 + i];
-                s_v[t % 32][offset * 16 + i * 4 + 0] = static_cast<int8_t>(v_pack & 0xFF);
-                s_v[t % 32][offset * 16 + i * 4 + 1] = static_cast<int8_t>((v_pack >> 8) & 0xFF);
-                s_v[t % 32][offset * 16 + i * 4 + 2] = static_cast<int8_t>((v_pack >> 16) & 0xFF);
-                s_v[t % 32][offset * 16 + i * 4 + 3] = static_cast<int8_t>((v_pack >> 24) & 0xFF);
-            }
-            
-            // Загрузка масштабов
-            if (offset == 0) {
-                float2 s2 = __half22float2(sc[hidx]);
-                s_ks[t % 32] = __half2float(s2.x) * scale;
-                s_vs[t % 32] = __half2float(s2.y);
-            }
-        }
-        __syncthreads();
-        
-        // Внутренний цикл по 32 слотам тайла
-        #pragma unroll
-        for (int j = 0; j < 32; ++j) {
-            int t = t_tile + j;
-            if (t >= max_seq_in_tile) break;
-            
-            // Каузальная маска: t <= attn_len_base + b
-            if (t > attn_len_base + b) continue;
-            
-            float k_scale = s_ks[j];
-            float v_scale = s_vs[j];
-            
-            // Online Softmax для всех 4 Q-голов
-            float w[4];
-            #pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                // Частичный dot по своим 8 элементам
-                float dot = 0.0f;
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    dot += q_reg[g][i] * static_cast<float>(s_k[j][lane16 * 8 + i]);
-                }
-                dot *= k_scale;
-                
-                // Редукция по 16 потокам
-                for (int o = 8; o > 0; o >>= 1) dot += __shfl_xor(dot, o, 16);
-                float score = __shfl(dot, 0, 16);
-                
-                float new_max = fmaxf(max_s[g], score);
-                float rescale = expf(max_s[g] - new_max);
-                w[g] = expf(score - new_max);
-                
-                sum_s[g] = sum_s[g] * rescale + w[g];
-                max_s[g] = new_max;
-                acc[g][0] *= rescale;
-                acc[g][1] *= rescale;
-                acc[g][2] *= rescale;
-                acc[g][3] *= rescale;
-                acc[g][4] *= rescale;
-                acc[g][5] *= rescale;
-                acc[g][6] *= rescale;
-                acc[g][7] *= rescale;
-            }
-            
-            // Накопление V для всех 4 Q-голов
-            #pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                float wv = w[g] * v_scale;
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    acc[g][i] += wv * static_cast<float>(s_v[j][lane16 * 8 + i]);
-                }
-            }
-        }
-        __syncthreads();
-    }
-    
-    // Запись результата с gate (только активные потоки; все доходили до последнего __syncthreads)
-    if (active) {
-        #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            int q_h = q_h_base + g;
-            size_t out_off = (static_cast<size_t>(b) * n_q_heads + q_h) * 128 + lane16 * 8;
-            float inv = (sum_s[g] > 0.0f) ? (1.0f / sum_s[g]) : 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                float gate_val = gate_reg[g][i];
-                float sigmoid = 1.0f / (1.0f + expf(-gate_val));
-                out[out_off + i] = __float2half(acc[g][i] * inv * sigmoid);
-            }
-        }
-    }
 }
 
 // ============================================================================

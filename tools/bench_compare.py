@@ -198,22 +198,33 @@ def run_http_server_test(weights_dir: str, bin_path: str) -> dict | None:
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 response_text = resp.read().decode('utf-8')
-                
-                if i == 1 and "cache" in response_text.lower() and "hit" in response_text.lower():
-                    results["cache_hit"] = True
-                
+
                 if "reasoning_content" in response_text:
                     results["reasoning_content"] = True
-                
+
                 if "content" in response_text:
                     results["content"] = True
-                    
+
         except Exception as e:
             print(f"Request {i+1} failed: {e}")
-    
-    # Stop server
+
+    # Stop server: terminate + communicate (НЕ wait() — он не дренирует пайпы stdout/stderr,
+    # из-за чего сервер может заблокироваться на записи и лог [cache] потеряется).
     proc.terminate()
-    proc.wait(timeout=10)
+    try:
+        out_bytes, err_bytes = proc.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out_bytes, err_bytes = proc.communicate()
+    server_output = (out_bytes or b"").decode('utf-8', errors='replace') + \
+                    (err_bytes or b"").decode('utf-8', errors='replace')
+
+    # v1.6.0: cache-hit детектится по логу сервера "[cache] prompt=N tokens, hit=M tokens ...",
+    # а не по HTTP-ответу. Ищем любую строку [cache] prompt= с hit= > 0.
+    for m in re.finditer(r"\[cache\] prompt=(\d+) tokens, hit=(\d+) tokens", server_output):
+        if int(m.group(2)) > 0:
+            results["cache_hit"] = True
+            break
     
     print("\n=== HTTP Server Test Summary ===")
     print(f"Cache hit detected: {'✓' if results['cache_hit'] else '✗'}")

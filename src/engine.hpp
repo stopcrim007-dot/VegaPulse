@@ -74,7 +74,6 @@ __global__ void qk_norm_rope_kv_batch_ptr_kernel(__half*, __half*, const __half*
 __global__ void gated_attn_batch_f16_ptr_kernel(const __half*, const __half*, const __half*, const __half*, __half*, const int*, int, int, int);
 __global__ void gated_attn_splitk_stage1_kernel(const __half*, const __half*, const __half*, const __half*, __half*, float*, int, int, int, int, int);
 __global__ void gated_attn_splitk_reduce_kernel(const float*, const __half*, __half*, int, int);
-__global__ void gated_attn_prefill_tiled_kernel(const __half*, const __half*, const __half*, const __half*, __half*, int, int, int, int, int);
 
 class GlimmerEngine {
 public:
@@ -135,14 +134,19 @@ public:
         float* split_buf, hipStream_t stream
     ) {
         int seq_max = attn_len_base + batch_size;
-        int num_splits = (seq_max <= 512) ? 1 : std::min(16, (seq_max + 255) / 256);
-        
-        // Stage 1: Split-K
-        hipLaunchKernelGGL(gated_attn_splitk_stage1_kernel, 
+        // Fast-path: восстановленный 1-головый 8-волновой kernel (char2, 0 лишнего LDS)
+        // для Prefill (batch_size >= 32) и короткого контекста / всех 39 SWA-слоёв (seq_max <= 2048).
+        if (batch_size >= 32 || seq_max <= 2048) {
+            hipLaunchKernelGGL(gated_attn_batch_f16_kernel,
+                dim3(16, batch_size), dim3(512), 0, stream,
+                q, k_cache, v_cache, gate, out, 16, 1, attn_len_base, max_slots);
+            return;
+        }
+        // Split-K только для 13 Global-слоёв на длинном контексте (> 2K), batch_size < 32.
+        int num_splits = std::min(16, (seq_max + 511) / 512);
+        hipLaunchKernelGGL(gated_attn_splitk_stage1_kernel,
             dim3(4, batch_size, num_splits), dim3(256), 0, stream,
             q, k_cache, v_cache, gate, out, split_buf, 16, 1, attn_len_base, max_slots, num_splits);
-        
-        // Stage 2: Reduce (только если num_splits > 1)
         if (num_splits > 1) {
             hipLaunchKernelGGL(gated_attn_splitk_reduce_kernel,
                 dim3(16, batch_size), dim3(128), 0, stream,
@@ -508,9 +512,9 @@ public:
                 hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((vocab_per_shard + 3) / 4), dim3(256), 0, streams[d],
                                    shards[d].output_head, d_x_batch[d], d_logits_batch[d], vocab_per_shard, HIDDEN_SIZE, count);
             }
-            hipLaunchKernelGGL(apply_logit_scale_softcap_kernel,
-                               dim3((count * vocab_per_shard + 255) / 256), dim3(256), 0, streams[d],
-                               d_logits_batch[d], count * vocab_per_shard, LOGIT_SCALE, LOGIT_SOFTCAP);
+            // v1.6.0: softcap перед top-16 убран — LOGIT_SOFTCAP*tanhf(x*LOGIT_SCALE/LOGIT_SOFTCAP)
+            // строго монотонна, порядок и состав top-16 не меняются. Состояние softcap применяется
+            // на CPU в DFlashDrafter::draft_block к 16 отобранным кандидатам перед расчётом p_min.
             hipLaunchKernelGGL(dflash_shard_topk16_stage1_kernel, dim3(32, count), dim3(256), 0, streams[d],
                                d_logits_batch[d], d_topk_pvals[d], d_topk_pids[d], vocab_per_shard, d * vocab_per_shard);
             hipLaunchKernelGGL(dflash_shard_topk16_stage2_kernel, dim3(1, count), dim3(256), 0, streams[d],
@@ -603,16 +607,11 @@ public:
                     hipLaunchKernelGGL(fused_qkvg_q4_w64_kernel, dim3((4352 + 3) / 4), dim3(256), 0, streams[d], L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_h_batch[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, 1);
                 }
                 hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(17, count), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v, 16, 1, base_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS);
-                // Tiled FlashAttention для count >= 32, Split-K для count < 32
-                if (count >= 32) {
-                    hipLaunchKernelGGL(gated_attn_prefill_tiled_kernel, dim3(4, (count + 15) / 16), dim3(256), 0, streams[d],
-                        d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d],
-                        16, 1, attn_len_base, max_slots, count);
-                } else {
-                    launch_gated_attn_splitk(d, count, attn_len_base, max_slots,
-                        d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d],
-                        d_attn_split_buf[d], streams[d]);
-                }
+                // Единый диспетчер: fast-path (1-головый 8-волновой kernel) для count >= 32 и коротких чанков,
+                // Split-K только для Global-слоёв на длинном контексте (> 2K).
+                launch_gated_attn_splitk(d, count, attn_len_base, max_slots,
+                    d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d],
+                    d_attn_split_buf[d], streams[d]);
                 if (count >= 32) {
                     gemm_prefill_rocblas(d, L.attn_out, d_attn_act_batch[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, count);
                 } else if (count >= 2) {
