@@ -821,27 +821,60 @@ __global__ void gated_attn_batch_f16_kernel(
 ) {
     int qh = blockIdx.x;
     int b = blockIdx.y;
-    int lane = threadIdx.x;
+    int tid = threadIdx.x;
+    int wave_id = tid >> 6;
+    int lane = tid & 63;
     int kvh = qh / (n_q_heads / n_kv_heads);
-    size_t q_off = (static_cast<size_t>(b) * n_q_heads + qh) * 128;
-    float q0 = __half2float(q[q_off + lane]), q1 = __half2float(q[q_off + lane + 64]);
+
+    size_t q_off2 = (static_cast<size_t>(b) * n_q_heads + qh) * 64;
+    __half2 qh2 = reinterpret_cast<const __half2*>(q)[q_off2 + lane];
+    float2 qf = __half22float2(qh2);
     float scale = rsqrtf(128.0f), max_s = -1e30f, sum_e = 0.0f, a0 = 0.0f, a1 = 0.0f;
     int seq_len = attn_len_base + b + 1;
-    for (int t = 0; t < seq_len; ++t) {
-        size_t kv_off = (static_cast<size_t>(t % max_slots) * n_kv_heads + kvh) * 128;
-        float dot = (q0 * __half2float(k_cache[kv_off + lane]) + q1 * __half2float(k_cache[kv_off + lane + 64])) * scale;
+
+    const __half2* k_base2 = reinterpret_cast<const __half2*>(k_cache);
+    const __half2* v_base2 = reinterpret_cast<const __half2*>(v_cache);
+
+    for (int t = wave_id; t < seq_len; t += 8) {
+        size_t kv_off2 = (static_cast<size_t>(t % max_slots) * n_kv_heads + kvh) * 64;
+        float2 kf = __half22float2(k_base2[kv_off2 + lane]);
+        float dot = (qf.x * kf.x + qf.y * kf.y) * scale;
         for (int o = 32; o > 0; o >>= 1) dot += __shfl_down(dot, o, 64);
         float s = __shfl(dot, 0, 64);
         float nm = fmaxf(max_s, s), ed = expf(max_s - nm), p = expf(s - nm);
+        float2 vf = __half22float2(v_base2[kv_off2 + lane]);
         sum_e = sum_e * ed + p;
-        a0 = a0 * ed + p * __half2float(v_cache[kv_off + lane]);
-        a1 = a1 * ed + p * __half2float(v_cache[kv_off + lane + 64]);
+        a0 = a0 * ed + p * vf.x;
+        a1 = a1 * ed + p * vf.y;
         max_s = nm;
     }
-    float g0 = __half2float(gate[q_off + lane]), g1 = __half2float(gate[q_off + lane + 64]);
-    float sig0 = 1.0f / (1.0f + expf(-g0)), sig1 = 1.0f / (1.0f + expf(-g1));
-    out[q_off + lane] = __float2half((a0 / sum_e) * sig0);
-    out[q_off + lane + 64] = __float2half((a1 / sum_e) * sig1);
+
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+    __shared__ float2 s_out[8][64];
+    if (lane == 0) { s_max[wave_id] = max_s; s_sum[wave_id] = sum_e; }
+    s_out[wave_id][lane] = make_float2(a0, a1);
+    __syncthreads();
+
+    if (wave_id == 0) {
+        float m_all = -1e30f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, s_max[w]);
+        float tot_sum = 0.0f, f0 = 0.0f, f1 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (s_sum[w] > 0.0f) {
+                float sc = expf(s_max[w] - m_all);
+                tot_sum += s_sum[w] * sc;
+                f0 += s_out[w][lane].x * sc;
+                f1 += s_out[w][lane].y * sc;
+            }
+        }
+        float inv_sum = (tot_sum > 0.0f) ? (1.0f / tot_sum) : 0.0f;
+        float2 gf = __half22float2(reinterpret_cast<const __half2*>(gate)[q_off2 + lane]);
+        float sig0 = 1.0f / (1.0f + expf(-gf.x)), sig1 = 1.0f / (1.0f + expf(-gf.y));
+        reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn((f0 * inv_sum) * sig0, (f1 * inv_sum) * sig1);
+    }
 }
 
 

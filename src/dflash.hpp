@@ -335,10 +335,20 @@ public:
                 hipLaunchKernelGGL(dflash_rope_kernel, dim3(DFLASH_KV_HEADS, count), dim3(64), 0, stream,
                                    d_k, pos_base, ROPE_THETA);
                 int write_slot = pos_base % kv.max_slots;
-                size_t kv_off = i * kv.layer_stride() + (static_cast<size_t>(write_slot) * DFLASH_KV_HEADS) * HEAD_DIM;
-                size_t bytes = static_cast<size_t>(count) * DFLASH_KV_HEADS * HEAD_DIM * sizeof(__half);
-                GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_k + kv_off, d_k, bytes, hipMemcpyDeviceToDevice, stream));
-                GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_v + kv_off, d_v, bytes, hipMemcpyDeviceToDevice, stream));
+                size_t slot_elems = static_cast<size_t>(DFLASH_KV_HEADS) * HEAD_DIM;
+                size_t kv_off = i * kv.layer_stride() + static_cast<size_t>(write_slot) * slot_elems;
+                // Ring-buffer fix: разбиение записи на границе max_slots —
+                // при wrap (pos_base + count > max_slots) иначе перезаписываются
+                // соседние слоты/слои кольца.
+                size_t first = static_cast<size_t>(std::min<int>(count, kv.max_slots - write_slot));
+                GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_k + kv_off, d_k, first * slot_elems * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+                GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_v + kv_off, d_v, first * slot_elems * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+                if (first < static_cast<size_t>(count)) {
+                    size_t rest = static_cast<size_t>(count) - first;
+                    size_t kv_off2 = i * kv.layer_stride();
+                    GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_k + kv_off2, d_k + first * slot_elems, rest * slot_elems * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+                    GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_v + kv_off2, d_v + first * slot_elems, rest * slot_elems * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+                }
             }
             kv.cur_len = pos_base + count;
             GLIM_HIP_CHECK(hipStreamSynchronize(stream));

@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v1.0.0](https://img.shields.io/badge/Release-v1.0.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.0.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 45.19 tok/s](https://img.shields.io/badge/Decode-45.19_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v1.1.0](https://img.shields.io/badge/Release-v1.1.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.1.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 53.28 tok/s](https://img.shields.io/badge/Decode-53.28_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -32,9 +32,9 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 
 | Mode / Workload | Baseline (`v0.1`) | Current Release | Speedup / Notes |
 | :--- | :---: | :---: | :--- |
-| **Decode (`TP=2` + DFlash-2 `--spec`, 128 tok)** | `19.25 tok/s` | **`45.19 tok/s`** (`22.13 ms/tok`) | **+134.8%** (**+19.2%** faster than `llama.cpp` @ `37.9 tok/s`) |
-| **Prompt Prefill (`TP=2`, 1024 tok)** | `~35.00 tok/s` | **`138.96 tok/s`** (`7.36 s`) | **+297.0%** (**4.0×** faster via 64-tok 2D `sdot4` + VRAM lookup) |
-| **Decode (`PP=2` + DFlash-2 `--pp --spec`, 128 tok)** | `8.04 tok/s` | **`28.27 tok/s`** (`35.37 ms/tok`) | **+251.6%** (**3.5×** faster pipeline-parallel execution) |
+| **Decode (`TP=2` + DFlash-2 `--spec`, peak ctx=17)** | `19.25 tok/s` | **`53.28 tok/s`** (`18.77 ms/tok`) | **+176.8%** (**+40.6%** faster than vanilla `llama.cpp` @ `37.9 tok/s`; `45.01` @ 4K, `33.78` @ 16K) |
+| **Prompt Prefill (`TP=2`, 1024 tok)** | `~35.00 tok/s` | **`145.67 tok/s`** (`7.03 s`) | **+316.2%** (**4.2×** faster via `PF_CHUNK=256` + VRAM lookup) |
+| **Decode (`PP=2` + DFlash-2 `--pp --spec`, 128 tok)** | `8.04 tok/s` | **`33.93 tok/s`** | **+322.0%** (**4.2×** faster pipeline-parallel; `36.19` @ 4K) |
 
 ---
 
@@ -46,7 +46,7 @@ podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=uncon
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
   bash -c "mkdir -p /work/build && cd /work/build && cmake .. && make -j\$(nproc) vegapulse-cli"
 
-# Run TP=2 + DFlash-2 Speculative Decode (45.19 tok/s)
+# Run TP=2 + DFlash-2 Speculative Decode (53.28 tok/s peak)
 podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
   /work/build/vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec

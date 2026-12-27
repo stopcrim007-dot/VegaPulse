@@ -29,7 +29,11 @@ __global__ void dflash_noncausal_attn_f16_kernel(
     float q0 = __half2float(q[q_off + lane]), q1 = __half2float(q[q_off + lane + 64]), scale = rsqrtf(128.0f);
     float max_score = -1e30f, sum_exp = 0.0f, acc0 = 0.0f, acc1 = 0.0f;
 
-    for (int t = 0; t < cache_len; ++t) {
+    // Ring-buffer fix: ограничиваем диапазон внимания последними max_slots слотами —
+    // при cache_len > max_slots чтение t % max_slots иначе перечитывает кольцо
+    // (кратнократно) и захватывает перезаписанные соседними слоями позиции.
+    int t_start = (cache_len > max_slots) ? (cache_len - max_slots) : 0;
+    for (int t = t_start; t < cache_len; ++t) {
         size_t kv_off = (static_cast<size_t>(t % max_slots) * DFLASH_KV_HEADS + kv_head) * 128;
         float dot = (q0 * __half2float(k_cache[kv_off + lane]) + q1 * __half2float(k_cache[kv_off + lane + 64])) * scale;
         for (int offset = 32; offset > 0; offset >>= 1) dot += __shfl_down(dot, offset, 64);
