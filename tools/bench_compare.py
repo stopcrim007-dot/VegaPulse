@@ -82,7 +82,7 @@ def run_vegapulse_bench(weights_dir: str, bin_path: str, prompt_file: str, ctx: 
     print(f"Running: {' '.join(cmd)}")
     
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=1200)
         output = result.stdout + result.stderr
         
         if result.returncode != 0:
@@ -184,13 +184,13 @@ def run_http_server_test(weights_dir: str, bin_path: str) -> dict | None:
     
     for i in range(2):
         data = json.dumps({
-            "prompt": system_prompt,
+            "messages": [{"role": "user", "content": system_prompt}],
             "max_tokens": 256,
             "temperature": 0.7
         }).encode('utf-8')
         
         req = urllib.request.Request(
-            f"http://localhost:{port}/v1/completions",
+            f"http://localhost:{port}/v1/chat/completions",
             data=data,
             headers={"Content-Type": "application/json"}
         )
@@ -215,7 +215,12 @@ def run_http_server_test(weights_dir: str, bin_path: str) -> dict | None:
     proc.terminate()
     proc.wait(timeout=10)
     
-    print(f"HTTP test results: {results}")
+    print("\n=== HTTP Server Test Summary ===")
+    print(f"Cache hit detected: {'✓' if results['cache_hit'] else '✗'}")
+    print(f"reasoning_content present: {'✓' if results['reasoning_content'] else '✗'}")
+    print(f"content field present: {'✓' if results['content'] else '✗'}")
+    print("==============================\n")
+    
     return results
 
 

@@ -669,11 +669,31 @@ int main(int argc, char** argv) {
         };
 
         glimmer::HttpServer server;
+        
+        // CORS preflight handler
+        server.route("OPTIONS", "*", [](const glimmer::HttpRequest&) {
+            glimmer::HttpResponse r;
+            r.status = 204;
+            r.status_text = "No Content";
+            r.content_type = "";
+            r.body = "";
+            return r;
+        });
+        
         server.route("GET", "/health", [](const glimmer::HttpRequest&) {
             glimmer::HttpResponse r; r.body = R"({"status":"ok"})"; return r;
         });
+        
         server.route("GET", "/v1/models", [](const glimmer::HttpRequest&) {
-            glimmer::HttpResponse r; r.body = R"({"object":"list","data":[{"id":"muse-glimmer-30b","object":"model"}]})"; return r;
+            glimmer::HttpResponse r;
+            r.body = R"({"object":"list","data":[{"id":"muse-glimmer-30b","object":"model","created":1735300000,"owned_by":"vegapulse"}]})";
+            return r;
+        });
+        
+        server.route("GET", "/models", [](const glimmer::HttpRequest&) {
+            glimmer::HttpResponse r;
+            r.body = R"({"object":"list","data":[{"id":"muse-glimmer-30b","object":"model","created":1735300000,"owned_by":"vegapulse"}]})";
+            return r;
         });
 
         server.route_stream("POST", "/v1/chat/completions", [&](const glimmer::HttpRequest& req, int fd) -> bool {

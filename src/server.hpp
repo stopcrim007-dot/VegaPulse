@@ -34,13 +34,20 @@ struct HttpResponse {
     std::string status_text = "OK";
     std::string content_type = "application/json";
     std::string body;
+    std::vector<std::pair<std::string, std::string>> extra_headers;
 
     std::string to_string() const {
         std::ostringstream oss;
         oss << "HTTP/1.1 " << status << " " << status_text << "\r\n";
         oss << "Content-Type: " << content_type << "\r\n";
         oss << "Content-Length: " << body.size() << "\r\n";
+        oss << "Access-Control-Allow-Origin: *\r\n";
+        oss << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+        oss << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
         oss << "Connection: close\r\n";
+        for (const auto& [k, v] : extra_headers) {
+            oss << k << ": " << v << "\r\n";
+        }
         oss << "\r\n";
         oss << body;
         return oss.str();
@@ -168,6 +175,11 @@ private:
         }
 
         auto it = routes.find({req.method, req.path});
+        if (it == routes.end() && req.method == "OPTIONS") {
+            // Try wildcard route for OPTIONS (CORS preflight)
+            it = routes.find({"OPTIONS", "*"});
+        }
+        
         HttpResponse resp;
         if (it != routes.end()) {
             resp = it->second(req);
