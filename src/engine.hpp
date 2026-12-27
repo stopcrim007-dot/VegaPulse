@@ -345,26 +345,34 @@ public:
                     }
                 }
             }
-            int attn_len = kv[0].get_attn_len(i) + 1;
             int write_slot = kv[0].get_write_slot(i, pos);
             int max_slots = kv[0].layers[i].max_slots;
-
+            // C1: единый Q8 KV-кэш — batch-ядра с batch_size=1 вместо устаревших
+            // FP16 decode-ядер (qk_norm_rope_kv_cache_kernel писал 256B FP16 в
+            // 132-байтный Q8-слот -> переполнение буфера HybridKVCache).
+            // seq_len для gated_attn_batch_f16_kernel = attn_len_base + b + 1,
+            // при b=0 это ровно get_attn_len(i) + 1 — та же семантика, что и у
+            // decode-ядра (включая SWA: get_attn_len уже ограничен SWA_WINDOW).
+            int attn_len_base = kv[0].get_attn_len(i);
             for (int d = 0; d < 2; ++d) {
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 const auto& L = shards[d].layers[i];
                 hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(1), dim3(256), 0, streams[d], d_x[d], L.attn_norm, d_h[d], HIDDEN_SIZE, RMS_EPS);
                 hipLaunchKernelGGL(fused_qkvg_q4_w64_kernel, dim3((4352 + 3) / 4), dim3(256), 0, streams[d],
-                    L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_h[d], d_q[d], d_k[d], d_v[d], d_gate[d], 2048, 128, 2048, HIDDEN_SIZE, 1);
+                    L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_h[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, 1);
 
-                hipLaunchKernelGGL(qk_norm_rope_kv_cache_kernel, dim3(17), dim3(64), 0, streams[d],
-                    d_q[d], d_k[d], d_v[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v,
-                    16, 1, pos, write_slot, ROPE_THETA, RMS_EPS);
+                // Раскладка d_q_batch/d_k_batch/d_v_batch/d_gate_batch при batch=1
+                // идентична d_q/d_k/d_v/d_gate: [Q(2048), K(128), V(128), Gate(2048)].
+                hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(17, 1), dim3(64), 0, streams[d],
+                    d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v,
+                    16, 1, pos, write_slot, max_slots, ROPE_THETA, RMS_EPS);
 
-                hipLaunchKernelGGL(gated_attn_decode_f16_kernel, dim3(16), dim3(64), 0, streams[d],
-                    d_q[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate[d], d_attn_act[d],
-                    16, 1, attn_len, max_slots);
+                // Q8-чтение KV (int8 + per-slot scale) — 132B/слот, как в prefill и spec.
+                hipLaunchKernelGGL(gated_attn_batch_f16_kernel, dim3(16, 1), dim3(512), 0, streams[d],
+                    d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d],
+                    16, 1, attn_len_base, max_slots);
 
-                gemv(L.attn_out, d_attn_act[d], d_attn_part[d], HIDDEN_SIZE, 2048, streams[d]);
+                gemv(L.attn_out, d_attn_act_batch[d], d_attn_part[d], HIDDEN_SIZE, 2048, streams[d]);
             }
 
             comm.allreduce_fp16(d_attn_part, d_attn_sum, HIDDEN_SIZE, streams);

@@ -187,10 +187,34 @@ int main(int argc, char** argv) {
             std::vector<__half> anchor_embd;
             std::vector<int> accepted;
             int cur_tok = next_tok;
+            // Адаптивная спекуляция: EMA числа принятых токенов на шаг. При низкой
+            // предсказуемости текста (acc_ema < 1.55) переключаемся на 16 шагов
+            // чистого bs=1 без драфтера — не тратим время на batch=4 верификацию.
+            float acc_ema = 2.5f;
+            int fallback_rem = 0;
 
             while (generated < gen_tokens) {
                 printf("%s", vocab.decode_token(cur_tok).c_str());
                 if (static_cast<uint32_t>(cur_tok) == vocab.eos_id || cur_tok == 200008) break;
+
+                if (fallback_rem > 0) {
+                    // bs=1 шаг без драфтера
+                    auto t0 = std::chrono::high_resolution_clock::now();
+                    int tok_pos = pp_engine.kv[0].cur_seq_len;
+                    pp_engine.capture_hidden = true;
+                    int next_t = pp_engine.forward_token(cur_tok);
+                    pp_engine.capture_hidden = false;
+                    // Синхронизируем KV драфтера (host-путь, как в prefill/spec-цикле)
+                    drafter.encode(pp_engine.h_hidden_snap.data(), enc_out);
+                    drafter.inject(enc_out, tok_pos);
+                    auto t1 = std::chrono::high_resolution_clock::now();
+                    decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    fallback_rem--;
+                    if (fallback_rem == 0) acc_ema = 2.0f;  // чистый рестарт статистики драфтера
+                    cur_tok = next_t;
+                    generated++;
+                    continue;
+                }
 
                 auto t0 = std::chrono::high_resolution_clock::now();
                 int inject_pos = pp_engine.kv[0].cur_seq_len;
@@ -199,6 +223,10 @@ int main(int argc, char** argv) {
                 auto draft = drafter.draft_block(pp_engine.h_hidden_snap.data(), anchor_embd.data(),
                                                  mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, 3);
                 int n_acc = pp_engine.forward_speculative(cur_tok, draft, accepted);
+
+                // EMA-трекинг эффективности драфтера (n_acc >= 1 всегда: верифицированный токен)
+                acc_ema = 0.85f * acc_ema + 0.15f * static_cast<float>(n_acc);
+                if (acc_ema < 1.55f) fallback_rem = 16;
 
                 for (int a = 0; a < n_acc - 1; ++a) {
                     const __half* snap_a = pp_engine.h_hidden_snap.data()
@@ -573,6 +601,11 @@ int main(int argc, char** argv) {
                 };
                 std::vector<int> accepted;
                 int cur_tok = next_tok;
+                // Адаптивная спекуляция: EMA числа принятых токенов на шаг. При низкой
+                // предсказуемости текста (acc_ema < 1.55) переключаемся на 16 шагов
+                // чистого bs=1 без драфтера — не тратим время на batch=4 верификацию.
+                float acc_ema = 2.5f;
+                int fallback_rem = 0;
 
                 while (gen < max_toks) {
                     if (static_cast<uint32_t>(cur_tok) == vocab.eos_id || cur_tok == 200008) break;
@@ -607,11 +640,30 @@ int main(int argc, char** argv) {
                     gen++;
                     if (gen >= max_toks) break;
 
+                    if (fallback_rem > 0) {
+                        // bs=1 шаг без драфтера (единый Q8 KV-кэш, C1-путь forward_token)
+                        int tok_pos = engine.kv[0].cur_seq_len;
+                        engine.capture_hidden = true;
+                        int next_t = engine.forward_token(cur_tok);
+                        engine.capture_hidden = false;
+                        // Синхронизируем KV драфтера: инжект скрытого состояния обработанного
+                        // токена на его позицию (иначе у драфтера дыра в KV после серии bs=1).
+                        srv_drafter.encode_inject_dev(engine.d_hidden_snap[0], tok_pos);
+                        fallback_rem--;
+                        if (fallback_rem == 0) acc_ema = 2.0f;  // чистый рестарт статистики драфтера
+                        cur_tok = next_t;
+                        continue;
+                    }
+
                     int inject_pos = engine.kv[0].cur_seq_len;
                     const __half* anchor_dev = engine.get_raw_token_embd_dev0_ptr(cur_tok);
                     auto draft = srv_drafter.draft_block(engine.d_hidden_snap[0], anchor_dev,
                                                          srv_mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, 3);
                     int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
+
+                    // EMA-трекинг эффективности драфтера (n_acc >= 1 всегда: верифицированный токен)
+                    acc_ema = 0.85f * acc_ema + 0.15f * static_cast<float>(n_acc);
+                    if (acc_ema < 1.55f) fallback_rem = 16;
 
                     // Батчевый encode+inject всех принятых draft-токенов на GPU (без CPU-синхронизаций)
                     if (n_acc > 1) {
@@ -827,10 +879,34 @@ int main(int argc, char** argv) {
         std::vector<__half> anchor_embd;
         std::vector<int> accepted;
         int cur_tok = next_tok;
+        // Адаптивная спекуляция: EMA числа принятых токенов на шаг. При низкой
+        // предсказуемости текста (acc_ema < 1.55) переключаемся на 16 шагов
+        // чистого bs=1 без драфтера — не тратим время на batch=4 верификацию.
+        float acc_ema = 2.5f;
+        int fallback_rem = 0;
 
         while (generated < gen_tokens) {
             printf("%s", vocab.decode_token(cur_tok).c_str());
             if (static_cast<uint32_t>(cur_tok) == vocab.eos_id || cur_tok == 200008) break;
+
+            if (fallback_rem > 0) {
+                // bs=1 шаг без драфтера (единый Q8 KV-кэш, C1-путь forward_token)
+                auto t0 = std::chrono::high_resolution_clock::now();
+                int tok_pos = engine.kv[0].cur_seq_len;
+                engine.capture_hidden = true;
+                int next_t = engine.forward_token(cur_tok);
+                engine.capture_hidden = false;
+                // Синхронизируем KV драфтера: инжект скрытого состояния обработанного
+                // токена на его позицию (иначе у драфтера дыра в KV после серии bs=1).
+                drafter.encode_inject_dev(engine.d_hidden_snap[0], tok_pos);
+                auto t1 = std::chrono::high_resolution_clock::now();
+                decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                fallback_rem--;
+                if (fallback_rem == 0) acc_ema = 2.0f;  // чистый рестарт статистики драфтера
+                cur_tok = next_t;
+                generated++;
+                continue;
+            }
 
             auto t0 = std::chrono::high_resolution_clock::now();
             int inject_pos = engine.kv[0].cur_seq_len;
@@ -839,6 +915,10 @@ int main(int argc, char** argv) {
             auto draft = drafter.draft_block(engine.d_hidden_snap[0], anchor_dev,
                                              mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, 3);
             int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
+
+            // EMA-трекинг эффективности драфтера (n_acc >= 1 всегда: верифицированный токен)
+            acc_ema = 0.85f * acc_ema + 0.15f * static_cast<float>(n_acc);
+            if (acc_ema < 1.55f) fallback_rem = 16;
 
             // Батчевый encode+inject всех принятых draft-токенов на GPU (без CPU-синхронизаций)
             if (n_acc > 1) {
