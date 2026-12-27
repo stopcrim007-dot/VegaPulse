@@ -496,7 +496,14 @@ static uint32_t read_gguf_value(std::istream& f, uint32_t type, std::vector<uint
             uint64_t count; f.read(reinterpret_cast<char*>(&count), 8);
             std::vector<uint8_t> result;
             for (uint64_t i = 0; i < count; ++i) {
-                read_gguf_value(f, elem_type, result);
+                std::vector<uint8_t> elem;
+                read_gguf_value(f, elem_type, elem);
+                // For STRING arrays, prepend length
+                if (elem_type == 8) {
+                    uint64_t len = elem.size();
+                    result.insert(result.end(), reinterpret_cast<uint8_t*>(&len), reinterpret_cast<uint8_t*>(&len) + 8);
+                }
+                result.insert(result.end(), elem.begin(), elem.end());
             }
             out = std::move(result);
             return 4 + 8 + out.size();
@@ -741,7 +748,51 @@ int main(int argc, char** argv) {
                         gguf.bos_id, gguf.eos_id, gguf.eot_id, gguf.eom_id, gguf.pad_id);
     }
 
-    std::cout << "[gguf2glim] Conversion complete (tensor data reading not yet implemented)\n";
+    // Read and convert tensors
+    std::ifstream gguf_file(input_path, std::ios::binary);
+    if (!gguf_file) {
+        std::cerr << "[gguf2glim] ERROR: cannot reopen GGUF for tensor reading\n";
+        return 1;
+    }
+
+    std::vector<GlimTensor> shard0_tensors, shard1_tensors;
+    
+    for (const auto& tensor_info : gguf.tensors) {
+        std::cout << "[gguf2glim] Processing tensor: " << tensor_info.name << "\n";
+        
+        // Read tensor data
+        gguf_file.seekg(gguf.data_offset + tensor_info.offset);
+        size_t num_elements = 1;
+        for (uint32_t d = 0; d < tensor_info.n_dims; ++d) {
+            num_elements *= tensor_info.shape[d];
+        }
+        
+        std::vector<uint8_t> raw_data(num_elements * 4);  // Assume max 4 bytes per element
+        gguf_file.read(reinterpret_cast<char*>(raw_data.data()), raw_data.size());
+        
+        // Dequantize to float32
+        std::vector<float> float_data(num_elements);
+        dequantize_row(raw_data.data(), float_data.data(), num_elements, tensor_info.ggml_type);
+        
+        // For now, just store as F32 (simplified)
+        GlimTensor gt;
+        gt.name = tensor_info.name;
+        gt.dtype = 0;  // F32
+        gt.rows = 1;
+        gt.cols = num_elements;
+        gt.data.resize(num_elements * 4);
+        std::memcpy(gt.data.data(), float_data.data(), num_elements * 4);
+        
+        shard0_tensors.push_back(gt);
+    }
+
+    gguf_file.close();
+
+    // Write .glim files
+    write_glim_file(out_dir + "/main_shard0.glim", 0, 2, 1, shard0_tensors);
+    write_glim_file(out_dir + "/main_shard1.glim", 1, 2, 1, shard1_tensors);
+
+    std::cout << "[gguf2glim] Conversion complete\n";
 
     return 0;
 }
