@@ -1,3 +1,4 @@
+#include <rocblas/rocblas.h>
 #pragma once
 
 #include <hip/hip_runtime.h>
@@ -46,6 +47,7 @@ __global__ void qk_norm_rope_kv_cache_kernel(__half*, __half*, const __half*, co
 __global__ void gated_attn_decode_f16_kernel(const __half*, const __half*, const __half*, const __half*,
     __half*, int, int, int, int);
 __global__ void apply_logit_scale_softcap_kernel(__half*, int, float, float);
+__global__ void dequant_q4_w64_to_f16_kernel(const BlockQ4W64*, __half*, int);
 
 struct PPShardWeights {
     GlimHeader header{};
@@ -81,9 +83,12 @@ public:
             layers[i].is_global = is_global_layer(gid);
             layers[i].max_slots = layers[i].is_global ? global_ctx_len : SWA_WINDOW;
             size_t elems = static_cast<size_t>(layers[i].max_slots) * NUM_KV_HEADS * HEAD_DIM;
-            GLIM_HIP_CHECK(hipMalloc(&layers[i].d_k, elems * sizeof(__half)));
-            GLIM_HIP_CHECK(hipMalloc(&layers[i].d_v, elems * sizeof(__half)));
-            total_bytes += elems * sizeof(__half) * 2;
+            size_t total_heads = static_cast<size_t>(layers[i].max_slots) * NUM_KV_HEADS;
+            size_t bk = total_heads * (HEAD_DIM + sizeof(__half2));
+            size_t bv = total_heads * HEAD_DIM;
+            GLIM_HIP_CHECK(hipMalloc(&layers[i].d_k, bk));
+            GLIM_HIP_CHECK(hipMalloc(&layers[i].d_v, bv));
+            total_bytes += bk + bv;
         }
         printf("[pp_kv] GPU%d layers %d..%d allocated %.2f MB (2 KV heads)\n",
                gpu_id, first, first + n - 1, total_bytes / (1024.0 * 1024.0));
@@ -108,7 +113,7 @@ public:
 
 class PPEngine {
 public:
-    static constexpr int MAX_BATCH = 16;
+    static constexpr int MAX_BATCH = 256;
     static constexpr int NUM_TARGET_LAYERS = 5;
     static constexpr int TARGET_LAYERS[NUM_TARGET_LAYERS] = {2, 14, 26, 38, 50};
 
@@ -116,6 +121,8 @@ public:
     PPKVCache kv[2];
     __half* d_up_mlp[2] = {nullptr, nullptr};
     hipStream_t streams[2]{};
+    rocblas_handle blas_handles[2]{};
+    __half* d_w_f16[2]{};
 
     // Batch buffers per GPU: [batch, rows]
     __half *d_x[2]{}, *d_h[2]{}, *d_q[2]{}, *d_k[2]{}, *d_v[2]{}, *d_gate[2]{};
@@ -190,6 +197,9 @@ public:
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));
             GLIM_HIP_CHECK(hipStreamCreate(&streams[d]));
+            rocblas_create_handle(&blas_handles[d]);
+            rocblas_set_stream(blas_handles[d], streams[d]);
+            GLIM_HIP_CHECK(hipMalloc(&d_w_f16[d], static_cast<size_t>(INTERMEDIATE_SIZE) * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_x[d], static_cast<size_t>(MAX_BATCH) * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_h[d], static_cast<size_t>(MAX_BATCH) * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_q[d], static_cast<size_t>(MAX_BATCH) * 4096 * sizeof(__half)));
@@ -229,6 +239,49 @@ public:
         for (int k = 0; k < HIDDEN_SIZE; ++k) emb[k] = __float2half(__half2float(emb[k]) * inv);
     }
 
+    inline void gemm_prefill_rocblas(int gpu, const BlockQ4W64* w, const __half* x_f16, __half* y_f16, int rows, int cols, int batch_size) {
+        int total_blocks = (rows * cols) >> 6;
+        hipLaunchKernelGGL(dequant_q4_w64_to_f16_kernel, dim3((total_blocks + 3) / 4), dim3(256), 0, streams[gpu], w, d_w_f16[gpu], total_blocks);
+        float alpha = 1.0f, beta = 0.0f;
+        rocblas_gemm_ex(blas_handles[gpu], rocblas_operation_transpose, rocblas_operation_none,
+                        rows, batch_size, cols, &alpha,
+                        d_w_f16[gpu], rocblas_datatype_f16_r, cols,
+                        x_f16, rocblas_datatype_f16_r, cols,
+                        &beta, y_f16, rocblas_datatype_f16_r, rows,
+                        y_f16, rocblas_datatype_f16_r, rows,
+                        rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
+    }
+
+    int forward_prefill_batch(const int* toks, int count, bool compute_next_tok) {
+        int base_pos = kv[0].cur_seq_len;
+        std::vector<__half> emb_batch(static_cast<size_t>(count) * HIDDEN_SIZE);
+        for (int b = 0; b < count; ++b) {
+            std::vector<__half> row;
+            get_raw_token_embd(toks[b], row);
+            norm_embd(row);
+            std::memcpy(emb_batch.data() + static_cast<size_t>(b) * HIDDEN_SIZE, row.data(), HIDDEN_SIZE * sizeof(__half));
+        }
+        GLIM_HIP_CHECK(hipSetDevice(0));
+        GLIM_HIP_CHECK(hipMemcpy(d_x[0], emb_batch.data(), emb_batch.size() * sizeof(__half), hipMemcpyHostToDevice));
+        run_layers(0, 0, 26, count, base_pos);
+        handoff(count);
+        run_layers(1, 26, 26, count, base_pos);
+        if (capture_hidden) merge_hidden_snaps(count);
+        kv[0].cur_seq_len += count;
+        kv[1].cur_seq_len += count;
+        if (!compute_next_tok) {
+            GLIM_HIP_CHECK(hipSetDevice(1));
+            GLIM_HIP_CHECK(hipStreamSynchronize(streams[1]));
+            return 0;
+        }
+        GLIM_HIP_CHECK(hipSetDevice(1));
+        GLIM_HIP_CHECK(hipMemcpyAsync(d_x[1], d_x[1] + static_cast<size_t>(count - 1) * HIDDEN_SIZE, HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice, streams[1]));
+        run_head(1);
+        GLIM_HIP_CHECK(hipStreamSynchronize(streams[1]));
+        GLIM_HIP_CHECK(hipMemcpy(h_logits_all.data(), d_logits[1], VOCAB_SIZE * sizeof(__half), hipMemcpyDeviceToHost));
+        return argmax_row(h_logits_all.data());
+    }
+
     void quantize(const __half* src, BlockQ8W64* dst, int cols, int batch, hipStream_t s) {
         hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((cols / 64 + 3) / 4, batch), dim3(256), 0, s, src, dst, cols);
     }
@@ -262,8 +315,13 @@ public:
             hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[gpu],
                                d_x[gpu], L.attn_norm, d_h[gpu], HIDDEN_SIZE, RMS_EPS);
             quantize(d_h[gpu], d_x_q8[gpu], HIDDEN_SIZE, batch_size, streams[gpu]);
-            if (batch_size >= 2 && batch_size <= 6) {
-                hipLaunchKernelGGL(fused_qkvg_2row_reg_kernel, dim3((4096 + 2 * 256 + 4096 + 7) / 8), dim3(256), 0, streams[gpu],
+            if (batch_size >= 32) {
+                gemm_prefill_rocblas(gpu, L.attn_q, d_h[gpu], d_q[gpu], 4096, HIDDEN_SIZE, batch_size);
+                gemm_prefill_rocblas(gpu, L.attn_k, d_h[gpu], d_k[gpu], 256, HIDDEN_SIZE, batch_size);
+                gemm_prefill_rocblas(gpu, L.attn_v, d_h[gpu], d_v[gpu], 256, HIDDEN_SIZE, batch_size);
+                gemm_prefill_rocblas(gpu, L.attn_gate, d_h[gpu], d_gate[gpu], 4096, HIDDEN_SIZE, batch_size);
+            } else if (batch_size >= 2 && batch_size <= 6) {
+                hipLaunchKernelGGL(fused_qkvg_2row_reg_kernel, dim3((4096 + 2 * 256 + 4096 + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[gpu],
                                    L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8[gpu],
                                    d_q[gpu], d_k[gpu], d_v[gpu], d_gate[gpu],
                                    4096, 256, 4096, HIDDEN_SIZE, batch_size);
@@ -277,13 +335,15 @@ public:
             hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(NUM_HEADS + NUM_KV_HEADS, batch_size), dim3(64), 0, streams[gpu],
                                d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, K.layers[li].d_k, K.layers[li].d_v,
                                NUM_HEADS, NUM_KV_HEADS, base_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS);
-            hipLaunchKernelGGL(gated_attn_batch_f16_kernel, dim3(NUM_HEADS, batch_size), dim3(64), 0, streams[gpu],
+            hipLaunchKernelGGL(gated_attn_batch_f16_kernel, dim3(NUM_HEADS, batch_size), dim3(512), 0, streams[gpu],
                                d_q[gpu], K.layers[li].d_k, K.layers[li].d_v, d_gate[gpu], d_attn_act[gpu],
                                NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots);
 
             quantize(d_attn_act[gpu], d_attn_q8[gpu], 4096, batch_size, streams[gpu]);
-            if (batch_size >= 2 && batch_size <= 6) {
-                hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8), dim3(256), 0, streams[gpu],
+            if (batch_size >= 32) {
+                gemm_prefill_rocblas(gpu, L.attn_out, d_attn_act[gpu], d_branch[gpu], HIDDEN_SIZE, 4096, batch_size);
+            } else if (batch_size >= 2 && batch_size <= 6) {
+                hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[gpu],
                                    L.attn_out, d_attn_q8[gpu], d_branch[gpu], HIDDEN_SIZE, 4096, batch_size);
             } else {
                 hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[gpu],
@@ -292,10 +352,15 @@ public:
             hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[gpu],
                                d_branch[gpu], L.post_attn_norm, d_x[gpu], L.ffn_norm, d_h[gpu], HIDDEN_SIZE, RMS_EPS);
             quantize(d_h[gpu], d_x_q8[gpu], HIDDEN_SIZE, batch_size, streams[gpu]);
-            if (batch_size >= 2 && batch_size <= 6) {
-                hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((INTERMEDIATE_SIZE + 7) / 8), dim3(256), 0, streams[gpu],
+            if (batch_size >= 32) {
+                gemm_prefill_rocblas(gpu, L.ffn_gate, d_h[gpu], d_fact[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
+                gemm_prefill_rocblas(gpu, L.ffn_up, d_h[gpu], d_up_mlp[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(swiglu_mul_f16_kernel, dim3((batch_size * INTERMEDIATE_SIZE + 255) / 256), dim3(256), 0, streams[gpu],
+                                   d_fact[gpu], d_up_mlp[gpu], d_fact[gpu], batch_size * INTERMEDIATE_SIZE);
+            } else if (batch_size >= 2 && batch_size <= 6) {
+                hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((INTERMEDIATE_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[gpu],
                                    L.ffn_gate, d_x_q8[gpu], d_fact[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
-                hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((INTERMEDIATE_SIZE + 7) / 8), dim3(256), 0, streams[gpu],
+                hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((INTERMEDIATE_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[gpu],
                                    L.ffn_up, d_x_q8[gpu], d_up_mlp[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
                 hipLaunchKernelGGL(swiglu_mul_f16_kernel, dim3((batch_size * INTERMEDIATE_SIZE + 255) / 256), dim3(256), 0, streams[gpu],
                                    d_fact[gpu], d_up_mlp[gpu], d_fact[gpu], batch_size * INTERMEDIATE_SIZE);
@@ -304,8 +369,10 @@ public:
                                    L.ffn_gate, L.ffn_up, d_x_q8[gpu], d_fact[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
             }
             quantize(d_fact[gpu], d_fact_q8[gpu], INTERMEDIATE_SIZE, batch_size, streams[gpu]);
-            if (batch_size >= 2 && batch_size <= 6) {
-                hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8), dim3(256), 0, streams[gpu],
+            if (batch_size >= 32) {
+                gemm_prefill_rocblas(gpu, L.ffn_down, d_fact[gpu], d_branch[gpu], HIDDEN_SIZE, INTERMEDIATE_SIZE, batch_size);
+            } else if (batch_size >= 2 && batch_size <= 6) {
+                hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[gpu],
                                    L.ffn_down, d_fact_q8[gpu], d_branch[gpu], HIDDEN_SIZE, INTERMEDIATE_SIZE, batch_size);
             } else {
                 hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[gpu],
@@ -355,7 +422,7 @@ public:
                            d_x[1], shards[1].output_norm, d_h[1], HIDDEN_SIZE, RMS_EPS);
         quantize(d_h[1], d_x_q8[1], HIDDEN_SIZE, batch_size, streams[1]);
         if (batch_size >= 2 && batch_size <= 6) {
-            hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((VOCAB_SIZE + 7) / 8), dim3(256), 0, streams[1],
+            hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((VOCAB_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[1],
                                shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, batch_size);
         } else {
             hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((VOCAB_SIZE + 3) / 4), dim3(256), 0, streams[1],
@@ -405,7 +472,7 @@ public:
         GLIM_HIP_CHECK(hipSetDevice(1));
         quantize(d_dev_on_gpu1, d_x_q8[1], HIDDEN_SIZE, count, streams[1]);
         if (count >= 2 && count <= 6) {
-            hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((VOCAB_SIZE + 7) / 8), dim3(256), 0, streams[1],
+            hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((VOCAB_SIZE + 7) / 8, (count + 3) / 4), dim3(256), 0, streams[1],
                                shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, count);
         } else {
             hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((VOCAB_SIZE + 3) / 4), dim3(256), 0, streams[1],
@@ -433,7 +500,7 @@ public:
                                        hipMemcpyHostToDevice, streams[1]));
         quantize(d_x[1], d_x_q8[1], HIDDEN_SIZE, count, streams[1]);
         if (count >= 2 && count <= 6) {
-            hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((VOCAB_SIZE + 7) / 8), dim3(256), 0, streams[1],
+            hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((VOCAB_SIZE + 7) / 8, (count + 3) / 4), dim3(256), 0, streams[1],
                                shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, count);
         } else {
             hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((VOCAB_SIZE + 3) / 4), dim3(256), 0, streams[1],

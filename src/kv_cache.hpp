@@ -37,11 +37,12 @@ public:
             layers[i].max_slots = layers[i].is_global ? max_global_ctx : SWA_WINDOW;
 
             size_t slot_elems = static_cast<size_t>(layers[i].max_slots) * kv_heads_per_shard * HEAD_DIM;
-            size_t bytes = slot_elems * sizeof(__half);
-
-            GLIM_HIP_CHECK(hipMalloc(&layers[i].d_k, bytes));
-            GLIM_HIP_CHECK(hipMalloc(&layers[i].d_v, bytes));
-            total_bytes += bytes * 2;
+            size_t total_heads = static_cast<size_t>(layers[i].max_slots) * kv_heads_per_shard;
+            size_t bytes_k = total_heads * (HEAD_DIM + sizeof(__half2));
+            size_t bytes_v = total_heads * HEAD_DIM;
+            GLIM_HIP_CHECK(hipMalloc(&layers[i].d_k, bytes_k));
+            GLIM_HIP_CHECK(hipMalloc(&layers[i].d_v, bytes_v));
+            total_bytes += bytes_k + bytes_v;
         }
         printf("[kv_cache] GPU%d allocated %.2f MB for %d layers (global_ctx=%d, swa=%d)\n",
                gpu_id, total_bytes / (1024.0 * 1024.0), n_layers, max_global_ctx, SWA_WINDOW);

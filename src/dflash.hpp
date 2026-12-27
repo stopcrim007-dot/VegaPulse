@@ -239,25 +239,25 @@ public:
         GLIM_HIP_CHECK(hipMalloc(&d_enc_out, HIDDEN_SIZE * sizeof(__half)));
         GLIM_HIP_CHECK(hipMalloc(&d_inject_k, DFLASH_KV_HEADS * HEAD_DIM * sizeof(__half)));
         GLIM_HIP_CHECK(hipMalloc(&d_inject_v, DFLASH_KV_HEADS * HEAD_DIM * sizeof(__half)));
-        GLIM_HIP_CHECK(hipMalloc(&d_block_embd, 64 * HIDDEN_SIZE * sizeof(__half)));
-        GLIM_HIP_CHECK(hipMalloc(&d_block_h, 64 * HIDDEN_SIZE * sizeof(__half)));
-        GLIM_HIP_CHECK(hipMalloc(&d_block_norm, 64 * HIDDEN_SIZE * sizeof(__half)));
+        GLIM_HIP_CHECK(hipMalloc(&d_block_embd, 256 * HIDDEN_SIZE * sizeof(__half)));
+        GLIM_HIP_CHECK(hipMalloc(&d_block_h, 256 * HIDDEN_SIZE * sizeof(__half)));
+        GLIM_HIP_CHECK(hipMalloc(&d_block_norm, 256 * HIDDEN_SIZE * sizeof(__half)));
         GLIM_HIP_CHECK(hipMalloc(&d_q, DFLASH_BLOCK_SIZE * DFLASH_HEADS * HEAD_DIM * sizeof(__half)));
-        GLIM_HIP_CHECK(hipMalloc(&d_k, 64 * DFLASH_KV_HEADS * HEAD_DIM * sizeof(__half)));
-        GLIM_HIP_CHECK(hipMalloc(&d_v, 64 * DFLASH_KV_HEADS * HEAD_DIM * sizeof(__half)));
+        GLIM_HIP_CHECK(hipMalloc(&d_k, 256 * DFLASH_KV_HEADS * HEAD_DIM * sizeof(__half)));
+        GLIM_HIP_CHECK(hipMalloc(&d_v, 256 * DFLASH_KV_HEADS * HEAD_DIM * sizeof(__half)));
         GLIM_HIP_CHECK(hipMalloc(&d_attn_out, DFLASH_BLOCK_SIZE * DFLASH_HEADS * HEAD_DIM * sizeof(__half)));
         GLIM_HIP_CHECK(hipMalloc(&d_ffn_gate, DFLASH_BLOCK_SIZE * INTERMEDIATE_SIZE * sizeof(__half)));
         GLIM_HIP_CHECK(hipMalloc(&d_ffn_up, DFLASH_BLOCK_SIZE * INTERMEDIATE_SIZE * sizeof(__half)));
         GLIM_HIP_CHECK(hipMalloc(&d_ffn_act, DFLASH_BLOCK_SIZE * INTERMEDIATE_SIZE * sizeof(__half)));
         GLIM_HIP_CHECK(hipMalloc(&d_ffn_up_buf, DFLASH_BLOCK_SIZE * INTERMEDIATE_SIZE * sizeof(__half)));
-        GLIM_HIP_CHECK(hipMalloc(&d_q8_buf, 64 * ((5 * HIDDEN_SIZE) / 64) * sizeof(BlockQ8W64)));
-        GLIM_HIP_CHECK(hipMalloc(&d_ffn_out, 64 * HIDDEN_SIZE * sizeof(__half)));
+        GLIM_HIP_CHECK(hipMalloc(&d_q8_buf, 256 * ((5 * HIDDEN_SIZE) / 64) * sizeof(BlockQ8W64)));
+        GLIM_HIP_CHECK(hipMalloc(&d_ffn_out, 256 * HIDDEN_SIZE * sizeof(__half)));
         GLIM_HIP_CHECK(hipMalloc(&d_conv_dyn, DFLASH_BLOCK_SIZE * 1664 * sizeof(__half)));
-        GLIM_HIP_CHECK(hipMalloc(&d_conv_out, 64 * HIDDEN_SIZE * sizeof(__half)));
+        GLIM_HIP_CHECK(hipMalloc(&d_conv_out, 256 * HIDDEN_SIZE * sizeof(__half)));
         GLIM_HIP_CHECK(hipMalloc(&d_gate, DFLASH_BLOCK_SIZE * DFLASH_SELECTOR_RANK * sizeof(__half)));
 
-        h_block_embd.resize(64 * HIDDEN_SIZE);
-        h_block_h.resize(64 * HIDDEN_SIZE);
+        h_block_embd.resize(256 * HIDDEN_SIZE);
+        h_block_h.resize(256 * HIDDEN_SIZE);
 
         printf("[dflash] Initialized on GPU%d (KV cache %d slots x %d heads x %d)\n",
                gpu_id, kv.max_slots, DFLASH_KV_HEADS, HEAD_DIM);
@@ -315,7 +315,7 @@ public:
 
     void encode_inject_batch_dev(const __half* d_snaps_cx5x6656, int pos_base, int count) {
         GLIM_HIP_CHECK(hipSetDevice(gpu_id));
-        if (count >= 2 && count <= 64) {
+        if (count >= 2 && count <= 256) {
             hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3(((5 * HIDDEN_SIZE) / 64 + 3) / 4, count), dim3(256), 0, stream,
                                d_snaps_cx5x6656, d_q8_buf, 5 * HIDDEN_SIZE);
             hipLaunchKernelGGL(gemm_q4_q8_2row_pf8_kernel, dim3((HIDDEN_SIZE + 7) / 8, (count + 7) / 8), dim3(256), 0, stream,
@@ -335,19 +335,16 @@ public:
                 hipLaunchKernelGGL(dflash_rope_kernel, dim3(DFLASH_KV_HEADS, count), dim3(64), 0, stream,
                                    d_k, pos_base, ROPE_THETA);
                 int write_slot = pos_base % kv.max_slots;
-                size_t slot_elems = static_cast<size_t>(DFLASH_KV_HEADS) * HEAD_DIM;
-                size_t kv_off = i * kv.layer_stride() + static_cast<size_t>(write_slot) * slot_elems;
-                // Ring-buffer fix: разбиение записи на границе max_slots —
-                // при wrap (pos_base + count > max_slots) иначе перезаписываются
-                // соседние слоты/слои кольца.
-                size_t first = static_cast<size_t>(std::min<int>(count, kv.max_slots - write_slot));
-                GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_k + kv_off, d_k, first * slot_elems * sizeof(__half), hipMemcpyDeviceToDevice, stream));
-                GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_v + kv_off, d_v, first * slot_elems * sizeof(__half), hipMemcpyDeviceToDevice, stream));
-                if (first < static_cast<size_t>(count)) {
-                    size_t rest = static_cast<size_t>(count) - first;
+                int first_part = std::min(count, kv.max_slots - write_slot);
+                int second_part = count - first_part;
+                size_t row_elems = static_cast<size_t>(DFLASH_KV_HEADS) * HEAD_DIM;
+                size_t kv_off1 = i * kv.layer_stride() + static_cast<size_t>(write_slot) * row_elems;
+                GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_k + kv_off1, d_k, first_part * row_elems * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+                GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_v + kv_off1, d_v, first_part * row_elems * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+                if (second_part > 0) {
                     size_t kv_off2 = i * kv.layer_stride();
-                    GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_k + kv_off2, d_k + first * slot_elems, rest * slot_elems * sizeof(__half), hipMemcpyDeviceToDevice, stream));
-                    GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_v + kv_off2, d_v + first * slot_elems, rest * slot_elems * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+                    GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_k + kv_off2, d_k + first_part * row_elems, second_part * row_elems * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+                    GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_v + kv_off2, d_v + first_part * row_elems, second_part * row_elems * sizeof(__half), hipMemcpyDeviceToDevice, stream));
                 }
             }
             kv.cur_len = pos_base + count;
@@ -391,7 +388,6 @@ public:
                                           hipMemcpyDeviceToDevice, stream));
         }
 
-        GLIM_HIP_CHECK(hipStreamSynchronize(stream));
         kv.cur_len = std::max(kv.cur_len, pos + 1);
     }
 
@@ -426,7 +422,7 @@ public:
 
             // 4. Q/K/V проекции (4-Row Register-Only sdot4)
             hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, active_block), dim3(256), 0, stream, d_conv_out, d_q8_buf, HIDDEN_SIZE);
-            hipLaunchKernelGGL(fused_qkvg_2row_reg_kernel, dim3((6144 + 7) / 8), dim3(256), 0, stream,
+            hipLaunchKernelGGL(fused_qkvg_2row_reg_kernel, dim3((6144 + 7) / 8, (active_block + 3) / 4), dim3(256), 0, stream,
                                L.attn_q, L.attn_k, L.attn_v, nullptr, d_q8_buf, d_q, d_k, d_v, nullptr, DFLASH_HEADS * HEAD_DIM, DFLASH_KV_HEADS * HEAD_DIM, 0, HIDDEN_SIZE, active_block);
 
             // 5-6. QK-norm + RoPE (одним 2D-вызовом на весь блок)
@@ -440,7 +436,7 @@ public:
                                d_q, d_k, d_v, kv.d_k + i * kv.layer_stride(), kv.d_v + i * kv.layer_stride(),
                                d_attn_out, cache_len, kv.max_slots, active_block);
             hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3(((DFLASH_HEADS * HEAD_DIM) / 64 + 3) / 4, active_block), dim3(256), 0, stream, d_attn_out, d_q8_buf, DFLASH_HEADS * HEAD_DIM);
-            hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8), dim3(256), 0, stream,
+            hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8, (active_block + 3) / 4), dim3(256), 0, stream,
                                L.attn_out, d_q8_buf, d_ffn_out, HIDDEN_SIZE, DFLASH_HEADS * HEAD_DIM, active_block);
             hipLaunchKernelGGL(dflash_dyn_conv_f16_kernel, dim3(active_block, (HIDDEN_SIZE + 255) / 256), dim3(256), 0, stream,
                                d_ffn_out, nullptr, L.attn_conv_base, d_conv_dyn, d_conv_out, HIDDEN_SIZE, active_block, 1, 0);
@@ -457,14 +453,14 @@ public:
 
             // 13-15. SwiGLU FFN + Dynamic conv (side=1) + Residual (4-Row Register-Only sdot4)
             hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, active_block), dim3(256), 0, stream, d_conv_out, d_q8_buf, HIDDEN_SIZE);
-            hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((INTERMEDIATE_SIZE + 7) / 8), dim3(256), 0, stream,
+            hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((INTERMEDIATE_SIZE + 7) / 8, (active_block + 3) / 4), dim3(256), 0, stream,
                                L.ffn_gate, d_q8_buf, d_ffn_act, INTERMEDIATE_SIZE, HIDDEN_SIZE, active_block);
-            hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((INTERMEDIATE_SIZE + 7) / 8), dim3(256), 0, stream,
+            hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((INTERMEDIATE_SIZE + 7) / 8, (active_block + 3) / 4), dim3(256), 0, stream,
                                L.ffn_up, d_q8_buf, d_ffn_up_buf, INTERMEDIATE_SIZE, HIDDEN_SIZE, active_block);
             hipLaunchKernelGGL(swiglu_mul_f16_kernel, dim3((active_block * INTERMEDIATE_SIZE + 255) / 256), dim3(256), 0, stream,
                                d_ffn_act, d_ffn_up_buf, d_ffn_act, active_block * INTERMEDIATE_SIZE);
             hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((INTERMEDIATE_SIZE / 64 + 3) / 4, active_block), dim3(256), 0, stream, d_ffn_act, d_q8_buf, INTERMEDIATE_SIZE);
-            hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8), dim3(256), 0, stream,
+            hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8, (active_block + 3) / 4), dim3(256), 0, stream,
                                L.ffn_down, d_q8_buf, d_ffn_out, HIDDEN_SIZE, INTERMEDIATE_SIZE, active_block);
             hipLaunchKernelGGL(dflash_dyn_conv_f16_kernel, dim3(active_block, (HIDDEN_SIZE + 255) / 256), dim3(256), 0, stream,
                                d_ffn_out, nullptr, L.ffn_conv_base, d_conv_dyn, d_conv_out, HIDDEN_SIZE, active_block, 1, 0);
@@ -476,7 +472,6 @@ public:
         hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(active_block), dim3(256), 0, stream,
                            d_block_h, output_norm, d_block_norm, HIDDEN_SIZE, RMS_EPS);
 
-        GLIM_HIP_CHECK(hipStreamSynchronize(stream));
         if (active_block > 1) GLIM_HIP_CHECK(hipMemcpy(out_16x6656 + HIDDEN_SIZE, d_block_norm + HIDDEN_SIZE, (active_block - 1) * HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToHost));
     }
 
@@ -507,7 +502,7 @@ public:
     std::vector<int> draft_block(const __half* target_feats_5x6656, const __half* anchor_embd_6656,
                                  const __half* mask_embd_6656, int pos, int anchor_id = 0,
                                  TopK16Fn topk_fn = nullptr, float p_min = 0.01f, int max_draft = 7) {
-        int active_block = std::min(DFLASH_BLOCK_SIZE, 6); // 8 по умолчанию (1 anchor + 7 draft)
+        int active_block = std::min(DFLASH_BLOCK_SIZE, max_draft); // 8 по умолчанию (1 anchor + 7 draft)
 
         // 1. Encoder + 2. Inject
         __half enc_out[6656];
@@ -515,7 +510,7 @@ public:
         inject(enc_out, pos);
 
         // 3. Build block embeddings: [anchor, MASK x (active_block - 1)]
-        h_block_embd.assign(64 * HIDDEN_SIZE, __half(0));
+        h_block_embd.assign(256 * HIDDEN_SIZE, __half(0));
         std::memcpy(h_block_embd.data(), anchor_embd_6656, HIDDEN_SIZE * sizeof(__half));
         for (int t = 1; t < active_block; ++t) {
             std::memcpy(h_block_embd.data() + t * HIDDEN_SIZE, mask_embd_6656, HIDDEN_SIZE * sizeof(__half));
@@ -553,7 +548,7 @@ public:
         }
 
         // 6. GPU Top-16 по первым 8 позициям (1 проход 8-way GEMM при полном окне 16 в драфтере)
-        int eval_block = std::min(active_block, 4);
+        int eval_block = std::min(active_block, 6);
         constexpr int TOP_K = DFLASH_SELECTOR_TOP_K; // 16
         std::vector<std::vector<int>> cand_ids(active_block, std::vector<int>(TOP_K, 0));
         std::vector<std::vector<float>> cand_unary(active_block, std::vector<float>(TOP_K, -1e30f));

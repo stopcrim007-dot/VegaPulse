@@ -143,14 +143,26 @@ int main(int argc, char** argv) {
 
         int next_tok = static_cast<int>(vocab.bos_id);
         __half enc_out[glimmer::HIDDEN_SIZE];
-        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+        auto t_pf0 = std::chrono::high_resolution_clock::now();
+        constexpr size_t PP_PF_CHUNK = 256;
+        for (size_t i = 0; i < prompt_ids.size(); i += PP_PF_CHUNK) {
+            size_t cnt = std::min(PP_PF_CHUNK, prompt_ids.size() - i);
+            bool is_last = (i + cnt == prompt_ids.size());
             pp_engine.capture_hidden = use_spec;
-            next_tok = pp_engine.forward_token(prompt_ids[i]);
+            next_tok = pp_engine.forward_prefill_batch(prompt_ids.data() + i, static_cast<int>(cnt), is_last);
             if (use_spec) {
-                drafter.encode(pp_engine.h_hidden_snap.data(), enc_out);
-                drafter.inject(enc_out, static_cast<int>(i));
+                for (size_t b = 0; b < cnt; ++b) {
+                    const __half* snap_b = pp_engine.h_hidden_snap.data() + b * 5 * glimmer::HIDDEN_SIZE;
+                    drafter.encode(snap_b, enc_out);
+                    drafter.inject(enc_out, static_cast<int>(i + b));
+                }
+                if (is_last && cnt > 1) {
+                    std::memcpy(pp_engine.h_hidden_snap.data(), pp_engine.h_hidden_snap.data() + (cnt - 1) * 5 * glimmer::HIDDEN_SIZE, 5 * glimmer::HIDDEN_SIZE * sizeof(__half));
+                }
             }
         }
+        double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t_pf0).count();
+        printf("[perf] Prefill %zu tokens in %.2f ms -> %.2f tok/s\n", prompt_ids.size(), pf_ms, (prompt_ids.size() * 1000.0) / pf_ms);
         pp_engine.capture_hidden = false;
 
         printf("\n=== Generating %d tokens (PP=2, 52 layers, %s) ===\n",
@@ -436,7 +448,7 @@ int main(int argc, char** argv) {
         engine.capture_hidden = use_spec;
         next_tok = engine.forward_prefill_chunk(prompt_ids.data() + i, static_cast<int>(cnt), is_last);
         if (use_spec) {
-            drafter.encode_inject_batch_dev(engine.d_hidden_snap[0], static_cast<int>(i), static_cast<int>(cnt));
+            for (size_t off = 0; off < cnt; off += 16) { size_t sub = std::min<size_t>(16, cnt - off); drafter.encode_inject_batch_dev(engine.d_hidden_snap[0] + off * 5 * glimmer::HIDDEN_SIZE, static_cast<int>(i + off), static_cast<int>(sub)); }
         }
     }
     engine.capture_hidden = false;

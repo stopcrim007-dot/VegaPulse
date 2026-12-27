@@ -25,41 +25,46 @@ __global__ void dflash_noncausal_attn_f16_kernel(
     if (q_head >= DFLASH_HEADS || b_pos >= block_size) return;
     int kv_head = q_head / (DFLASH_HEADS / DFLASH_KV_HEADS);
 
-    size_t q_off = (static_cast<size_t>(b_pos) * DFLASH_HEADS + q_head) * 128;
-    float q0 = __half2float(q[q_off + lane]), q1 = __half2float(q[q_off + lane + 64]), scale = rsqrtf(128.0f);
-    float max_score = -1e30f, sum_exp = 0.0f, acc0 = 0.0f, acc1 = 0.0f;
+    size_t q_off2 = (static_cast<size_t>(b_pos) * DFLASH_HEADS + q_head) * 64;
+    float2 qf = __half22float2(reinterpret_cast<const __half2*>(q)[q_off2 + lane]);
+    float scale = rsqrtf(128.0f), max_score = -1e30f, sum_exp = 0.0f, acc0 = 0.0f, acc1 = 0.0f;
 
-    // Ring-buffer fix: ограничиваем диапазон внимания последними max_slots слотами —
-    // при cache_len > max_slots чтение t % max_slots иначе перечитывает кольцо
-    // (кратнократно) и захватывает перезаписанные соседними слоями позиции.
+    const __half2* kc2 = reinterpret_cast<const __half2*>(k_cache);
+    const __half2* vc2 = reinterpret_cast<const __half2*>(v_cache);
     int t_start = (cache_len > max_slots) ? (cache_len - max_slots) : 0;
+
     for (int t = t_start; t < cache_len; ++t) {
-        size_t kv_off = (static_cast<size_t>(t % max_slots) * DFLASH_KV_HEADS + kv_head) * 128;
-        float dot = (q0 * __half2float(k_cache[kv_off + lane]) + q1 * __half2float(k_cache[kv_off + lane + 64])) * scale;
+        size_t kv_off2 = (static_cast<size_t>(t % max_slots) * DFLASH_KV_HEADS + kv_head) * 64;
+        float2 kf = __half22float2(kc2[kv_off2 + lane]);
+        float dot = (qf.x * kf.x + qf.y * kf.y) * scale;
         for (int offset = 32; offset > 0; offset >>= 1) dot += __shfl_down(dot, offset, 64);
         float score = __shfl(dot, 0, 64);
         float new_max = fmaxf(max_score, score), exp_diff = expf(max_score - new_max), p = expf(score - new_max);
+        float2 vf = __half22float2(vc2[kv_off2 + lane]);
         sum_exp = sum_exp * exp_diff + p;
-        acc0 = acc0 * exp_diff + p * __half2float(v_cache[kv_off + lane]);
-        acc1 = acc1 * exp_diff + p * __half2float(v_cache[kv_off + lane + 64]);
+        acc0 = acc0 * exp_diff + p * vf.x;
+        acc1 = acc1 * exp_diff + p * vf.y;
         max_score = new_max;
     }
 
+    const __half2* kb2 = reinterpret_cast<const __half2*>(k_blk);
+    const __half2* vb2 = reinterpret_cast<const __half2*>(v_blk);
     for (int j = 0; j < block_size; ++j) {
-        size_t kv_off = (static_cast<size_t>(j) * DFLASH_KV_HEADS + kv_head) * 128;
-        float dot = (q0 * __half2float(k_blk[kv_off + lane]) + q1 * __half2float(k_blk[kv_off + lane + 64])) * scale;
+        size_t kv_off2 = (static_cast<size_t>(j) * DFLASH_KV_HEADS + kv_head) * 64;
+        float2 kf = __half22float2(kb2[kv_off2 + lane]);
+        float dot = (qf.x * kf.x + qf.y * kf.y) * scale;
         for (int offset = 32; offset > 0; offset >>= 1) dot += __shfl_down(dot, offset, 64);
         float score = __shfl(dot, 0, 64);
         float new_max = fmaxf(max_score, score), exp_diff = expf(max_score - new_max), p = expf(score - new_max);
+        float2 vf = __half22float2(vb2[kv_off2 + lane]);
         sum_exp = sum_exp * exp_diff + p;
-        acc0 = acc0 * exp_diff + p * __half2float(v_blk[kv_off + lane]);
-        acc1 = acc1 * exp_diff + p * __half2float(v_blk[kv_off + lane + 64]);
+        acc0 = acc0 * exp_diff + p * vf.x;
+        acc1 = acc1 * exp_diff + p * vf.y;
         max_score = new_max;
     }
 
     float inv_sum = 1.0f / sum_exp;
-    out[q_off + lane] = __float2half(acc0 * inv_sum);
-    out[q_off + lane + 64] = __float2half(acc1 * inv_sum);
+    reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn(acc0 * inv_sum, acc1 * inv_sum);
 }
 
 __global__ void dflash_selector_vocab_logits_kernel(

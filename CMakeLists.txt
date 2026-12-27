@@ -16,3 +16,7 @@ target_include_directories(test_dflash PRIVATE src)
 
 add_executable(vegapulse-cli src/main.cpp src/kernels_wave64.hip src/kernels_dflash.hip)
 target_include_directories(vegapulse-cli PRIVATE src)
+
+target_include_directories(vegapulse-cli PRIVATE /opt/rocm/include)
+target_link_directories(vegapulse-cli PRIVATE /opt/rocm/lib)
+target_link_libraries(vegapulse-cli PRIVATE rocblas)

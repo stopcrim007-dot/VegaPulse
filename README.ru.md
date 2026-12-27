@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v1.1.0](https://img.shields.io/badge/Release-v1.1.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.1.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 53.28 tok/s](https://img.shields.io/badge/Decode-53.28_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v1.2.0](https://img.shields.io/badge/Release-v1.2.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.2.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 53.60 tok/s](https://img.shields.io/badge/Decode-53.60_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -18,10 +18,11 @@
 * **Регистровый 2-Row High-Occupancy `sdot4` GEMM без `LDS` (`257.7 ГБ/с`):** полный отказ от разделяемой памяти (`LDS`) и барьеров `__syncthreads()` за счёт удержания 2 строк весов × 4 активаций в VGPR-регистрах волны `wave64` (`__builtin_amdgcn_sdot4`).
 * **Раздельная диспетчеризация ядер для Decode и Prefill (`dec4` и `pf8`):**
   * **Decode (`batch <= 4`):** компактное 8-регистровое ядро `2-Row sdot4` максимизирует occupancy волн на SIMD (`22.13 мс/ток`).
-  * **Пакетный Prefill (`chunk = 64`):** 2D-грид `sdot4` с локальным поиском эмбеддингов прямо в VRAM (`embed_lookup_rmsnorm_kernel`) выходит на **`138.96 tok/s`** (в **4.0 раза** быстрее по-токенного префилла).
+  * **Пакетный Prefill (`chunk = 256`):** 2D-грид `sdot4` с локальным поиском эмбеддингов прямо в VRAM (`embed_lookup_rmsnorm_kernel`) выходит на **`145.67 tok/s`** (в **4.2 раза** быстрее по-токенного префилла).
+* **Векторизованный Top-1 Argmax верификатора на `__half2`:** пропускает проход `scale·tanh` softcap (монотонен — argmax не меняется) и сортировку Top-16 на верификаторе LM Head, убирает остаточную PCIe-копию 400 KB `h_hidden_snap` — пик **`53.60 tok/s`** (`18.66 мс/ток`).
 * **Асимметричное окно спекуляции DFlash-2 (`6 -> 4`):** 5-слойный двунаправленный драфтер `DFlash-2` работает на окне `active_block = 6` (`avg 2.46 tok/step`), тогда как 52-слойный верификатор и `LM Head` проверяют только `3` черновых токена (`batch = 4`). Zero-PCIe конвейер удерживает `target_feats`, `anchor_embd` и `block_norm` в HBM2 `GPU0`.
 * **Кастомный PCIe `AllReduce` для десктопных чипсетов (`comm_b760.hpp`):** обходит отсутствие аппаратного P2P (`can_peer == 0`) на чипсетах B760 через pinned host-буферы и размерность блока `wave64` (`64` потока под все `64` CU карты).
-* **Гибридный KV-кэш (`Global + SWA`):** чередующиеся слои Global Attention (`32K` контекст) и Sliding Window Attention (`2048` слотов) с мгновенным откатом (`rollback`).
+* **Гибридный аппаратно-квантованный KV-кэш (`Global + SWA`, `Q8_0`):** чередующиеся слои Global Attention (`128K` контекст) и Sliding Window Attention (`2048` слотов) с мгновенным откатом (`rollback`); int8 + `half2`-scale на голову (`char2` I/O) срезают VRAM KV-кэша до **`442.3 MB` на GPU @ 128K** (против `871 MB` FP16) и вдвое уменьшают трафик чтения HBM2 на длинном контексте.
 
 ---
 
@@ -29,9 +30,9 @@
 
 | Режим / Нагрузка | Базовая версия (`v0.1`) | Текущий релиз | Ускорение / Примечание |
 | :--- | :---: | :---: | :--- |
-| **Генерация (`TP=2` + DFlash-2 `--spec`, пик ctx=17)** | `19.25 tok/s` | **`53.28 tok/s`** (`18.77 мс/ток`) | **+176.8%** (**+40.6%** быстрее ванильного `llama.cpp` @ `37.9 tok/s`; `45.01` @ 4K, `33.78` @ 16K) |
+| **Генерация (`TP=2` + DFlash-2 `--spec`, пик ctx=17)** | `19.25 tok/s` | **`53.60 tok/s`** (`18.66 мс/ток`) | **+178.4%** (**+41.4%** быстрее ванильного `llama.cpp` @ `37.9 tok/s`; `45.01` @ 4K, `34.36` @ 16K с Q8_0 KV) |
 | **Чтение промпта (`Prefill`, `TP=2`, 1024 tok)** | `~35.00 tok/s` | **`145.67 tok/s`** (`7.03 сек`) | **+316.2%** (**4.2×** быстрее за счёт `PF_CHUNK=256` + VRAM lookup) |
-| **Генерация (`PP=2` + DFlash-2 `--pp --spec`, 128 tok)** | `8.04 tok/s` | **`33.93 tok/s`** | **+322.0%** (**4.2×** быстрее в Pipeline Parallel; `36.19` @ 4K) |
+| **Генерация (`PP=2` + DFlash-2 `--pp --spec`, 128 tok)** | `8.04 tok/s` | **`36.76 tok/s`** | **+357.2%** (**4.6×** быстрее в Pipeline Parallel; PP Prefill `122.07 tok/s` @ 1K) |
 
 ---
 
@@ -43,7 +44,7 @@ podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=uncon
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
   bash -c "mkdir -p /work/build && cd /work/build && cmake .. && make -j\$(nproc) vegapulse-cli"
 
-# Запуск TP=2 + DFlash-2 Speculative Decode (53.28 tok/s пик)
+# Запуск TP=2 + DFlash-2 Speculative Decode (53.60 tok/s пик)
 podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
   /work/build/vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
@@ -66,7 +67,7 @@ podman run -d --name vegapulse-srv --device=/dev/kfd --device=/dev/dri --securit
 
 Проект входит в единый стек инструментов для локального инференса LLM, телеметрии оборудования и отказоустойчивой инфраструктуры от [@stopcrim007-dot](https://github.com/stopcrim007-dot):
 
-- **[VegaPulse](https://github.com/stopcrim007-dot/VegaPulse)** — кастомный C++20/HIP движок инференса для двух AMD `gfx906` (`TP=2`, `PP=2`, DFlash-2 на `45.19 tok/s`).
+- **[VegaPulse](https://github.com/stopcrim007-dot/VegaPulse)** — кастомный C++20/HIP движок инференса для двух AMD `gfx906` (`TP=2`, `PP=2`, DFlash-2 на `53.60 tok/s`).
 - **[strata-qwen4-gfx906-ubuntu26-guide](https://github.com/stopcrim007-dot/strata-qwen4-gfx906-ubuntu26-guide)** — официальный гайд в документации Strata Manager (PR #279) и бенчмарки `Qwen4-35B-A3B` на двух MI50 (контекст `131K–1M`).
 - **[strata-gfx906-ubuntu26-guide](https://github.com/stopcrim007-dot/strata-gfx906-ubuntu26-guide)** — базовое руководство по запуску `Qwen3.8-Flash-Next` (`IQ3_XXS`, DFlash2) на `gfx906` и Ubuntu 26.04.
 - **[pulsedash](https://github.com/stopcrim007-dot/pulsedash)** — операционный дашборд телеметрии (`TTFT`, загрузка HBM2, логи агентов) для локальных LLM-узлов.

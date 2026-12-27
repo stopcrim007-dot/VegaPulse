@@ -1,14 +1,20 @@
 # glimmer-gfx906
 
-> **Текущий статус: VegaPulse v1.1.0** (27.12.2026). Ключевые замеры: Decode **53.28 tok/s** (пик, ctx=17), 45.01 tok/s @ 4K, Prefill **145.67 tok/s**, PP=2 **33.93–36.19 tok/s**. Полный журнал экспериментов v0.1 → v1.1.0 — в разделе «Журнал экспериментов» ниже; оперативный статус — [`STATUS-2026-12-27.md`](STATUS-2026-12-27.md).
+> **Текущий статус: VegaPulse v1.2.0** (27.12.2026). Ключевые замеры: Decode **53.60 tok/s** (пик, ctx=17), 45.01 tok/s @ 4K, 34.36 tok/s @ 16K (Q8_0 KV), Prefill **145.67 tok/s** (TP=2) / **122.07 tok/s** (PP=2 @ 1K), PP=2 Decode **36.76 tok/s**, KV-кэш **442.30 MB на GPU @ 128K** (Q8_0). Полный журнал экспериментов v0.1 → v1.2.0 — в разделе «Журнал экспериментов» ниже; оперативный статус — [`STATUS-2026-12-27.md`](STATUS-2026-12-27.md).
 
-Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch for **dual AMD Radeon Instinct MI50 32GB (`gfx906`, `wave64`)** on consumer motherboards (B760 `PCIe x16 + x4` without hardware P2P). Zero external ML runtime dependencies (`no llama.cpp, no PyTorch, no rocBLAS`).
+Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch for **dual AMD Radeon Instinct MI50 32GB (`gfx906`, `wave64`)** on consumer motherboards (B760 `PCIe x16 + x4` without hardware P2P). Путь `TP=2` полностью самодостаточен (no llama.cpp, no PyTorch, no rocBLAS — чистый HIP C++20 с аппаратными `sdot4`-интринсиками); единственная внешняя библиотека — rocBLAS, используемый исключительно для пакетного префилла `PP=2` (batch ≥ 32) FP16-GEMM поверх предварительно деквантованных весов (с v1.2.0).
+
+## 🎯 Стратегическая цель
+
+Превзойти пропатченный llama.cpp-rocm7 (**llama-muse** с DFlash-2 и `--flash-attn on`) на стенде 2× AMD Radeon Pro VII (`gfx906`, 32 GB HBM2, чипсет B760 без XGMI/P2P, модель Muse Glimmer 1.5 30B + DFlash-2) по скорости **Decode и Prefill на всей шкале контекста (1K → 128K)**.
 
 ## Key Engineering Highlights
 - **Custom `Q4_W64` Wave64 Kernels (`src/kernels_wave64.hip`):**
   - Interleaved 64-element block layout eliminating LDS bank conflicts and VGPR spilling on Vega 20 (`gfx906`).
   - **Fused `QKVGate` (`4352` rows)** and **Fused `Gate + Up + SwiGLU`** kernels cutting per-layer Q4 launches in half and avoiding redundant HBM2 reads.
   - Up to **8-way register-unrolled batch GEMM (`acc[0..7]`)** and **2D-batched QK-Norm / RoPE / Gated Attention**.
+- **Vectorized `__half2` Top-1 Argmax Verifier (`verifier_top1_stage1_kernel` + `stage2`, с v1.2.0):** отказ от прохода `apply_logit_scale_softcap_kernel` (scale·tanh монотонен — argmax не меняется) и от 16-элементной сортировки Top-16 на верификаторе; убрана остаточная PCIe-копия 400 KB `h_hidden_snap` — пик **53.60 tok/s** (18.66 ms/tok).
+- **Hardware Q8_0 KV-Cache (`src/kv_cache.hpp`, с v1.2.0):** int8 + `half2`-scale на голову, чтение/запись через `char2` (260 B/head-slot против 512 B у FP16): **442.30 MB на GPU @ 128K** вместо 870+ MB и вдвое меньший трафик чтения HBM2 на длинном контексте.
 - **Zero-Copy Host-Mapped `TP=2` AllReduce (`src/comm_b760.hpp`):**
   - Automatically detects PCIe P2P (`hipDeviceCanAccessPeer`); falls back to lock-free pinned host-mapped memory (`hipHostMallocMapped`) with `hipEventRecord` / `hipStreamWaitEvent` across asymmetric `x16 + x4` slots.
 - **Speculative Decoding (`DFlash-2`, `src/dflash.hpp`, `src/kernels_dflash.hip`):**
@@ -20,11 +26,11 @@ Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch f
 - **Pipeline Parallelism (`PP=2`, `src/pp_engine.hpp`, `tools/repack_tp_to_pp.py`):**
   - Repacks the `TP=2` shards into `PP=2` (GPU0 = `token_embd` + layers `0..25`, GPU1 = layers `26..51` + head) by byte-exact concat — **no requantization, zero precision loss**.
   - Exactly **one** inter-GPU handoff per forward pass (`d_x [batch, 6656]` through a pinned host buffer) instead of 104 PCIe AllReduce barriers.
-  - All projections use the hardware `sdot4` (`v_dot4_i32_i8`) `Q4_W64 × Q8_W64` batch GEMM.
+  - Decode и верификация (batch ≤ 6) — аппаратный `sdot4` (`v_dot4_i32_i8`) `Q4_W64 × Q8_W64` batch GEMM; пакетный префилл (batch ≥ 32, с v1.2.0) — rocBLAS FP16 GEMM поверх деквантованной раскладки весов (`dequant_q4_w64_to_f16_kernel` → `d_w_f16`).
 
 ## Benchmarks (`Muse-Glimmer-1.5-30B` Dense 30B, 52 Layers, `2x MI50 16GB`)
 
-> **Исторический срез (этап v0.x, до v1.1.0).** Актуальные показатели v1.1.0 — в «Журнале экспериментов, проверенных гипотез и замеров» ниже и в README.
+> **Исторический срез (этап v0.x, до v1.0.0).** Актуальные показатели v1.2.0 — в «Журнале экспериментов, проверенных гипотез и замеров» ниже и в README.
 
 | Mode | Precision / Layout | Speed | Latency | Avg Accepted |
 | :--- | :--- | :---: | :---: | :---: |
@@ -36,12 +42,12 @@ Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch f
 
 > **Summary:** `TP=2` (`27.19 tok/s` on `bs=1`, `26.62 tok/s` on `--spec`) outperforms `PP=2` because both MI50 cards read HBM2 concurrently, whereas full `block_size=16` verification increases acceptance to `2.98 tok/step` at the cost of 4x larger verification batch latency.
 
-## Журнал экспериментов, проверенных гипотез и замеров (v0.1 → v1.1.0)
+## 📜 Журнал экспериментов, проверенных гипотез и замеров (v0.1 → v1.2.0)
 
 > **Стенд:** 2× AMD Radeon Pro VII (`gfx906`, 32 GB HBM2), материнская плата B760, PCIe без XGMI/P2P.
 > **Модель:** Muse Glimmer 1.5 30B (52 слоя) + DFlash-2. Все замеры — на реальном железе, воспроизводимы CLI-флагами из README.
 
-### Базовая линия (v0.1)
+### v0.1 — базовая линия
 
 | Режим | Замер |
 | :--- | :---: |
@@ -49,38 +55,53 @@ Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch f
 | TP=2 Prefill (по-токенный) | ~35.00 tok/s |
 | PP=2 + DFlash-2 (`--pp --spec`) | **8.04 tok/s** |
 
-### Успешные инженерные решения (подтверждены замерами, вошли в кодовую базу)
+### v1.0.0 — Register-Only sdot4 + Zero-PCIe pipeline → 45.19 tok/s
 
 1. **Zero-LDS Register-Only `sdot4` GEMM** (`__builtin_amdgcn_sdot4`, `src/kernels_wave64.hip`; коммиты `c99fa5e` → `ee2a0ea` → `c62309b`): отказ от LDS-тайлинга и `__syncthreads()` поднял пропускную способность LM Head `[101024 × 6656]` с 122.3 GB/s (LDS 32×8) и 2.598 ms (rocBLAS FP16) до **257.7 GB/s** (0.396–1.386 ms).
-2. **Баланс регистров 2-Row High-Occupancy `sdot4` (8 VGPR) + 2D-грид `blockIdx.y * 4`** (коммиты `1046080`, `b0991e8`): раздельная диспетчеризация dec4 (8 float-аккумуляторов) и pf8 дала рост 35.80 → 37.88 → **43.16 tok/s**; 2D-грид по batch снял ограничение на размер батча верификации без spilling VGPR.
-3. **Fused SwiGLU + Quantize Q8** (`fused_swiglu_quantize_q8_kernel`): вычисление `(gate * sigmoid(gate)) * up` + квантование в BlockQ8W64 за один проход без промежуточного FP16-буфера — экономия **~540 МБ** трафика HBM2 на шаг.
-4. **Zero-PCIe VRAM Pipeline для DFlash-2 + локальный VRAM lookup** (`embed_lookup_rmsnorm_kernel`; коммит `e0c571e`): перенос `target_feats`, `anchor_embd` и `block_norm` на прямые D2D-копии в HBM2 GPU0 и поиск эмбеддингов в VRAM подняли скорость с 43.16 до **45.19 tok/s**.
-5. **Custom PCIe AllReduce** (`src/comm_b760.hpp`; коммит `6fd567f`) под wave64: размер блока 64 потока загрузил все 64 CU чипа вместо четверти.
-6. **8-волновой векторизованный `__half2` Flash-Decoding** (`gated_attn_batch_f16_kernel`, 512 потоков/голову): параллельный онлайн-softmax по 8 волнам с векторизованным чтением `half2` ускорил шаг на длинном контексте и поднял пик генерации на коротком контексте до **53.28 tok/s** (18.77 ms/tok). *(v1.1.0)*
-7. **Исправление кольцевого буфера DFlash-2** (`src/dflash.hpp` + `src/kernels_dflash.hip`): ограничение диапазона внимания `t_start = max(0, cache_len - max_slots)` и разбиение записи `hipMemcpyAsync` на границе `max_slots = 2048` устранили перезапись соседних слоёв и 64-кратное перечитывание кольца при `pos > 2048` — на 4K контекста TP=2 вырос до **45.01 tok/s**, PP=2 — до **36.19 tok/s**. *(v1.1.0)*
-8. **Пакетный Prefill `PF_CHUNK = 256`**: увеличение чанка префилла с 64 до 256 токенов подняло скорость префилла на 1024 токенах с 138.96 до **145.67 tok/s** (7.03 s). *(v1.1.0)*
+2. **Fused SwiGLU + Quantize Q8** (`fused_swiglu_quantize_q8_kernel`): вычисление `(gate * sigmoid(gate)) * up` + квантование в BlockQ8W64 за один проход без промежуточного FP16-буфера — экономия **~540 МБ** трафика HBM2 на шаг.
+3. **Zero-PCIe VRAM Pipeline для DFlash-2 + локальный VRAM lookup** (`embed_lookup_rmsnorm_kernel`; коммит `e0c571e`): перенос `target_feats`, `anchor_embd` и `block_norm` на прямые D2D-копии в HBM2 GPU0 и поиск эмбеддингов в VRAM — с 43.16 до **45.19 tok/s**.
+4. **Custom PCIe AllReduce** (`src/comm_b760.hpp`; коммит `6fd567f`) под wave64: размер блока 64 потока загрузил все 64 CU чипа вместо четверти.
+5. **Баланс регистров 2-Row High-Occupancy `sdot4` (8 VGPR)**: раздельная диспетчеризация dec4 (8 float-аккумуляторов) и pf8 дала рост 35.80 → 37.88 → **43.16 tok/s**.
 
-### Провальные гипотезы и антипаттерны (НЕ повторять!)
+### v1.1.0 — Flash-Decoding + починка кольца → 53.28 / 36.76 tok/s
 
-1. **4-Row `sdot4` (20 float-аккумуляторов)**: проигрывает 2-Row (`1.54 ms` / `178.5 GB/s` против `1.386 ms` / `257.7 GB/s`) из-за падения SIMD wave occupancy на `gfx906` (коммит `ee2a0ea`, заменён в `c62309b`).
-2. **Квантование матриц динамической свёртки драфтера (`attn_conv_proj`, `ffn_conv_proj`) в Q4_W64**: убивает качество драфтера (avg tok/step падает с 2.46 до 1.00, скорость рушится с 45.19 до 19.08 tok/s). Эти 10 матриц строго держать в FP16.
+1. **8-волновой векторизованный `__half2` Flash-Decoding** (`gated_attn_batch_f16_kernel`, 512 потоков/голову): параллельный онлайн-softmax по 8 волнам с векторизованным чтением `half2` — пик **53.28 tok/s** (18.77 ms/tok).
+2. **2D-грид `sdot4` (`blockIdx.y * 4`)**: batch-верификация без spilling VGPR, снято ограничение на размер батча верификации.
+3. **Исправление кольцевого буфера DFlash-2** (`src/dflash.hpp` + `src/kernels_dflash.hip`): ограничение диапазона внимания `t_start = max(0, cache_len - max_slots)` и разбиение записи `hipMemcpyAsync` на границе `max_slots = 2048` устранили перезапись соседних слоёв и 64-кратное перечитывание кольца при `pos > 2048` — 4K: TP=2 → **45.01 tok/s**, PP=2 → **36.19 tok/s**.
+4. **`MAX_BATCH` в PP=2** (16 → 256): PP=2 Decode → **36.76 tok/s**.
+
+### v1.2.0 — Hardware Q8_0 KV-Cache + Top-1 Verifier (текущий релиз)
+
+1. **Векторизованный `__half2` Top-1 Argmax для LM Head верификатора** (`verifier_top1_stage1_kernel` + `stage2`): отказ от лишнего прохода `apply_logit_scale_softcap_kernel` (так как scale·tanh монотонен) и от 16-элементной сортировки Top-16 на верификаторе + удаление остаточной PCIe-копии 400 KB `h_hidden_snap` → пик генерации **53.60 tok/s** (avg 18.66 ms/tok) на `test_prompt.bin` (**+41.4%** быстрее ванильного llama.cpp 37.9 tok/s).
+2. **Аппаратный квантованный Q8_0 KV-кэш** (int8 + `half2`-scale на голову, `char2` чтение/запись): вдвое меньший расход VRAM под 128K контекста (**442.30 MB на GPU** вместо 870+ MB FP16) и вдвое меньший трафик чтения HBM2 на длинном контексте (**34.36 tok/s** на 16K контекста с кодом при 3.00 tok/step, против 30.20 tok/s у llama-muse).
+3. **Пакетный 256-токенный префилл** в TP=2 (**145.67 tok/s**) и в PP=2 (**122.07 tok/s** на 1K): ускорение префилла PP=2 в **3.5 раза** относительно базовой по-токенной версии (35 tok/s). В PP=2 батч ≥ 32 идёт через rocBLAS FP16 GEMM с предварительной деквантованной раскладкой весов; TP=2 — собственный `gemm_q4_q8_2row_pf8_kernel` (sdot4).
+
+### Антипаттерны и уроки (v0.1 → v1.2.0, НЕ повторять!)
+
+1. **4-Row `sdot4` (20 VGPR / 20 float-аккумуляторов)**: проигрывает 2-Row (8 VGPR; `1.54 ms` / `178.5 GB/s` против `1.386 ms` / `257.7 GB/s`) из-за падения SIMD wave occupancy на `gfx906` (коммит `ee2a0ea`, заменён в `c62309b`).
+2. **Квантование матриц динамической свёртки драфтера (`attn_conv_proj`, `ffn_conv_proj`) в Q4_W64**: обрушивает принятие драфтера до **1.00 tok/step** (скорость рушится с 45.19 до 19.08 tok/s). Эти 10 матриц строго держать в FP16.
 3. **Расширение окна обучения драфтера `active_block = 8` вместо 6**: снижает среднее принятие (2.13 против 2.46 tok/step), так как драфтер обучен на блоке длины 6. Оптимально: `active_block = 6`, передача до 5 черновых токенов (batch = 6).
+4. **Нативный `rocblas_gemm_ex` с FP16 деквантованием Q4_W64 на префилле**: без отдельной перестановки раскладки весов нарушает точность активаций префилла; собственный `gemm_q4_q8_2row_pf8_kernel` (sdot4) обеспечивает 100% точность и 145.67 tok/s (TP=2). В PP=2 rocBLAS допустим только через предварительный деквант в FP16 (`dequant_q4_w64_to_f16_kernel`).
+5. **Барьер B760 (без P2P/XGMI)**: главный барьер для дальнейшего обгона llama-muse (69.56 tok/s на 1K и 260 tok/s на Prefill) — **104 синхронных AllReduce через хост-RAM на каждый проход TP=2** и глубина дерева кандидатов драфтера.
 
-### Сравнительный бенчмарк с пропатченным llama.cpp-rocm7 (llama-muse)
+### Честное сравнение с llama-muse (llama.cpp-rocm7 + DFlash-2) на том же стенде
 
 Конфигурация llama-muse: `--model-draft dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-draft-n-max 6 --split-mode layer --tensor-split 44,56 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0`
 
-| Система | Prefill | Decode |
-| :--- | :--- | :--- |
-| llama-muse (1K..128K) | 181.92–269.23 tok/s | 69.56 tok/s (1K); 30.20–36.50 tok/s (4K..128K) |
-| **VegaPulse v1.1.0** | **145.67 tok/s** | **53.28 tok/s** (ctx=17, **+40.6%** быстрее ванильного llama.cpp 37.9 tok/s); 45.01 tok/s (ctx=4096, код); 33.78 tok/s (ctx=16384, код); PP=2: 33.93–36.19 tok/s |
+| Нагрузка | VegaPulse v1.2.0 | Соперник | Δ |
+| :--- | :--- | :--- | :--- |
+| Короткий код (`test_prompt.bin`, 17 tok) | **53.60 tok/s** (18.66 ms/tok) | ванильный llama.cpp — 37.9 tok/s | **+41.4%** |
+| 4K код (3.00 tok/step) | **45.01 tok/s** (22.22 ms/tok) | llama-muse — 31.42 tok/s | **+43.2%** |
+| 16K код (Q8_0 KV, 3.00 tok/step) | **34.36 tok/s** (29.10 ms/tok) | llama-muse — 30.20 tok/s | **+13.8%** |
+| Смешанный BPE-корпус (1K / 4K, 1.22–1.60 tok/step) | 23.31–39.63 tok/s (Prefill 118.6–138.8 tok/s) | llama-muse — **69.56 / 31.42 tok/s** (Prefill 181.9–260.1 tok/s) | отставание на длинном BPE |
 
 Полные таблицы контекстного масштабирования: [`bench_128k_results.md`](bench_128k_results.md) (VegaPulse) и [`llama_cpp_128k_results.md`](llama_cpp_128k_results.md) (llama-muse).
 
-### Главные резервы для v1.2.0
+### Главные резервы для следующего релиза
 
-1. Перевод KV-кэша с FP16 на Q8_0 — 2× меньше трафика HBM2 на 16K–128K.
-2. Top-1 argmax-ядро для LM Head верификатора вместо Top-16.
+1. Сокращение 104 синхронных AllReduce через хост-RAM на проход TP=2 (слияние/пайпелинизация barrier'ов) — главный барьер B760.
+2. Углубление дерева кандидатов драфтера (при принятии 1.22–1.60 tok/step на смешанном BPE запас есть).
+3. Обгон llama-muse по Prefill на смешанном BPE (181.9–260.1 tok/s против 118.6–145.67 tok/s).
 
 ## Build & Run
 ```bash
@@ -89,16 +110,16 @@ mkdir -p build && cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release && make -j\$(nproc)
 
 # Standard CLI decode (bs=1)
-./glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128
+./vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128
 
 # Speculative DFlash-2 CLI decode
-./glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
+./vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
 
 # Pipeline Parallelism (PP=2) — requires repacked weights:
 python3 tools/repack_tp_to_pp.py --weights ~/glimmer-gfx906/weights
-./glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --pp
-./glimmer-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --pp --spec
+./vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --pp
+./vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --pp --spec
 
 # OpenAI-compatible HTTP/SSE server with DFlash-2
-./glimmer-cli --weights /work/weights --port 8089 --spec
+./vegapulse-cli --weights /work/weights --port 8089 --spec
 ```
