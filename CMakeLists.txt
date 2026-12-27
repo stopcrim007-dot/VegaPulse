@@ -23,3 +23,12 @@ target_link_libraries(vegapulse-cli PRIVATE rocblas)
 
 add_executable(test_tokenizer tests/test_tokenizer.cpp)
 target_include_directories(test_tokenizer PRIVATE src)
+
+# gguf2glim — native C++20 GGUF → .glim converter (no GPU, no external deps)
+add_executable(gguf2glim tools/gguf2glim.cpp)
+target_compile_options(gguf2glim PRIVATE -O3 -std=c++20 -pthread)
+target_link_libraries(gguf2glim pthread)
+set_target_properties(gguf2glim PROPERTIES
+    CMAKE_SKIP_BUILD_RPATH TRUE
+    CMAKE_SKIP_INSTALL_RPATH TRUE
+)
