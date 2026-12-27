@@ -805,38 +805,157 @@ __global__ void gated_attn_batch_f16_kernel(
     const __half* __restrict__ q, const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
     const __half* __restrict__ gate, __half* __restrict__ out, int n_q_heads, int n_kv_heads, int attn_len_base, int max_slots
 ) {
-    int qh = blockIdx.x, b = blockIdx.y, tid = threadIdx.x, wave_id = tid >> 6, lane = tid & 63;
-    int kvh = qh / (n_q_heads / n_kv_heads);
-    size_t q_off2 = (static_cast<size_t>(b) * n_q_heads + qh) * 64;
-    float2 qf = __half22float2(reinterpret_cast<const __half2*>(q)[q_off2 + lane]);
-    float scale = rsqrtf(128.0f), max_s = -1e30f, sum_e = 0.0f, a0 = 0.0f, a1 = 0.0f;
+    // Вариант A: GQA 16:1 (16 Q-голов на 1 KV-голову), 4 подгруппы по 4 Q-головы
+    // gridDim.x = n_kv_heads * (gqa / 4) = 1 * 4 = 4 блока на токен батча
+    int gqa = n_q_heads / n_kv_heads;              // 16
+    int subgroups_per_kv = gqa / 4;                // 4
+    int kv_h = blockIdx.x / subgroups_per_kv;      // 0 (одна KV-голова на шард)
+    int sub_g = blockIdx.x % subgroups_per_kv;     // 0..3 (подгруппа Q-голов)
+    int q_h_base = kv_h * gqa + sub_g * 4;         // 0, 4, 8, 12
+    int b = blockIdx.y, tid = threadIdx.x, wave_id = tid >> 6, lane = tid & 63;
+    
+    // Загрузка Q и Gate для 4 Q-голов подгруппы (lane < 32, 32 * 4 = 128 = HEAD_DIM)
+    float q_reg[4][4], gate_reg[4][4];
+    float max_s[4], sum_s[4], acc[4][4];
+    
+    if (lane < 32) {
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            int q_h = q_h_base + g;
+            size_t q_off = (static_cast<size_t>(b) * n_q_heads + q_h) * 128 + lane * 4;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                q_reg[g][i] = __half2float(q[q_off + i]);
+                gate_reg[g][i] = __half2float(gate[q_off + i]);
+            }
+            max_s[g] = -1e30f;
+            sum_s[g] = 0.0f;
+            acc[g][0] = acc[g][1] = acc[g][2] = acc[g][3] = 0.0f;
+        }
+    }
+    
+    float scale = rsqrtf(128.0f);
     int seq_len = attn_len_base + b + 1;
     size_t th = static_cast<size_t>(max_slots) * n_kv_heads;
-    const char2* kb = reinterpret_cast<const char2*>(k_cache);
-    const char2* vb = reinterpret_cast<const char2*>(v_cache);
+    const int32_t* kb = reinterpret_cast<const int32_t*>(k_cache);
+    const int32_t* vb = reinterpret_cast<const int32_t*>(v_cache);
     const __half2* sc = reinterpret_cast<const __half2*>(reinterpret_cast<const int8_t*>(k_cache) + th * 128);
+    
+    // Цикл по слотам KV-кэша (8 волн, wave-strided)
     for (int t = wave_id; t < seq_len; t += 8) {
-        size_t hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kvh;
+        size_t hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kv_h;
         float2 s2 = __half22float2(sc[hidx]);
-        char2 kc = kb[hidx * 64 + lane], vc = vb[hidx * 64 + lane];
-        float dot = (qf.x * kc.x + qf.y * kc.y) * (s2.x * scale);
-        for (int o = 32; o > 0; o >>= 1) dot += __shfl_down(dot, o, 64);
-        float s = __shfl(dot, 0, 64), nm = fmaxf(max_s, s), ed = expf(max_s - nm), p = expf(s - nm);
-        sum_e = sum_e * ed + p; a0 = a0 * ed + p * (vc.x * s2.y); a1 = a1 * ed + p * (vc.y * s2.y); max_s = nm;
+        float k_scale = __half2float(s2.x) * scale;
+        float v_scale = __half2float(s2.y);
+        
+        // 32-битная загрузка K (lane < 32, 32 * 4 = 128 элементов)
+        int8_t k0, k1, k2, k3;
+        if (lane < 32) {
+            int32_t k_pack = kb[hidx * 32 + lane];
+            k0 = static_cast<int8_t>(k_pack & 0xFF);
+            k1 = static_cast<int8_t>((k_pack >> 8) & 0xFF);
+            k2 = static_cast<int8_t>((k_pack >> 16) & 0xFF);
+            k3 = static_cast<int8_t>((k_pack >> 24) & 0xFF);
+        }
+        
+        // Online Softmax для всех 4 Q-голов
+        float w[4];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            if (lane < 32) {
+                float dot = (q_reg[g][0] * k0 + q_reg[g][1] * k1 + q_reg[g][2] * k2 + q_reg[g][3] * k3) * k_scale;
+                // Редукция по 32 потокам
+                for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor(dot, o, 32);
+                float score = __shfl(dot, 0, 32);
+                
+                float new_max = fmaxf(max_s[g], score);
+                float rescale = expf(max_s[g] - new_max);
+                w[g] = expf(score - new_max);
+                
+                sum_s[g] = sum_s[g] * rescale + w[g];
+                max_s[g] = new_max;
+                acc[g][0] *= rescale;
+                acc[g][1] *= rescale;
+                acc[g][2] *= rescale;
+                acc[g][3] *= rescale;
+            }
+        }
+        
+        // 32-битная загрузка V и накопление для всех 4 Q-голов
+        if (lane < 32) {
+            int32_t v_pack = vb[hidx * 32 + lane];
+            int8_t v0 = static_cast<int8_t>(v_pack & 0xFF);
+            int8_t v1 = static_cast<int8_t>((v_pack >> 8) & 0xFF);
+            int8_t v2 = static_cast<int8_t>((v_pack >> 16) & 0xFF);
+            int8_t v3 = static_cast<int8_t>((v_pack >> 24) & 0xFF);
+            
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                float wv = w[g] * v_scale;
+                acc[g][0] += wv * v0;
+                acc[g][1] += wv * v1;
+                acc[g][2] += wv * v2;
+                acc[g][3] += wv * v3;
+            }
+        }
     }
-    __shared__ float s_max[8], s_sum[8]; __shared__ float2 s_out[8][64];
-    if (lane == 0) { s_max[wave_id] = max_s; s_sum[wave_id] = sum_e; }
-    s_out[wave_id][lane] = make_float2(a0, a1); __syncthreads();
-    if (wave_id == 0) {
+    
+    // Cross-wave редукция по 8 волнам через shared memory
+    __shared__ float s_max[4][8], s_sum[4][8];
+    __shared__ float s_acc[4][8][128];
+    
+    if (lane < 32) {
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            s_acc[g][wave_id][lane * 4 + 0] = acc[g][0];
+            s_acc[g][wave_id][lane * 4 + 1] = acc[g][1];
+            s_acc[g][wave_id][lane * 4 + 2] = acc[g][2];
+            s_acc[g][wave_id][lane * 4 + 3] = acc[g][3];
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            s_max[g][wave_id] = max_s[g];
+            s_sum[g][wave_id] = sum_s[g];
+        }
+    }
+    __syncthreads();
+    
+    // Первые 4 волны (wave_id = 0..3) объединяют 8 волн и записывают результат
+    if (wave_id < 4 && lane < 32) {
+        int g = wave_id;  // Q-голова внутри подгруппы
+        int q_h = q_h_base + g;
+        
+        // Online Softmax редукция по 8 волнам
         float m_all = -1e30f;
         #pragma unroll
-        for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, s_max[w]);
-        float ts = 0.0f, f0 = 0.0f, f1 = 0.0f;
+        for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, s_max[g][w]);
+        
+        float ts = 0.0f;
+        float f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll
-        for (int w = 0; w < 8; ++w) if (s_sum[w] > 0.0f) { float c = expf(s_max[w] - m_all); ts += s_sum[w] * c; f0 += s_out[w][lane].x * c; f1 += s_out[w][lane].y * c; }
+        for (int w = 0; w < 8; ++w) {
+            if (s_sum[g][w] > 0.0f) {
+                float c = expf(s_max[g][w] - m_all);
+                ts += s_sum[g][w] * c;
+                f[0] += s_acc[g][w][lane * 4 + 0] * c;
+                f[1] += s_acc[g][w][lane * 4 + 1] * c;
+                f[2] += s_acc[g][w][lane * 4 + 2] * c;
+                f[3] += s_acc[g][w][lane * 4 + 3] * c;
+            }
+        }
+        
         float inv = (ts > 0.0f) ? (1.0f / ts) : 0.0f;
-        float2 gf = __half22float2(reinterpret_cast<const __half2*>(gate)[q_off2 + lane]);
-        reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn((f0 * inv) / (1.0f + expf(-gf.x)), (f1 * inv) / (1.0f + expf(-gf.y)));
+        
+        // Запись результата с gate
+        size_t out_off = (static_cast<size_t>(b) * n_q_heads + q_h) * 128 + lane * 4;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float gate_val = gate_reg[g][i];
+            float sigmoid = 1.0f / (1.0f + expf(-gate_val));
+            out[out_off + i] = __float2half(f[i] * inv * sigmoid);
+        }
     }
 }
 
