@@ -146,18 +146,22 @@ g++ -O3 -std=c++20 -pthread tools/gguf2glim.cpp -o build/gguf2glim
 
 ### Limitations
 
-**Note:** `gguf2glim` is a **complete, standalone C++20 converter** with full GGUF parsing, GGML dequantization, TP=2 sharding, and .glim file writing.
+**Note:** `gguf2glim` is a **complete, standalone C++20 converter** with full support for:
+- GGUF v2/v3 parsing
+- GGML dequantization (F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K)
+- TP=2 sharding (main_shard0.glim + main_shard1.glim)
+- PP=2 sharding (pp_shard0.glim + pp_shard1.glim)
+- DFlash-2 drafter conversion (dflash_gpu0.glim)
+- Tokenizer export (vocab.bin + merges.bin)
 
 **Implemented:**
 - ✅ Full GGUF v2/v3 parser (header, KV metadata, tensor info)
-- ✅ GGML dequantization for all major quantization types (F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K)
+- ✅ GGML dequantization for all major quantization types
 - ✅ BlockQ4W64 quantization (exact match with `src/model_spec.hpp`)
 - ✅ Tokenizer export (vocab.bin, merges.bin in exact format)
 - ✅ Tensor data reading from GGUF files
 - ✅ TP=2 sharding with col/row split rules (main_shard0.glim + main_shard1.glim)
+- ✅ PP=2 sharding with layer-based split (pp_shard0.glim + pp_shard1.glim)
+- ✅ DFlash-2 drafter conversion (dflash_gpu0.glim)
 - ✅ .glim file writing with GlimHeader and 64-byte aligned data
 - ✅ Multithreaded architecture with `std::thread`
-
-**Not yet implemented:**
-- ❌ PP=2 sharding (pp_shard0.glim + pp_shard1.glim)
-- ❌ DFlash-2 drafter conversion
