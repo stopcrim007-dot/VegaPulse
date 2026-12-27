@@ -240,7 +240,8 @@ public:
                             int q = static_cast<int>(std::lrintf(v * inv_d));
                             q = std::max(-127, std::min(127, q));
                             uint8_t uq = static_cast<uint8_t>(static_cast<int8_t>(q));
-                            dst.qs[k >> 2] |= static_cast<int32_t>(uq) << (8 * (k & 3));
+                            int g = k >> 2;  // 0..15
+                            dst.qs[((g & 7) << 1) | (g >> 3)] |= static_cast<int32_t>(uq) << (8 * (k & 3));
                         }
                     }
                 }
@@ -296,14 +297,15 @@ public:
                             float d = amax / 127.0f;
                             dst.d_fp16 = __half_as_ushort(__float2half(d));
                             dst.pad = 0;
-                            // Квантование + упаковка 4 int8 в int32 (qs[k>>2], байт k&3)
+                            // Квантование + упаковка 4 int8 в int32 (qs[((g&7)<<1)|(g>>3)], байт k&3)
                             for (int k = 0; k < 64; ++k) {
                                 float v = __half2float(blk_src[k]);
                                 float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
                                 int q = static_cast<int>(std::lrintf(v * inv_d));
                                 q = std::max(-127, std::min(127, q));
                                 uint8_t uq = static_cast<uint8_t>(static_cast<int8_t>(q));
-                                dst.qs[k >> 2] |= static_cast<int32_t>(uq) << (8 * (k & 3));
+                                int g = k >> 2;  // 0..15
+                                dst.qs[((g & 7) << 1) | (g >> 3)] |= static_cast<int32_t>(uq) << (8 * (k & 3));
                             }
                         }
                     }
@@ -337,7 +339,8 @@ public:
                                 int q = static_cast<int>(std::lrintf(v * inv_d));
                                 q = std::max(-127, std::min(127, q));
                                 uint8_t uq = static_cast<uint8_t>(static_cast<int8_t>(q));
-                                dst.qs[k >> 2] |= static_cast<int32_t>(uq) << (8 * (k & 3));
+                                int g = k >> 2;  // 0..15
+                                dst.qs[((g & 7) << 1) | (g >> 3)] |= static_cast<int32_t>(uq) << (8 * (k & 3));
                             }
                         }
                     }

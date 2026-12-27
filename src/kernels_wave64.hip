@@ -471,7 +471,8 @@ __global__ void quantize_f16_to_q8_w64_kernel(
         dst->pad = 0;
     }
     if ((lane & 3) == 0) {
-        dst->qs[lane >> 2] = static_cast<int32_t>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+        int g = lane >> 2;  // 0..15
+        dst->qs[((g & 7) << 1) | (g >> 3)] = static_cast<int32_t>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
     }
 }
 
@@ -960,7 +961,8 @@ __global__ void gemm_q4_q8_4row_reg_kernel(
             if (m < batch_size) {
                 const BlockQ8W64* xb = X + static_cast<size_t>(m) * num_blocks + b;
                 float dx = __half2float(__ushort_as_half(xb->d_fp16));
-                int32_t xlo = xb->qs[sub_lane], xhi = xb->qs[sub_lane + 8];
+                uint2 xpair = *reinterpret_cast<const uint2*>(&xb->qs[sub_lane * 2]);
+                int32_t xlo = static_cast<int32_t>(xpair.x), xhi = static_cast<int32_t>(xpair.y);
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     int32_t isum = __builtin_amdgcn_sdot4(w_lo[r], xlo, 0, false);
@@ -1015,7 +1017,8 @@ __global__ void fused_qkvg_4row_reg_kernel(
             if (m < batch_size) {
                 const BlockQ8W64* xb = X + static_cast<size_t>(m) * num_blocks + b;
                 float dx = __half2float(__ushort_as_half(xb->d_fp16));
-                int32_t xlo = xb->qs[sub_lane], xhi = xb->qs[sub_lane + 8];
+                uint2 xpair = *reinterpret_cast<const uint2*>(&xb->qs[sub_lane * 2]);
+                int32_t xlo = static_cast<int32_t>(xpair.x), xhi = static_cast<int32_t>(xpair.y);
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     int32_t isum = __builtin_amdgcn_sdot4(w_lo[r], xlo, 0, false);
@@ -1082,9 +1085,20 @@ __global__ void fused_rmsnorm_quantize_q8_kernel(
         amax = __shfl(amax, 0, 64);
         float d = amax / 127.0f;
         float inv_d = (d > 0.0f) ? (127.0f / amax) : 0.0f;
-        int8_t q = static_cast<int8_t>(rintf(val * inv_d));
+        int q = static_cast<int8_t>(rintf(val * inv_d));
         if (lane == 0) ob[blk].d_fp16 = __half_as_ushort(__float2half(d));
-        reinterpret_cast<int8_t*>(ob[blk].qs)[lane] = q;
+        
+        // Пакуем 4 соседних int8 в int32_t через __shfl (как в quantize_f16_to_q8_w64_kernel)
+        uint32_t uq = static_cast<uint32_t>(static_cast<uint8_t>(q));
+        uint32_t q0 = __shfl(uq, (lane & ~3) + 0, 64);
+        uint32_t q1 = __shfl(uq, (lane & ~3) + 1, 64);
+        uint32_t q2 = __shfl(uq, (lane & ~3) + 2, 64);
+        uint32_t q3 = __shfl(uq, (lane & ~3) + 3, 64);
+        
+        if ((lane & 3) == 0) {
+            int g = lane >> 2;  // 0..15
+            ob[blk].qs[((g & 7) << 1) | (g >> 3)] = static_cast<int32_t>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+        }
     }
 }
 
@@ -1158,7 +1172,8 @@ __global__ void fused_post_res_pre_norm_q8_kernel(
             dst->pad = 0;
         }
         if ((lane_id & 3) == 0) {
-            dst->qs[lane_id >> 2] = static_cast<int32_t>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+            int g = lane_id >> 2;  // 0..15
+            dst->qs[((g & 7) << 1) | (g >> 3)] = static_cast<int32_t>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
         }
     }
 }
@@ -1188,11 +1203,22 @@ __global__ void fused_swiglu_quantize_q8_kernel(
 
     float d = amax / 127.0f;
     float inv_d = (d > 0.0f) ? (127.0f / amax) : 0.0f;
-    int8_t q = static_cast<int8_t>(rintf(val * inv_d));
+    int q = static_cast<int8_t>(rintf(val * inv_d));
 
     BlockQ8W64* dst = out_q8 + static_cast<size_t>(b) * num_blocks + blk;
     if (lane == 0) dst->d_fp16 = __half_as_ushort(__float2half(d));
-    reinterpret_cast<int8_t*>(dst->qs)[lane] = q;
+    
+    // Пакуем 4 соседних int8 в int32_t через __shfl (как в quantize_f16_to_q8_w64_kernel)
+    uint32_t uq = static_cast<uint32_t>(static_cast<uint8_t>(q));
+    uint32_t q0 = __shfl(uq, (lane & ~3) + 0, 64);
+    uint32_t q1 = __shfl(uq, (lane & ~3) + 1, 64);
+    uint32_t q2 = __shfl(uq, (lane & ~3) + 2, 64);
+    uint32_t q3 = __shfl(uq, (lane & ~3) + 3, 64);
+    
+    if ((lane & 3) == 0) {
+        int g = lane >> 2;  // 0..15
+        dst->qs[((g & 7) << 1) | (g >> 3)] = static_cast<int32_t>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+    }
 }
 
 
@@ -1229,7 +1255,8 @@ __global__ void gemm_q4_q8_2row_reg_kernel(
             if (gm < batch_size) {
                 const BlockQ8W64* xb = X + static_cast<size_t>(gm) * num_blocks + b;
                 float dx = __half2float(__ushort_as_half(xb->d_fp16));
-                int32_t xlo = xb->qs[sub_lane], xhi = xb->qs[sub_lane + 8];
+                uint2 xpair = *reinterpret_cast<const uint2*>(&xb->qs[sub_lane * 2]);
+                int32_t xlo = static_cast<int32_t>(xpair.x), xhi = static_cast<int32_t>(xpair.y);
                 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     int32_t isum = __builtin_amdgcn_sdot4(w_lo[r], xlo, 0, false);
@@ -1277,8 +1304,9 @@ __global__ void gemm_q8_q8_2row_reg_kernel(
             if (row_base + r < rows) {
                 const BlockQ8W64* blk = W + static_cast<size_t>(row_base + r) * num_blocks + b;
                 dw[r] = __half2float(__ushort_as_half(blk->d_fp16));
-                wq_lo[r] = blk->qs[sub_lane];       // элементы sub_lane*4 .. +3 (0..31)
-                wq_hi[r] = blk->qs[sub_lane + 8];   // элементы 32 + sub_lane*4 .. +35
+                uint2 wpair = *reinterpret_cast<const uint2*>(&blk->qs[sub_lane * 2]);
+                wq_lo[r] = static_cast<int32_t>(wpair.x);
+                wq_hi[r] = static_cast<int32_t>(wpair.y);
             } else { dw[r] = 0.0f; wq_lo[r] = 0; wq_hi[r] = 0; }
         }
         #pragma unroll
@@ -1287,7 +1315,8 @@ __global__ void gemm_q8_q8_2row_reg_kernel(
             if (gm < batch_size) {
                 const BlockQ8W64* xb = X + static_cast<size_t>(gm) * num_blocks + b;
                 float dx = __half2float(__ushort_as_half(xb->d_fp16));
-                int32_t xlo = xb->qs[sub_lane], xhi = xb->qs[sub_lane + 8];
+                uint2 xpair = *reinterpret_cast<const uint2*>(&xb->qs[sub_lane * 2]);
+                int32_t xlo = static_cast<int32_t>(xpair.x), xhi = static_cast<int32_t>(xpair.y);
                 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     int32_t isum = __builtin_amdgcn_sdot4(wq_lo[r], xlo, 0, false);
@@ -1346,7 +1375,8 @@ __global__ void fused_qkvg_2row_reg_kernel(
             if (gm < batch_size) {
                 const BlockQ8W64* xb = X + static_cast<size_t>(gm) * num_blocks + b;
                 float dx = __half2float(__ushort_as_half(xb->d_fp16));
-                int32_t xlo = xb->qs[sub_lane], xhi = xb->qs[sub_lane + 8];
+                uint2 xpair = *reinterpret_cast<const uint2*>(&xb->qs[sub_lane * 2]);
+                int32_t xlo = static_cast<int32_t>(xpair.x), xhi = static_cast<int32_t>(xpair.y);
                 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     int32_t isum = __builtin_amdgcn_sdot4(w_lo[r], xlo, 0, false);
@@ -1437,7 +1467,8 @@ __global__ void gemm_q4_q8_2row_pf8_kernel(
             if (gm < batch_size) {
                 const BlockQ8W64* xb = X + static_cast<size_t>(gm) * num_blocks + b;
                 float dx = __half2float(__ushort_as_half(xb->d_fp16));
-                int32_t xlo = xb->qs[sub_lane], xhi = xb->qs[sub_lane + 8];
+                uint2 xpair = *reinterpret_cast<const uint2*>(&xb->qs[sub_lane * 2]);
+                int32_t xlo = static_cast<int32_t>(xpair.x), xhi = static_cast<int32_t>(xpair.y);
                 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     int32_t isum = __builtin_amdgcn_sdot4(w_lo[r], xlo, 0, false);
@@ -1496,7 +1527,8 @@ __global__ void fused_qkvg_2row_pf8_kernel(
             if (gm < batch_size) {
                 const BlockQ8W64* xb = X + static_cast<size_t>(gm) * num_blocks + b;
                 float dx = __half2float(__ushort_as_half(xb->d_fp16));
-                int32_t xlo = xb->qs[sub_lane], xhi = xb->qs[sub_lane + 8];
+                uint2 xpair = *reinterpret_cast<const uint2*>(&xb->qs[sub_lane * 2]);
+                int32_t xlo = static_cast<int32_t>(xpair.x), xhi = static_cast<int32_t>(xpair.y);
                 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     int32_t isum = __builtin_amdgcn_sdot4(w_lo[r], xlo, 0, false);

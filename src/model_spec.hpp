@@ -69,7 +69,7 @@ static_assert(sizeof(BlockQ4W64) == 36, "BlockQ4W64 must be 36 bytes");
 struct BlockQ8W64 {
     uint16_t d_fp16;
     uint16_t pad;
-    int32_t qs[16]; // 64 signed int8 значений (qs[0..7] = 0..31, qs[8..15] = 32..63)
+    int32_t qs[16]; // qs[2*g] = 0..31, qs[2*g+1] = 32..63 (смежно для uint2 global_load_dwordx2)
 };
 static_assert(sizeof(BlockQ8W64) == 68, "BlockQ8W64 must be 68 bytes");
 
