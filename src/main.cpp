@@ -226,7 +226,7 @@ int main(int argc, char** argv) {
 
                 // EMA-трекинг эффективности драфтера (n_acc >= 1 всегда: верифицированный токен)
                 acc_ema = 0.85f * acc_ema + 0.15f * static_cast<float>(n_acc);
-                if (acc_ema < 1.55f) fallback_rem = 16;
+                if (acc_ema < 1.25f) fallback_rem = 16;
 
                 for (int a = 0; a < n_acc - 1; ++a) {
                     const __half* snap_a = pp_engine.h_hidden_snap.data()
@@ -636,7 +636,7 @@ int main(int argc, char** argv) {
 
                     // EMA-трекинг эффективности драфтера (n_acc >= 1 всегда: верифицированный токен)
                     acc_ema = 0.85f * acc_ema + 0.15f * static_cast<float>(n_acc);
-                    if (acc_ema < 1.55f) fallback_rem = 16;
+                    if (acc_ema < 1.25f) fallback_rem = 16;
 
                     // Батчевый encode+inject всех принятых draft-токенов на GPU (без CPU-синхронизаций)
                     if (n_acc > 1) {
@@ -861,7 +861,7 @@ int main(int argc, char** argv) {
 
             // EMA-трекинг эффективности драфтера (n_acc >= 1 всегда: верифицированный токен)
             acc_ema = 0.85f * acc_ema + 0.15f * static_cast<float>(n_acc);
-            if (acc_ema < 1.55f) fallback_rem = 16;
+            if (acc_ema < 1.25f) fallback_rem = 16;
 
             // Батчевый encode+inject всех принятых draft-токенов на GPU (без CPU-синхронизаций)
             if (n_acc > 1) {

@@ -72,8 +72,8 @@ __global__ void qk_norm_rope_kv_batch_kernel(__half*, __half*, const __half*, co
 __global__ void gated_attn_batch_f16_kernel(const __half*, const __half*, const __half*, const __half*, __half*, int, int, int, int);
 __global__ void qk_norm_rope_kv_batch_ptr_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, const int*, int, int, int, float, float);
 __global__ void gated_attn_batch_f16_ptr_kernel(const __half*, const __half*, const __half*, const __half*, __half*, const int*, int, int, int);
-__global__ void gated_attn_splitk_stage1_kernel(const __half*, const __half*, const __half*, const __half*, __half*, float*, int, int, int, int, int);
-__global__ void gated_attn_splitk_reduce_kernel(const float*, const __half*, __half*, int, int);
+__global__ void gated_attn_splitk_sdot4_stage1_kernel(const __half*, const __half*, const __half*, float*, float*, float*, int, int, int, int, int);
+__global__ void gated_attn_splitk_stage2_kernel(const float*, const float*, const float*, const __half*, __half*, int, int);
 
 class GlimmerEngine {
 public:
@@ -115,7 +115,9 @@ public:
     __half *d_v_batch[2]{};   // [MAX_VERIFY_BATCH * 128]
     __half *d_gate_batch[2]{}; // [MAX_VERIFY_BATCH * 2048]
     __half *d_attn_act_batch[2]{}; // [MAX_VERIFY_BATCH * 2048]
-    float *d_attn_split_buf[2]{};  // [MAX_VERIFY_BATCH * 16 * 16 * 130] для Split-K Flash-Decoding
+    float *d_attn_split_max[2]{};  // [MAX_VERIFY_BATCH * 16 * 16] partial_max (sdot4 Split-K)
+    float *d_attn_split_sum[2]{};  // [MAX_VERIFY_BATCH * 16 * 16] partial_sum (sdot4 Split-K)
+    float *d_attn_split_acc[2]{};  // [MAX_VERIFY_BATCH * 16 * 16 * 128] partial_acc (sdot4 Split-K)
     __half *d_attn_part_batch[2]{}, *d_attn_sum_batch[2]{};
     __half *d_fgate_batch[2]{}, *d_fup_batch[2]{}, *d_fact_batch[2]{};
     __half *d_ffn_part_batch[2]{}, *d_ffn_sum_batch[2]{};
@@ -124,14 +126,13 @@ public:
     int *d_topk_pids[2]{}, *d_topk_ids[2]{}; // [MAX_VERIFY_BATCH * vocab_per_shard]
     std::vector<__half> h_logits_batch; // host: [MAX_VERIFY_BATCH * VOCAB_SIZE]
 
-    // Split-K Flash-Decoding: gridDim.x = n_kv_heads * (gqa/4), gridDim.y = batch_size, gridDim.z = num_splits
-    // blockDim.x = 256 (4 waves по 64 потока)
-    // stage1: каждый блок обрабатывает свой сплит слотов KV-кэша для 4 Q-голов подгруппы
-    // reduce: объединяет результаты всех сплитов через Online Softmax
+    // sdot4 Split-K Flash-Decoding для 13 Global-слоёв на длинном контексте (> 2K), batch_size < 32.
+    // stage1: gridDim.x = n_kv_heads * (gqa/4) = 4, gridDim.y = batch_size, gridDim.z = num_splits; blockDim.x = 512 (8 волн, active lanes 0..31)
+    // stage2: gridDim.x = n_q_heads = 16, gridDim.y = batch_size; blockDim.x = 128 (редукция сплитов + Swish/Sigmoid gating)
     inline void launch_gated_attn_splitk(
         int d, int batch_size, int attn_len_base, int max_slots,
         const __half* q, const __half* k_cache, const __half* v_cache, const __half* gate, __half* out,
-        float* split_buf, hipStream_t stream
+        float* split_max, float* split_sum, float* split_acc, hipStream_t stream
     ) {
         int seq_max = attn_len_base + batch_size;
         // Fast-path: восстановленный 1-головый 8-волновой kernel (char2, 0 лишнего LDS)
@@ -143,15 +144,13 @@ public:
             return;
         }
         // Split-K только для 13 Global-слоёв на длинном контексте (> 2K), batch_size < 32.
-        int num_splits = std::min(16, (seq_max + 511) / 512);
-        hipLaunchKernelGGL(gated_attn_splitk_stage1_kernel,
-            dim3(4, batch_size, num_splits), dim3(256), 0, stream,
-            q, k_cache, v_cache, gate, out, split_buf, 16, 1, attn_len_base, max_slots, num_splits);
-        if (num_splits > 1) {
-            hipLaunchKernelGGL(gated_attn_splitk_reduce_kernel,
-                dim3(16, batch_size), dim3(128), 0, stream,
-                split_buf, gate, out, 16, num_splits);
-        }
+        int num_splits = std::min(16, (seq_max + 255) / 256);
+        hipLaunchKernelGGL(gated_attn_splitk_sdot4_stage1_kernel,
+            dim3(4, batch_size, num_splits), dim3(512), 0, stream,
+            q, k_cache, v_cache, split_max, split_sum, split_acc, 16, 1, attn_len_base, max_slots, num_splits);
+        hipLaunchKernelGGL(gated_attn_splitk_stage2_kernel,
+            dim3(16, batch_size), dim3(128), 0, stream,
+            split_max, split_sum, split_acc, gate, out, 16, num_splits);
     }
 
     void load_shard(const std::string& path, int gpu_id) {
@@ -290,7 +289,9 @@ public:
             GLIM_HIP_CHECK(hipMalloc(&d_v_batch[d], MAX_VERIFY_BATCH * 128 * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_gate_batch[d], MAX_VERIFY_BATCH * 2048 * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_attn_act_batch[d], MAX_VERIFY_BATCH * 2048 * sizeof(__half)));
-            GLIM_HIP_CHECK(hipMalloc(&d_attn_split_buf[d], MAX_VERIFY_BATCH * 16 * 16 * 130 * sizeof(float)));
+            GLIM_HIP_CHECK(hipMalloc(&d_attn_split_max[d], MAX_VERIFY_BATCH * 16 * 16 * sizeof(float)));
+            GLIM_HIP_CHECK(hipMalloc(&d_attn_split_sum[d], MAX_VERIFY_BATCH * 16 * 16 * sizeof(float)));
+            GLIM_HIP_CHECK(hipMalloc(&d_attn_split_acc[d], MAX_VERIFY_BATCH * 16 * 16 * 128 * sizeof(float)));
             GLIM_HIP_CHECK(hipMalloc(&d_attn_part_batch[d], MAX_VERIFY_BATCH * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_attn_sum_batch[d], MAX_VERIFY_BATCH * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_fgate_batch[d], MAX_VERIFY_BATCH * 9984 * sizeof(__half)));
@@ -405,7 +406,7 @@ public:
                 // Split-K Flash-Decoding для batch_size < 32 (загружает все 64 CU)
                 launch_gated_attn_splitk(d, 1, attn_len_base, max_slots,
                     d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d],
-                    d_attn_split_buf[d], streams[d]);
+                    d_attn_split_max[d], d_attn_split_sum[d], d_attn_split_acc[d], streams[d]);
 
                 gemv(L.attn_out, d_attn_act_batch[d], d_attn_part[d], HIDDEN_SIZE, 2048, streams[d]);
             }
@@ -611,7 +612,7 @@ public:
                 // Split-K только для Global-слоёв на длинном контексте (> 2K).
                 launch_gated_attn_splitk(d, count, attn_len_base, max_slots,
                     d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d],
-                    d_attn_split_buf[d], streams[d]);
+                    d_attn_split_max[d], d_attn_split_sum[d], d_attn_split_acc[d], streams[d]);
                 if (count >= 32) {
                     gemm_prefill_rocblas(d, L.attn_out, d_attn_act_batch[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, count);
                 } else if (count >= 2) {
@@ -742,7 +743,7 @@ public:
                         // Split-K Flash-Decoding для batch_size < 32 (else-ветка без ptr-ядер)
                         launch_gated_attn_splitk(d, batch_size, attn_len_base, max_slots,
                             d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d],
-                            d_attn_split_buf[d], streams[d]);
+                            d_attn_split_max[d], d_attn_split_sum[d], d_attn_split_acc[d], streams[d]);
                     }
                     if (batch_size >= 2 && batch_size <= 4) {
                         hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((2048 / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_attn_act_batch[d], d_attn_q8_tp[d], 2048);
