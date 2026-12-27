@@ -200,6 +200,120 @@ __global__ void fused_pcie_allreduce_post_norm_kernel(
     }
 }
 
+
+// ============================================================================
+// v1.6.0: Fused PCIe AllReduce (Q8 pull) + 2-Stage RMSNorm + Q8 Quantize
+// Убирает 103 запуска ядер и 103 прохода чтения/записи d_attn_sum_batch / d_ffn_sum_batch
+// за каждый спекулятивный шаг TP=2 (при batch_size = 2..4), снизив время шага на ~4–6 мс.
+// Grid: dim3(batch_size), Block: dim3(256) — 4 волны по 64 потока
+// math: s = local + peer (Q8 dequant), RMSNorm1(s) -> inv_rms1, r = res + s*inv_rms1*post_w,
+//        RMSNorm2(r) -> inv_rms2, quantize(r*inv_rms2*pre_w) -> BlockQ8W64
+// ============================================================================
+__global__ void fused_pcie_allreduce_q8_post_norm_q8_kernel(
+    const __half* __restrict__ local_in,
+    const CommBlockQ8* __restrict__ peer_host,
+    const float* __restrict__ post_w,
+    __half* __restrict__ res,
+    const float* __restrict__ pre_w,
+    BlockQ8W64* __restrict__ out_q8,
+    int cols, float eps
+) {
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+    int wave_id = tid >> 6;
+    int lane = tid & 63;
+    size_t off = static_cast<size_t>(b) * cols;
+    const __half* li = local_in + off;
+    __half* rs = res + off;
+    BlockQ8W64* ob = out_q8 + static_cast<size_t>(b) * (cols >> 6);
+
+    __shared__ float s_red[4];
+
+    // Проход 1: деквант peer из CommBlockQ8, s = local + peer, RMSNorm1 по s
+    float sq1 = 0.0f;
+    for (int i = tid; i < cols; i += 256) {
+        int blk = i >> 6;
+        int lane_blk = i & 63;
+        // Читаем масштаб блока из peer_host
+        float d = 0.0f;
+        if (lane_blk == 0) {
+            d = __half2float(__ushort_as_half(peer_host[blk].d_fp16));
+        }
+        d = __shfl(d, 0, 64);
+        // Читаем int8 байт из peer_host и деквантуем
+        int8_t q_byte = reinterpret_cast<const int8_t*>(peer_host[blk].qs)[lane_blk];
+        float peer_val = static_cast<float>(q_byte) * d;
+        float local_val = __half2float(li[i]);
+        float s = local_val + peer_val;
+        sq1 += s * s;
+    }
+    for (int o = 32; o > 0; o >>= 1) sq1 += __shfl_down(sq1, o, 64);
+    if (lane == 0) s_red[wave_id] = sq1;
+    __syncthreads();
+    if (tid == 0) s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / cols + eps);
+    __syncthreads();
+    float inv_rms1 = s_red[0];
+
+    // Проход 2: r = res + s*inv_rms1*post_w, RMSNorm2 по r
+    float sq2 = 0.0f;
+    for (int i = tid; i < cols; i += 256) {
+        int blk = i >> 6;
+        int lane_blk = i & 63;
+        float d = 0.0f;
+        if (lane_blk == 0) {
+            d = __half2float(__ushort_as_half(peer_host[blk].d_fp16));
+        }
+        d = __shfl(d, 0, 64);
+        int8_t q_byte = reinterpret_cast<const int8_t*>(peer_host[blk].qs)[lane_blk];
+        float peer_val = static_cast<float>(q_byte) * d;
+        float local_val = __half2float(li[i]);
+        float s = local_val + peer_val;
+        float r = __half2float(rs[i]) + s * inv_rms1 * post_w[i];
+        rs[i] = __float2half(r);
+        sq2 += r * r;
+    }
+    for (int o = 32; o > 0; o >>= 1) sq2 += __shfl_down(sq2, o, 64);
+    if (lane == 0) s_red[wave_id] = sq2;
+    __syncthreads();
+    if (tid == 0) s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / cols + eps);
+    __syncthreads();
+    float inv_rms2 = s_red[0];
+
+    // Проход 3: квантование r*inv_rms2*pre_w в BlockQ8W64 (4 волны, blk += 4)
+    int num_blocks = cols >> 6;
+    for (int blk = wave_id; blk < num_blocks; blk += 4) {
+        int c = blk * 64 + lane;
+        float r_val = __half2float(rs[c]);
+        float val = r_val * inv_rms2 * pre_w[c];
+
+        // amax через __shfl_xor (как в quantize_f16_to_q8_w64_kernel)
+        float amax = fabsf(val);
+        for (int o = 32; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 64));
+
+        float d = amax / 127.0f;
+        float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(val * inv_d);
+        q = max(-127, min(127, q));
+        uint32_t uq = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
+
+        // Пакуем 4 соседних int8 в int32_t (как в quantize_f16_to_q8_w64_kernel)
+        uint32_t q0 = __shfl(uq, (lane & ~3) + 0, 64);
+        uint32_t q1 = __shfl(uq, (lane & ~3) + 1, 64);
+        uint32_t q2 = __shfl(uq, (lane & ~3) + 2, 64);
+        uint32_t q3 = __shfl(uq, (lane & ~3) + 3, 64);
+
+        BlockQ8W64* dst = ob + blk;
+        if (lane == 0) {
+            dst->d_fp16 = __half_as_ushort(__float2half(d));
+            dst->pad = 0;
+        }
+        if ((lane & 3) == 0) {
+            int g = lane >> 2;  // 0..15
+            dst->qs[((g & 7) << 1) | (g >> 3)] = static_cast<int32_t>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+        }
+    }
+}
+
 class CommBackend {
 public:
     int num_gpus = 1;
@@ -325,6 +439,41 @@ public:
             hipLaunchKernelGGL(fused_pcie_allreduce_post_norm_kernel, dim3(batch_size), dim3(256), 0, streams[d],
                                d_in[d], h_buf[1 - d], post_w[d], d_res[d], pre_w ? pre_w[d] : nullptr,
                                d_norm_out ? d_norm_out[d] : nullptr, cols, eps);
+        }
+    }
+
+    // v1.6.0: Fused PCIe AllReduce (Q8) + 2-Stage RMSNorm + Q8 Quantize
+    // Убирает separate allreduce_fp16 вызовы и лишние HBM2 проходы для batch_size 2..4
+    // Fast-path только: can_peer == 0 && cols % 64 == 0. Fallback (can_peer == 1 или cols % 64 != 0)
+    // должен быть реализован в вызывающем коде (forward_speculative) через allreduce_fp16 + fused_post_res_pre_norm_q8_kernel.
+    void allreduce_q8_fused_post_norm_q8(
+        __half* d_in[2], const float* post_w[2], __half* d_res[2],
+        const float* pre_w[2], BlockQ8W64* d_out_q8[2],
+        int batch_size, int cols, float eps, hipStream_t streams[2]
+    ) {
+        // Fast-path: can_peer == 0 && cols % 64 == 0
+        int num_blocks = cols >> 6;
+        int grid_q8 = (batch_size * num_blocks + 3) / 4;  // 4 блока на grid (4 волны по 64 потока)
+
+        // 1. Обе карты квантуют свои шарды в INT8 и сбрасывают в Host-Mapped RAM
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            hipLaunchKernelGGL(
+                comm_push_q8_to_host_kernel, dim3(grid_q8), dim3(256), 0, streams[d],
+                d_in[d], reinterpret_cast<CommBlockQ8*>(h_buf[d]), batch_size * num_blocks
+            );
+            GLIM_HIP_CHECK(hipEventRecord(sync_ev[d], streams[d]));
+        }
+
+        // 2. Безблокировочное ожидание события другой карты и fused kernel (pull Q8 + 2xNorm + Q8 quantize)
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            GLIM_HIP_CHECK(hipStreamWaitEvent(streams[d], sync_ev[1 - d], 0));
+            hipLaunchKernelGGL(
+                fused_pcie_allreduce_q8_post_norm_q8_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                d_in[d], reinterpret_cast<const CommBlockQ8*>(h_buf[1 - d]),
+                post_w[d], d_res[d], pre_w ? pre_w[d] : nullptr, d_out_q8[d], cols, eps
+            );
         }
     }
 

@@ -96,6 +96,7 @@ int main(int argc, char** argv) {
     int port = 0;  // 0 = CLI mode, >0 = server mode
     bool use_spec = false;
     bool use_pp = false;
+    int max_draft = 3;  // --max-draft <N>: окно DFlash-2 драфта (1..15), A/B без перекомпиляции
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--weights") == 0 && i + 1 < argc) weights_dir = argv[++i];
@@ -105,6 +106,12 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--spec") == 0) use_spec = true;
         else if (std::strcmp(argv[i], "--pp") == 0) use_pp = true;
+        else if (std::strcmp(argv[i], "--max-draft") == 0 && i + 1 < argc) max_draft = std::atoi(argv[++i]);
+    }
+
+    if (max_draft < 1 || max_draft > 15) {
+        fprintf(stderr, "[main] --max-draft must be in 1..15 (got %d)\n", max_draft);
+        return 1;
     }
 
     Vocab vocab;
@@ -221,7 +228,7 @@ int main(int argc, char** argv) {
                 pp_engine.get_raw_token_embd(cur_tok, anchor_embd);
                 // Full DFlash-2 window: block_size = 16 (1 anchor + up to 15 draft)
                 auto draft = drafter.draft_block(pp_engine.h_hidden_snap.data(), anchor_embd.data(),
-                                                 mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, 3);
+                                                 mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, max_draft);
                 int n_acc = pp_engine.forward_speculative(cur_tok, draft, accepted);
 
                 // EMA-трекинг эффективности драфтера (n_acc >= 1 всегда: верифицированный токен)
@@ -631,7 +638,7 @@ int main(int argc, char** argv) {
                     int inject_pos = engine.kv[0].cur_seq_len;
                     const __half* anchor_dev = engine.get_raw_token_embd_dev0_ptr(cur_tok);
                     auto draft = srv_drafter.draft_block(engine.d_hidden_snap[0], anchor_dev,
-                                                         srv_mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, 3);
+                                                         srv_mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, max_draft);
                     int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
 
                     // EMA-трекинг эффективности драфтера (n_acc >= 1 всегда: верифицированный токен)
@@ -856,7 +863,7 @@ int main(int argc, char** argv) {
             const __half* anchor_dev = engine.get_raw_token_embd_dev0_ptr(cur_tok);
 
             auto draft = drafter.draft_block(engine.d_hidden_snap[0], anchor_dev,
-                                             mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, 3);
+                                             mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, max_draft);
             int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
 
             // EMA-трекинг эффективности драфтера (n_acc >= 1 всегда: верифицированный токен)

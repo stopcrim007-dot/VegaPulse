@@ -135,9 +135,15 @@ public:
         float* split_max, float* split_sum, float* split_acc, hipStream_t stream
     ) {
         int seq_max = attn_len_base + batch_size;
+        // Кэшированная проверка GLIM_NO_SPLITK=1: принудительно 1-головый 8-волновой fast-path
+        // (A/B-замер Split-K vs без него без перекомпиляции). Инициализируется один раз.
+        static const bool no_splitk = []{
+            const char* e = std::getenv("GLIM_NO_SPLITK");
+            return e != nullptr && std::atoi(e) == 1;
+        }();
         // Fast-path: восстановленный 1-головый 8-волновой kernel (char2, 0 лишнего LDS)
         // для Prefill (batch_size >= 32) и короткого контекста / всех 39 SWA-слоёв (seq_max <= 2048).
-        if (batch_size >= 32 || seq_max <= 2048) {
+        if (no_splitk || batch_size >= 32 || seq_max <= 2048) {
             hipLaunchKernelGGL(gated_attn_batch_f16_kernel,
                 dim3(16, batch_size), dim3(512), 0, stream,
                 q, k_cache, v_cache, gate, out, 16, 1, attn_len_base, max_slots);
@@ -513,9 +519,12 @@ public:
                 hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((vocab_per_shard + 3) / 4), dim3(256), 0, streams[d],
                                    shards[d].output_head, d_x_batch[d], d_logits_batch[d], vocab_per_shard, HIDDEN_SIZE, count);
             }
-            // v1.6.0: softcap перед top-16 убран — LOGIT_SOFTCAP*tanhf(x*LOGIT_SCALE/LOGIT_SOFTCAP)
-            // строго монотонна, порядок и состав top-16 не меняются. Состояние softcap применяется
-            // на CPU в DFlashDrafter::draft_block к 16 отобранным кандидатам перед расчётом p_min.
+            // v1.6.0: softcap восстановлен перед top-16 (как в v1.5.0) — GPU-ядро применяет
+            // LOGIT_SOFTCAP*tanh(x*LOGIT_SCALE/LOGIT_SOFTCAP) к логитам до отбора top-16;
+            // DFlashDrafter::draft_block использует softcap-значения напрямую (без CPU-пересчёта).
+            hipLaunchKernelGGL(apply_logit_scale_softcap_kernel,
+                               dim3((count * vocab_per_shard + 255) / 256), dim3(256), 0, streams[d],
+                               d_logits_batch[d], count * vocab_per_shard, LOGIT_SCALE, LOGIT_SOFTCAP);
             hipLaunchKernelGGL(dflash_shard_topk16_stage1_kernel, dim3(32, count), dim3(256), 0, streams[d],
                                d_logits_batch[d], d_topk_pvals[d], d_topk_pids[d], vocab_per_shard, d * vocab_per_shard);
             hipLaunchKernelGGL(dflash_shard_topk16_stage2_kernel, dim3(1, count), dim3(256), 0, streams[d],
@@ -755,17 +764,28 @@ public:
                         hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[d], L.attn_out, d_attn_act_batch[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, batch_size);
                     }
                 }
-                comm.allreduce_fp16(d_attn_part_batch, d_attn_sum_batch, batch_size * HIDDEN_SIZE, streams);
-                for (int d = 0; d < 2; ++d) {
-                    GLIM_HIP_CHECK(hipSetDevice(d));
-                    const auto& L = shards[d].layers[i];
-                    if (batch_size >= 2 && batch_size <= 4) {
-                        // Патч 1.4.1: fused post_res + pre_norm + quantize в одно ядро (минус 1 запуск + 1 проход HBM2)
-                        hipLaunchKernelGGL(fused_post_res_pre_norm_q8_kernel, dim3(batch_size), dim3(256), 0, streams[d],
-                            d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_x_q8_tp[d], HIDDEN_SIZE, RMS_EPS);
-                    } else {
-                        hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
-                            d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
+                // v1.6.0: fused AllReduce(Q8) + 2xNorm + Q8 для batch 2..4 (убирает 103 запуска/шаг)
+                if (batch_size >= 2 && batch_size <= 4 && comm.can_peer == 0) {
+                    // Fast-path: fused kernel (pull Q8 + post_norm + pre_norm + quantize)
+                    const float* post_w[2] = {shards[0].layers[i].post_attn_norm, shards[1].layers[i].post_attn_norm};
+                    const float* pre_w[2] = {shards[0].layers[i].ffn_norm, shards[1].layers[i].ffn_norm};
+                    comm.allreduce_q8_fused_post_norm_q8(
+                        d_attn_part_batch, post_w, d_x_batch, pre_w, d_x_q8_tp,
+                        batch_size, HIDDEN_SIZE, RMS_EPS, streams
+                    );
+                } else {
+                    // Fallback: allreduce_fp16 + fused_post_res_pre_norm_q8 (или f16 для batch > 4)
+                    comm.allreduce_fp16(d_attn_part_batch, d_attn_sum_batch, batch_size * HIDDEN_SIZE, streams);
+                    for (int d = 0; d < 2; ++d) {
+                        GLIM_HIP_CHECK(hipSetDevice(d));
+                        const auto& L = shards[d].layers[i];
+                        if (batch_size >= 2 && batch_size <= 4) {
+                            hipLaunchKernelGGL(fused_post_res_pre_norm_q8_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                                d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_x_q8_tp[d], HIDDEN_SIZE, RMS_EPS);
+                        } else {
+                            hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                                d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
+                        }
                     }
                 }
 
@@ -789,18 +809,29 @@ public:
                         hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[d], L.ffn_down, d_fact_batch[d], d_ffn_part_batch[d], HIDDEN_SIZE, 9984, batch_size);
                     }
                 }
-                comm.allreduce_fp16(d_ffn_part_batch, d_ffn_sum_batch, batch_size * HIDDEN_SIZE, streams);
-                for (int d = 0; d < 2; ++d) {
-                    GLIM_HIP_CHECK(hipSetDevice(d));
-                    const auto& L = shards[d].layers[i];
-                    // Патч 1.4.2a: в конце слоя i (batch_size 2..4) готовим d_x_q8_tp для слоя i+1
-                    if (batch_size >= 2 && batch_size <= 4 && i + 1 < num_layers) {
-                        hipLaunchKernelGGL(fused_post_res_pre_norm_q8_kernel, dim3(batch_size), dim3(256), 0, streams[d],
-                            d_ffn_sum_batch[d], L.post_ffw_norm, d_x_batch[d],
-                            shards[d].layers[i + 1].attn_norm, d_x_q8_tp[d], HIDDEN_SIZE, RMS_EPS);
-                    } else {
-                        hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
-                            d_ffn_sum_batch[d], L.post_ffw_norm, d_x_batch[d], nullptr, nullptr, HIDDEN_SIZE, RMS_EPS);
+                // v1.6.0: fused AllReduce(Q8) + 2xNorm + Q8 для batch 2..4 (убирает 103 запуска/шаг)
+                if (batch_size >= 2 && batch_size <= 4 && i + 1 < num_layers && comm.can_peer == 0) {
+                    // Fast-path: fused kernel (pull Q8 + post_norm + pre_norm + quantize для следующего слоя)
+                    const float* post_w[2] = {shards[0].layers[i].post_ffw_norm, shards[1].layers[i].post_ffw_norm};
+                    const float* pre_w[2] = {shards[0].layers[i + 1].attn_norm, shards[1].layers[i + 1].attn_norm};
+                    comm.allreduce_q8_fused_post_norm_q8(
+                        d_ffn_part_batch, post_w, d_x_batch, pre_w, d_x_q8_tp,
+                        batch_size, HIDDEN_SIZE, RMS_EPS, streams
+                    );
+                } else {
+                    // Fallback: allreduce_fp16 + fused_post_res_pre_norm_q8 (или f16 для batch > 4 или последний слой)
+                    comm.allreduce_fp16(d_ffn_part_batch, d_ffn_sum_batch, batch_size * HIDDEN_SIZE, streams);
+                    for (int d = 0; d < 2; ++d) {
+                        GLIM_HIP_CHECK(hipSetDevice(d));
+                        const auto& L = shards[d].layers[i];
+                        if (batch_size >= 2 && batch_size <= 4 && i + 1 < num_layers) {
+                            hipLaunchKernelGGL(fused_post_res_pre_norm_q8_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                                d_ffn_sum_batch[d], L.post_ffw_norm, d_x_batch[d],
+                                shards[d].layers[i + 1].attn_norm, d_x_q8_tp[d], HIDDEN_SIZE, RMS_EPS);
+                        } else {
+                            hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                                d_ffn_sum_batch[d], L.post_ffw_norm, d_x_batch[d], nullptr, nullptr, HIDDEN_SIZE, RMS_EPS);
+                        }
                     }
                 }
             }

@@ -818,13 +818,9 @@ public:
             for (int t = 1; t < eval_block; ++t) {
                 cand_ids[t] = std::move(sub_ids[t - 1]);
                 cand_unary[t] = std::move(sub_vals[t - 1]);
-                // v1.6.0: GPU top-16 теперь отдаёт сырые логиты (softcap убран из
-                // compute_batch_topk16_from_hidden как строго монотонная функция). Применяем
-                // softcap на CPU к 16 кандидатам, восстанавливая оригинальную семантику
-                // для scores и порога уверенности p_min (формула совпадает с GPU-ядром).
-                for (int j = 0; j < TOP_K; ++j) {
-                    cand_unary[t][j] = LOGIT_SOFTCAP * std::tanh(cand_unary[t][j] * LOGIT_SCALE / LOGIT_SOFTCAP);
-                }
+                // v1.6.0: softcap применяется на GPU в compute_batch_topk16_from_hidden до отбора
+                // top-16 (как в v1.5.0), поэтому cand_unary уже содержит softcap-значения —
+                // CPU-пересчёт LOGIT_SOFTCAP*tanh(...) здесь не нужен (избегаем двойного softcap).
             }
         }
         active_block = eval_block;
