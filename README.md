@@ -146,19 +146,19 @@ g++ -O3 -std=c++20 -pthread tools/gguf2glim.cpp -o build/gguf2glim
 
 ### Limitations
 
-**Note:** `gguf2glim` provides a **complete GGUF parser** (header, KV metadata, tensor info) and **GGML dequantization** (F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K), but **tensor data reading and .glim file writing are not yet implemented**.
+**Note:** `gguf2glim` provides a **complete GGUF parser** (header, KV metadata, tensor info), **GGML dequantization** (F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K), **tensor reading**, and **.glim file writing**.
 
 **Implemented:**
 - ✅ Full GGUF v2/v3 parser (header, KV metadata, tensor info)
 - ✅ GGML dequantization for all major quantization types
 - ✅ BlockQ4W64 quantization (exact match with `src/model_spec.hpp`)
 - ✅ Tokenizer export (vocab.bin, merges.bin in exact format)
+- ✅ Tensor data reading from GGUF files
+- ✅ .glim file writing with GlimHeader and aligned data
 - ✅ Multithreaded architecture with `std::thread`
 
 **Not yet implemented:**
-- ❌ Tensor data reading from GGUF files
-- ❌ Tensor slicing for TP=2 / PP=2 modes
-- ❌ .glim file writing with GlimHeader and aligned data
+- ❌ Tensor slicing for TP=2 / PP=2 modes (all tensors go to shard0)
 - ❌ DFlash-2 drafter conversion
 
-**Recommendation:** Use the Python converter (`tools/convert_gguf_to_glim.py`) for actual model conversion. The C++ implementation serves as a reference for GGUF parsing and quantization algorithms.
+**Recommendation:** Use the Python converter (`tools/convert_gguf_to_glim.py`) for production use with full TP/PP support. The C++ implementation serves as a reference for GGUF parsing and quantization algorithms.
