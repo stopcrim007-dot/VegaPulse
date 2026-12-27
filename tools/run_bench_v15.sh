@@ -56,7 +56,7 @@ run_bench() {
     
     echo "Running benchmark: $label (ctx=$ctx)..."
     
-    # Run vegapulse-cli and capture output
+    # Run vegapulse-cli and capture output (including stderr)
     output=$(/work/build/vegapulse-cli \
         --weights "$WEIGHTS_DIR" \
         --prompt "$prompt_file" \
@@ -64,25 +64,46 @@ run_bench() {
         --tokens 128 \
         --spec 2>&1)
     
+    # Check if command failed
+    if [ $? -ne 0 ]; then
+        echo "  ✗ ERROR: vegapulse-cli failed for ctx=$ctx"
+        echo "$output" | tail -20
+        return 1
+    fi
+    
     # Parse metrics from [perf] lines
-    # Expected format: [perf] Prefill <toks> tokens in <time>s (<tps> tok/s)
-    #                  [perf] Generated <toks> tokens in <time>s (<tps> tok/s, <ms/tok> ms/tok, <tok/step> tok/step)
+    # Format: [perf] Prefill <toks> tokens in <ms> ms -> <tps> tok/s
+    #         [perf] Generated <toks> tokens in <ms> ms -> <tps> tok/s (avg <ms/tok> ms/tok, avg <tok/step> tok/step)
     
-    prefill_toks=$(echo "$output" | grep -oE '\[perf\] Prefill [0-9]+' | grep -oE '[0-9]+' | head -1)
-    ttft_s=$(echo "$output" | grep -oE '\[perf\] Prefill.*in [0-9]+\.[0-9]+s' | grep -oE '[0-9]+\.[0-9]+' | head -1)
-    prefill_tps=$(echo "$output" | grep -oE '\[perf\] Prefill.*\([0-9]+\.[0-9]+ tok/s\)' | grep -oE '[0-9]+\.[0-9]+' | head -1)
+    # Extract Prefill metrics
+    prefill_line=$(echo "$output" | grep '\[perf\] Prefill' | head -1)
+    if [ -n "$prefill_line" ]; then
+        prefill_toks=$(echo "$prefill_line" | sed -n 's/.*Prefill \([0-9]*\) tokens.*/\1/p')
+        prefill_ms=$(echo "$prefill_line" | sed -n 's/.*in \([0-9.]*\) ms.*/\1/p')
+        prefill_tps=$(echo "$prefill_line" | sed -n 's/.*-> \([0-9.]*\) tok\/s.*/\1/p')
+        # Calculate TTFT from ms
+        if [ -n "$prefill_ms" ]; then
+            ttft_s=$(echo "scale=2; $prefill_ms / 1000" | bc)
+        else
+            ttft_s="N/A"
+        fi
+    else
+        prefill_toks="N/A"
+        ttft_s="N/A"
+        prefill_tps="N/A"
+    fi
     
-    decode_tps=$(echo "$output" | grep -oE '\[perf\] Generated.*\([0-9]+\.[0-9]+ tok/s' | grep -oE '[0-9]+\.[0-9]+' | head -1)
-    ms_per_tok=$(echo "$output" | grep -oE '\[perf\] Generated.*[0-9]+\.[0-9]+ ms/tok' | grep -oE '[0-9]+\.[0-9]+' | head -1)
-    tok_per_step=$(echo "$output" | grep -oE '\[perf\] Generated.*[0-9]+\.[0-9]+ tok/step' | grep -oE '[0-9]+\.[0-9]+' | head -1)
-    
-    # Default values if parsing fails
-    prefill_toks=${prefill_toks:-"N/A"}
-    ttft_s=${ttft_s:-"N/A"}
-    prefill_tps=${prefill_tps:-"N/A"}
-    decode_tps=${decode_tps:-"N/A"}
-    ms_per_tok=${ms_per_tok:-"N/A"}
-    tok_per_step=${tok_per_step:-"N/A"}
+    # Extract Generated metrics
+    gen_line=$(echo "$output" | grep '\[perf\] Generated' | head -1)
+    if [ -n "$gen_line" ]; then
+        decode_tps=$(echo "$gen_line" | sed -n 's/.*-> \([0-9.]*\) tok\/s.*/\1/p')
+        ms_per_tok=$(echo "$gen_line" | sed -n 's/.*avg \([0-9.]*\) ms\/tok.*/\1/p')
+        tok_per_step=$(echo "$gen_line" | sed -n 's/.*avg \([0-9.]*\) tok\/step.*/\1/p')
+    else
+        decode_tps="N/A"
+        ms_per_tok="N/A"
+        tok_per_step="N/A"
+    fi
     
     # Append to results file
     echo "| $ctx | $prefill_tps | $ttft_s | 128 | **$decode_tps** | $ms_per_tok | $tok_per_step |" >> "$OUTPUT_FILE"
