@@ -20,3 +20,6 @@ target_include_directories(vegapulse-cli PRIVATE src)
 target_include_directories(vegapulse-cli PRIVATE /opt/rocm/include)
 target_link_directories(vegapulse-cli PRIVATE /opt/rocm/lib)
 target_link_libraries(vegapulse-cli PRIVATE rocblas)
+
+add_executable(test_tokenizer tests/test_tokenizer.cpp)
+target_include_directories(test_tokenizer PRIVATE src)

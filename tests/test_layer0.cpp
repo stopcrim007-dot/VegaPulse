@@ -42,9 +42,34 @@ LoadedShard load_glim_to_gpu(const std::string& path, int gpu_id) {
         buf.resize(info.size_bytes);
         f.seekg(info.offset, std::ios::beg);
         f.read(reinterpret_cast<char*>(buf.data()), info.size_bytes);
+        
+        // v1.5.1: распаковка BlockQ4W64Disk (34B) -> BlockQ4W64 (36B) для Q4_W64
         void* d_ptr = nullptr;
-        GLIM_HIP_CHECK(hipMalloc(&d_ptr, info.size_bytes));
-        GLIM_HIP_CHECK(hipMemcpy(d_ptr, buf.data(), info.size_bytes, hipMemcpyHostToDevice));
+        size_t upload_size = info.size_bytes;
+        std::vector<uint8_t> upload_buf;
+        
+        if (info.dtype == static_cast<uint32_t>(GlimDType::Q4_W64)) {
+            // Считаем количество блоков (64 веса на блок)
+            size_t num_blocks = info.size_bytes / sizeof(BlockQ4W64Disk);
+            upload_buf.resize(num_blocks * sizeof(BlockQ4W64));
+            
+            const BlockQ4W64Disk* disk_blocks = reinterpret_cast<const BlockQ4W64Disk*>(buf.data());
+            BlockQ4W64* vram_blocks = reinterpret_cast<BlockQ4W64*>(upload_buf.data());
+            
+            for (size_t i = 0; i < num_blocks; ++i) {
+                vram_blocks[i].d_fp16 = disk_blocks[i].d_fp16;
+                vram_blocks[i].pad = 0;  // выравнивание
+                std::memcpy(vram_blocks[i].qs, disk_blocks[i].qs, 32);
+            }
+            
+            upload_size = upload_buf.size();
+            GLIM_HIP_CHECK(hipMalloc(&d_ptr, upload_size));
+            GLIM_HIP_CHECK(hipMemcpy(d_ptr, upload_buf.data(), upload_size, hipMemcpyHostToDevice));
+        } else {
+            GLIM_HIP_CHECK(hipMalloc(&d_ptr, upload_size));
+            GLIM_HIP_CHECK(hipMemcpy(d_ptr, buf.data(), upload_size, hipMemcpyHostToDevice));
+        }
+        
         shard.d_ptrs[info.name] = d_ptr;
     }
     return shard;

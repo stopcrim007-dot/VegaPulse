@@ -34,13 +34,14 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 
 ---
 
-### 🆕 v1.5.0 — INT8 PCIe AllReduce, 64-bit Q8 Loads, Fused LM Head Argmax, DFlash HIP Graphs
+### 🆕 v1.5.0 — INT8 PCIe AllReduce, 64-bit Q8 Loads, Fused LM Head Argmax, DFlash HIP Graphs, IDE-Agent Ready
 
 * **Peak decode record: `54.93–56.58 tok/s`** (`17.67–18.21 ms/tok`), speculative step duration **`46.1 ms`** — **`17.7%` faster** than v1.2.0 and **`+49.3%` faster** than baseline `llama.cpp`. Short-prompt prefill: **`120.39 tok/s`**.
 * **8-bit block-compressed PCIe AllReduce (`CommBlockQ8`, `68B`)** across all `64` CUs: `FP16 → INT8` with per-block (64-element) scaling cuts desktop PCIe x16+x4 bus traffic by **`47%`** with no accuracy loss.
 * **Adjacent `BlockQ8W64` layout + 36-byte aligned `BlockQ4W64` in VRAM:** all `sdot4` kernels switch to 64-bit `global_load_dwordx2` (`uint2`) and 32-bit `global_load_dword` loads for better HBM2 coalescing on `gfx906`.
 * **Fused LM Head Argmax (`gemm_q4_q8_2row_argmax_kernel`):** Top-1 search is built into the GEMM epilogue — eliminates the `808 KB` logits write/read in HBM2 and the separate `verifier_top1_stage1_kernel` launch.
 * **Two single-GPU HIP Graphs (`g_draft_exec` + `g_enc_inject_exec`) + offline `Q8` (`sdot4`) for the `DFlash-2` drafter on `GPU0`:** the whole `encode_inject_dev` pipeline (18 sequential kernel launches) replays as a single `hipGraphLaunch`.
+* **IDE-Agent Ready (Cline / Roo Code / OpenCode):** full multi-turn `messages[]` parser with native Muse-Glimmer special tokens, **Prefix Caching** (instant KV-cache reuse for system prompts, up to `87–99%` hit rate with `SWA_WINDOW = 2048` ring-buffer protection), and model reasoning split into `reasoning_content` field (OpenAI-compatible).
 
 ---
 
@@ -50,7 +51,7 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 * **Split Decode / Prefill Kernel Dispatch (`dec4` vs `pf8`):**
   * **Decode (`batch <= 4`):** 8-VGPR `2-Row sdot4` maximizes SIMD wave occupancy (`22.13 ms/tok`).
   * **Batched Prefill (`chunk = 256`):** 2D-grid `sdot4` with local VRAM embedding lookup (`embed_lookup_rmsnorm_kernel`) reaches **`145.67 tok/s`** (`4.2×` faster than token-by-token prefill).
-* **Vectorized `__half2` Top-1 Argmax Verifier:** skips the `scale·tanh` softcap pass (monotonic — argmax invariant) and the Top-16 sort on the verifier LM Head, and drops the residual 400 KB `h_hidden_snap` PCIe copy — peak **`53.60 tok/s`** (`18.66 ms/tok`).
+* **Vectorized `__half2` Top-1 Argmax Verifier:** skips the `scale·tanh` softcap pass (monotonic — argmax invariant) and the Top-16 sort on the verifier LM Head, and drops the residual 400 KB `h_hidden_snap` PCIe copy — peak **`54.93–56.58 tok/s`** (`17.67–18.21 ms/tok`).
 * **Asymmetric DFlash-2 Speculative Decoding (`6 -> 4` Window):** runs the 5-layer bidirectional `DFlash-2` drafter over an `active_block = 6` context window (`avg 2.46 tok/step`) while verifying `3` draft tokens (`batch = 4`) in the 52-layer model. Zero-PCIe VRAM pipeline keeps `target_feats`, `anchor_embd`, and `block_norm` in `GPU0` HBM2.
 * **Custom Consumer-Board PCIe `AllReduce` (`comm_b760.hpp`):** overcomes disabled P2P (`can_peer == 0`) on B760/consumer chipsets via pinned host buffers and `wave64` grid sizing (`64` threads/block across all `64` CUs).
 * **Hybrid Hardware-Quantized KV-Cache (`Global + SWA`, `Q8_0`):** interleaved Global Attention (`128K` context) and Sliding Window Attention (`2048` slots) with instant speculative rollback; int8 + per-head `half2` scale (`char2` I/O) cuts KV VRAM to **`442.3 MB` per GPU @ 128K** (vs `871 MB` FP16) and halves HBM2 read traffic on long contexts.
@@ -83,7 +84,7 @@ podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=uncon
 # Run OpenAI-compatible HTTP server (background)
 podman run -d --name vegapulse-srv --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined -p 8080:8080 \
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
-  /work/build/vegapulse-cli --weights /work/weights --serve 8080 --spec
+  /work/build/vegapulse-cli --weights /work/weights --port 8080 --spec
 ```
 
 ---

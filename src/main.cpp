@@ -277,7 +277,69 @@ int main(int argc, char** argv) {
             return out;
         };
 
-        auto parse_req = [](const std::string& body, std::string& user_msg, int& max_toks, bool& is_stream) {
+        // v1.5.1: разэкранирование JSON-строки (\", \\, \n, \r, \t, \uXXXX -> UTF-8, суррогатные пары)
+        auto json_unescape = [](const std::string& s) {
+            std::string out;
+            out.reserve(s.size());
+            auto append_cp = [&](uint32_t cp) {
+                if (cp < 0x80) out.push_back(static_cast<char>(cp));
+                else if (cp < 0x800) {
+                    out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                } else if (cp < 0x10000) {
+                    out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                } else {
+                    out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                    out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+                    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                }
+            };
+            auto hex4 = [&](size_t k) -> int {
+                int v = 0;
+                for (int j = 0; j < 4 && k + static_cast<size_t>(j) < s.size(); ++j) {
+                    char c = s[k + static_cast<size_t>(j)];
+                    int d = (c >= '0' && c <= '9') ? c - '0' :
+                            (c >= 'a' && c <= 'f') ? c - 'a' + 10 :
+                            (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+                    if (d < 0) return -1;
+                    v = v * 16 + d;
+                }
+                return v;
+            };
+            for (size_t k = 0; k < s.size(); ++k) {
+                if (s[k] != '\\' || k + 1 >= s.size()) { out.push_back(s[k]); continue; }
+                ++k;
+                char c = s[k];
+                if (c == 'n') out.push_back('\n');
+                else if (c == 'r') out.push_back('\r');
+                else if (c == 't') out.push_back('\t');
+                else if (c == 'b') out.push_back('\b');
+                else if (c == 'f') out.push_back('\f');
+                else if (c == '"') out.push_back('"');
+                else if (c == '\\') out.push_back('\\');
+                else if (c == 'u') {
+                    int v = hex4(k + 1);
+                    if (v < 0) { out.push_back('?'); k += 4; continue; }
+                    k += 4;
+                    // Суррогатная пара high+low -> кодпоинт > 0xFFFF
+                    if (v >= 0xD800 && v <= 0xDBFF && k + 6 < s.size() && s[k + 1] == '\\' && s[k + 2] == 'u') {
+                        int v2 = hex4(k + 3);
+                        if (v2 >= 0xDC00 && v2 <= 0xDFFF) {
+                            v = 0x10000 + ((v - 0xD800) << 10) + (v2 - 0xDC00);
+                            k += 6;
+                        }
+                    }
+                    append_cp(static_cast<uint32_t>(v));
+                }
+                else out.push_back(c);
+            }
+            return out;
+        };
+
+        auto parse_req = [&](const std::string& body, std::string& user_msg, std::string& formatted_out, int& max_toks, bool& is_stream) {
             is_stream = body.find("\"stream\": true") != std::string::npos ||
                         body.find("\"stream\":true") != std::string::npos;
             max_toks = 256;
@@ -286,6 +348,105 @@ int main(int argc, char** argv) {
                 size_t num_s = body.find_first_of("0123456789", mt + 13);
                 if (num_s != std::string::npos) max_toks = std::clamp(std::atoi(body.c_str() + num_s), 1, 4096);
             }
+
+            // v1.5.1: полноценный парсер messages[] с поддержкой экранированных символов
+            // Извлекает последовательность {role, content} из массива "messages": [...]
+            size_t msg_start = body.find("\"messages\":");
+            if (msg_start != std::string::npos) {
+                size_t arr_start = body.find('[', msg_start + 11);
+                if (arr_start != std::string::npos) {
+                    // Парсим каждый объект {"role": "...", "content": "..."}
+                    size_t pos = arr_start + 1;
+                    std::vector<std::pair<std::string, std::string>> messages;
+                    
+                    while (pos < body.size()) {
+                        // Пропускаем пробелы и запятые
+                        while (pos < body.size() && (body[pos] == ' ' || body[pos] == ',' || body[pos] == '\n' || body[pos] == '\r' || body[pos] == '\t')) pos++;
+                        if (pos >= body.size() || body[pos] == ']') break;
+                        if (body[pos] != '{') { pos++; continue; }
+                        
+                        size_t obj_start = pos;
+                        int brace_count = 1;
+                        pos++;
+                        while (pos < body.size() && brace_count > 0) {
+                            if (body[pos] == '{') brace_count++;
+                            else if (body[pos] == '}') brace_count--;
+                            else if (body[pos] == '"') {
+                                // Пропускаем строку (включая экранированные символы)
+                                pos++;
+                                while (pos < body.size() && body[pos] != '"') {
+                                    if (body[pos] == '\\') pos++; // пропускаем экранированный символ
+                                    pos++;
+                                }
+                            }
+                            pos++;
+                        }
+                        
+                        std::string obj = body.substr(obj_start, pos - obj_start);
+                        
+                        // Извлекаем role
+                        size_t role_pos = obj.find("\"role\":");
+                        std::string role = "";
+                        if (role_pos != std::string::npos) {
+                            size_t qs = obj.find('"', role_pos + 7);
+                            if (qs != std::string::npos) {
+                                size_t qe = qs + 1;
+                                while (qe < obj.size() && obj[qe] != '"') {
+                                    if (obj[qe] == '\\') qe++;
+                                    qe++;
+                                }
+                                role = json_unescape(obj.substr(qs + 1, qe - qs - 1));
+                            }
+                        }
+                        
+                        // Извлекаем content
+                        size_t content_pos = obj.find("\"content\":");
+                        std::string content = "";
+                        if (content_pos != std::string::npos) {
+                            size_t qs = obj.find('"', content_pos + 10);
+                            if (qs != std::string::npos) {
+                                size_t qe = qs + 1;
+                                while (qe < obj.size() && obj[qe] != '"') {
+                                    if (obj[qe] == '\\') qe++;
+                                    qe++;
+                                }
+                                content = json_unescape(obj.substr(qs + 1, qe - qs - 1));
+                            }
+                        }
+                        
+                        if (!role.empty() && !content.empty()) {
+                            messages.emplace_back(role, content);
+                        }
+                    }
+                    
+                    // Формируем formatted по шаблону Muse-Glimmer (см. tests/test_tokenizer.cpp)
+                    std::string formatted = "<|begin_of_text|>";
+                    for (const auto& [role, content] : messages) {
+                        if (role == "system" || role == "developer") {
+                            formatted += "<|start|>system<|message|>" + content + "<|eot|>";
+                        } else if (role == "user") {
+                            formatted += "<|start|>user<|message|>" + content + "<|eot|>";
+                        } else if (role == "assistant") {
+                            formatted += "<|start|>assistant<|message|>" + content + "<|eot|>";
+                        }
+                    }
+                    formatted += "<|start|>assistant";
+                    
+                    // Сохраняем в user_msg для обратной совместимости (последний user message)
+                    for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+                        if (it->first == "user") {
+                            user_msg = it->second;
+                            break;
+                        }
+                    }
+
+                    // Итоговый шаблон чата — в formatted_out
+                    formatted_out = formatted;
+                    return;
+                }
+            }
+
+            // Fallback: старая логика с одиночным "content":
             size_t cp = body.rfind("\"content\":");
             if (cp != std::string::npos) {
                 size_t qs = body.find('"', cp + 10);
@@ -301,27 +462,108 @@ int main(int argc, char** argv) {
         };
 
         auto run_generation = [&](const std::vector<int>& prompt_ids, int max_toks,
-                                  std::function<void(const std::string&)> on_piece) -> int {
-            engine.kv[0].rollback(0);
-            engine.kv[1].rollback(0);
-            if (use_spec) srv_drafter.kv.cur_len = 0;
+                                  std::function<void(const std::string&)> on_piece,
+                                  std::function<void(const std::string&)> on_reasoning = nullptr) -> int {
+            // v1.5.1: Prefix Caching с защитой кольцевого буфера SWA
+            static std::vector<int> cached_ids;
+            static int cached_next_tok = -1;
+
+            size_t common = 0;
+            while (common < cached_ids.size() && common < prompt_ids.size() && cached_ids[common] == prompt_ids[common]) {
+                ++common;
+            }
+
+            // Защита SWA_WINDOW (2048) и DFLASH_KV_WINDOW (2048)
+            if (common < cached_ids.size() && cached_ids.size() > 2048 && common < (cached_ids.size() - 2048)) {
+                common = 0;
+            }
+            if (common == prompt_ids.size() && common > 0) {
+                common = prompt_ids.size() - 1;
+            }
+
+            // Откат KV-кэшей до common
+            engine.kv[0].rollback(static_cast<int>(common));
+            engine.kv[1].rollback(static_cast<int>(common));
+            if (use_spec) srv_drafter.kv.cur_len = static_cast<int>(common);
 
             int next_tok = static_cast<int>(vocab.bos_id);
-            for (size_t i = 0; i < prompt_ids.size(); ++i) {
-                engine.capture_hidden = use_spec;
-                next_tok = engine.forward_token(prompt_ids[i]);
-                if (use_spec) {
-                    // encode+inject целиком на GPU: без hipStreamSynchronize и хост-копий
-                    srv_drafter.encode_inject_dev(engine.d_hidden_snap[0], static_cast<int>(i));
+            size_t prefill_start = common;
+
+            if (common < prompt_ids.size()) {
+                // Прогоняем только новые токены чанками по 256
+                constexpr size_t PF_CHUNK = 256;
+                for (size_t i = prefill_start; i < prompt_ids.size(); i += PF_CHUNK) {
+                    size_t cnt = std::min(PF_CHUNK, prompt_ids.size() - i);
+                    bool is_last = (i + cnt == prompt_ids.size());
+                    engine.capture_hidden = use_spec;
+                    next_tok = engine.forward_prefill_chunk(prompt_ids.data() + i, static_cast<int>(cnt), is_last);
+                    if (use_spec) {
+                        for (size_t off = 0; off < cnt; off += 16) {
+                            size_t sub = std::min<size_t>(16, cnt - off);
+                            srv_drafter.encode_inject_batch_dev(engine.d_hidden_snap[0] + off * 5 * glimmer::HIDDEN_SIZE, 
+                                                                static_cast<int>(i + off), static_cast<int>(sub));
+                        }
+                    }
                 }
+                engine.capture_hidden = false;
+                
+                // Сохраняем состояние кэша
+                cached_ids = prompt_ids;
+                cached_next_tok = next_tok;
+            } else if (cached_next_tok >= 0) {
+                // Идентичный промпт — используем закэшированный next_tok
+                next_tok = cached_next_tok;
             }
-            engine.capture_hidden = false;
+
+            printf("[cache] prompt=%zu tokens, hit=%zu tokens (%.1f%%), prefill=%zu new tokens\n",
+                   prompt_ids.size(), common, 100.0 * common / prompt_ids.size(), prompt_ids.size() - common);
+
+            // v1.5.1: отслеживание состояния мыслей (to=self<|message|>...) для reasoning_content
+            bool in_thought = true;
+            std::string channel_state; // накопленный текст канала после <|start|>assistant
 
             int gen = 0;
             if (!use_spec) {
                 while (gen < max_toks) {
                     if (static_cast<uint32_t>(next_tok) == vocab.eos_id || next_tok == 200008) break;
-                    on_piece(vocab.decode_token(next_tok));
+                    
+                    std::string token_str = vocab.decode_token(next_tok);
+                    
+                    // Отслеживаем состояние канала
+                    if (in_thought) {
+                        channel_state += token_str;
+                        // Ищем переход на канал пользователя: <|start|>assistant...<|message|>
+                        if (channel_state.find("<|start|>assistant") != std::string::npos) {
+                            // После <|start|>assistant может быть <|recipient|>user и затем <|message|>
+                            size_t start_pos = channel_state.find("<|start|>assistant");
+                            size_t msg_pos = channel_state.find("<|message|>", start_pos);
+                            if (msg_pos != std::string::npos) {
+                                // Канал переключен на пользователя — извлекаем текст после <|message|>
+                                in_thought = false;
+                                std::string user_text = channel_state.substr(msg_pos + 11);
+                                if (!user_text.empty()) on_piece(user_text);
+                                channel_state.clear();
+                                gen++;
+                                next_tok = engine.forward_token(next_tok);
+                                continue;
+                            }
+                        }
+                        // Если ещё в размышлениях — отправляем в reasoning_content (очищая служебный префикс)
+                        if (on_reasoning && !token_str.empty()) {
+                            std::string clean = token_str;
+                            // Удаляем "to=self<|message|>" и " to=self<|message|>" в начале
+                            if (clean.find("to=self<|message|>") == 0) {
+                                clean = clean.substr(17);
+                            } else if (clean.find(" to=self<|message|>") == 0) {
+                                clean = clean.substr(18);
+                            }
+                            if (!clean.empty()) on_reasoning(clean);
+                        }
+                    } else {
+                        // Уже в канале пользователя — отправляем в content
+                        on_piece(token_str);
+                    }
+                    
                     gen++;
                     next_tok = engine.forward_token(next_tok);
                 }
@@ -334,7 +576,34 @@ int main(int argc, char** argv) {
 
                 while (gen < max_toks) {
                     if (static_cast<uint32_t>(cur_tok) == vocab.eos_id || cur_tok == 200008) break;
-                    on_piece(vocab.decode_token(cur_tok));
+                    
+                    std::string token_str = vocab.decode_token(cur_tok);
+                    
+                    // Отслеживаем состояние канала (speculative decoding)
+                    if (in_thought) {
+                        channel_state += token_str;
+                        // Ищем переход на канал пользователя: <|start|>assistant...<|message|>
+                        if (channel_state.find("<|start|>assistant") != std::string::npos) {
+                            size_t start_pos = channel_state.find("<|start|>assistant");
+                            size_t msg_pos = channel_state.find("<|message|>", start_pos);
+                            if (msg_pos != std::string::npos) {
+                                in_thought = false;
+                                std::string user_text = channel_state.substr(msg_pos + 11);
+                                if (!user_text.empty()) on_piece(user_text);
+                                channel_state.clear();
+                                gen++;
+                                // Пропускаем speculative decoding для этого токена
+                                cur_tok = accepted.empty() ? cur_tok : accepted[0];
+                                continue;
+                            }
+                        }
+                        if (on_reasoning && !token_str.empty()) {
+                            on_reasoning(token_str);
+                        }
+                    } else {
+                        on_piece(token_str);
+                    }
+                    
                     gen++;
                     if (gen >= max_toks) break;
 
@@ -358,7 +627,38 @@ int main(int argc, char** argv) {
                             cur_tok = accepted[a];
                             break;
                         }
-                        on_piece(vocab.decode_token(accepted[a]));
+                        
+                        std::string acc_str = vocab.decode_token(accepted[a]);
+                        
+                        // Отслеживаем состояние канала для speculative токенов
+                        if (in_thought) {
+                            channel_state += acc_str;
+                            if (channel_state.find("<|start|>assistant") != std::string::npos) {
+                                size_t start_pos = channel_state.find("<|start|>assistant");
+                                size_t msg_pos = channel_state.find("<|message|>", start_pos);
+                                if (msg_pos != std::string::npos) {
+                                    in_thought = false;
+                                    std::string user_text = channel_state.substr(msg_pos + 11);
+                                    if (!user_text.empty()) on_piece(user_text);
+                                    channel_state.clear();
+                                    gen++;
+                                    continue;
+                                }
+                            }
+                            if (on_reasoning && !acc_str.empty()) {
+                                std::string clean = acc_str;
+                                // Удаляем "to=self<|message|>" и " to=self<|message|>" в начале
+                                if (clean.find("to=self<|message|>") == 0) {
+                                    clean = clean.substr(17);
+                                } else if (clean.find(" to=self<|message|>") == 0) {
+                                    clean = clean.substr(18);
+                                }
+                                if (!clean.empty()) on_reasoning(clean);
+                            }
+                        } else {
+                            on_piece(acc_str);
+                        }
+                        
                         gen++;
                     }
                     if (static_cast<uint32_t>(cur_tok) == vocab.eos_id || cur_tok == 200008) break;
@@ -377,36 +677,61 @@ int main(int argc, char** argv) {
         });
 
         server.route_stream("POST", "/v1/chat/completions", [&](const glimmer::HttpRequest& req, int fd) -> bool {
-            std::string user_msg; int max_toks = 256; bool is_stream = false;
-            parse_req(req.body, user_msg, max_toks, is_stream);
+            std::string user_msg, formatted; int max_toks = 256; bool is_stream = false;
+            parse_req(req.body, user_msg, formatted, max_toks, is_stream);
             if (!is_stream) return false;
 
-            std::string formatted = "<|turn|>user\n" + user_msg + "\n<|turn|>model\n<|thought|>\n\n";
-            std::vector<int> prompt_ids = tokenizer.encode(formatted, true);
+            // v1.5.1: formatted из парсера messages[]; fallback — одиночный user-шаблон
+            if (formatted.empty()) formatted = "<|begin_of_text|><|start|>user<|message|>" + user_msg + "<|eot|><|start|>assistant";
+
+            std::vector<int> prompt_ids = tokenizer.encode(formatted, false);
             glimmer::HttpServer::begin_sse(fd);
-            run_generation(prompt_ids, max_toks, [&](const std::string& piece) {
-                if (!piece.empty()) {
-                    glimmer::HttpServer::send_sse_chunk(fd,
-                        R"({"id":"chatcmpl-glim","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":")" +
-                        escape_json(piece) + R"("}}]})");
-                }
-            });
+            
+            std::string reasoning_text; // накопленные размышления для SSE
+            
+            run_generation(prompt_ids, max_toks, 
+                [&](const std::string& piece) {
+                    // Контент для пользователя
+                    if (!piece.empty()) {
+                        glimmer::HttpServer::send_sse_chunk(fd,
+                            R"({"id":"chatcmpl-glim","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":")" +
+                            escape_json(piece) + R"("}}]})");
+                    }
+                },
+                [&](const std::string& reasoning_piece) {
+                    // Размышления модели (reasoning_content)
+                    if (!reasoning_piece.empty()) {
+                        reasoning_text += reasoning_piece;
+                        glimmer::HttpServer::send_sse_chunk(fd,
+                            R"({"id":"chatcmpl-glim","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning_content":")" +
+                            escape_json(reasoning_piece) + R"("}}]})");
+                    }
+                });
+            
             glimmer::HttpServer::send_sse_chunk(fd, R"({"id":"chatcmpl-glim","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})");
             glimmer::HttpServer::send_all(fd, "data: [DONE]\n\n");
             return true;
         });
 
         server.route("POST", "/v1/chat/completions", [&](const glimmer::HttpRequest& req) {
-            std::string user_msg; int max_toks = 256; bool is_stream = false;
-            parse_req(req.body, user_msg, max_toks, is_stream);
-            std::string formatted = "<|turn|>user\n" + user_msg + "\n<|turn|>model\n<|thought|>\n\n";
-            std::vector<int> prompt_ids = tokenizer.encode(formatted, true);
+            std::string user_msg, formatted; int max_toks = 256; bool is_stream = false;
+            parse_req(req.body, user_msg, formatted, max_toks, is_stream);
+            // v1.5.1: formatted из парсера messages[]; fallback — одиночный user-шаблон
+            if (formatted.empty()) formatted = "<|begin_of_text|><|start|>user<|message|>" + user_msg + "<|eot|><|start|>assistant";
+            std::vector<int> prompt_ids = tokenizer.encode(formatted, false);
             std::string full_text;
-            int gen = run_generation(prompt_ids, max_toks, [&](const std::string& piece) { full_text += piece; });
+            std::string reasoning_text;
+            
+            int gen = run_generation(prompt_ids, max_toks, 
+                [&](const std::string& piece) { full_text += piece; },
+                [&](const std::string& reasoning_piece) { reasoning_text += reasoning_piece; });
 
             glimmer::HttpResponse resp;
-            resp.body = R"({"id":"chatcmpl-glim","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":")" +
-                        escape_json(full_text) + R"("},"finish_reason":"stop"}],"usage":{"prompt_tokens":)" +
+            resp.body = R"({"id":"chatcmpl-glim","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant")";
+            if (!reasoning_text.empty()) {
+                resp.body += R"(,"reasoning_content":")" + escape_json(reasoning_text) + R"(")";
+            }
+            resp.body += R"(,"content":")" + escape_json(full_text) + R"("},"finish_reason":"stop"}],"usage":{"prompt_tokens":)" +
                         std::to_string(prompt_ids.size()) + R"(,"completion_tokens":)" + std::to_string(gen) +
                         R"(,"total_tokens":)" + std::to_string(prompt_ids.size() + gen) + R"(}})";
             return resp;

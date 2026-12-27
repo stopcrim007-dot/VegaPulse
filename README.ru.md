@@ -31,13 +31,14 @@
 
 ---
 
-### 🆕 v1.5.0 — INT8 PCIe AllReduce, 64-битные Q8-загрузки, встроенный Argmax LM Head, HIP Graph драфтера
+### 🆕 v1.5.0 — INT8 PCIe AllReduce, 64-битные Q8-загрузки, встроенный Argmax LM Head, HIP Graph драфтера, готовность к IDE-агентам
 
 * **Рекордная скорость генерации: `54.93–56.58 tok/s`** (`17.67–18.21 мс/ток`), длительность спекулятивного шага **`46.1 мс`** — на **`17.7%` быстрее** v1.2.0 и на **`+49.3%` быстрее** базового `llama.cpp`. Prefill на коротком промпте: **`120.39 tok/s`**.
 * **8-битное блочное сжатие PCIe AllReduce (`CommBlockQ8`, `68B`)** на всех `64` CU: `FP16 → INT8` с поблочным (64 элемента) масштабированием сокращает трафик десктопной шины PCIe x16+x4 на **`47%`** без потери точности.
 * **Смежная раскладка `BlockQ8W64` + 36-байтное выравнивание `BlockQ4W64` в VRAM:** переход на 64-битные `global_load_dwordx2` (`uint2`) и 32-битные `global_load_dword` во всех `sdot4`-ядрах — лучший коалесинг HBM2 на `gfx906`.
 * **Встроенный `Argmax` в эпилоге LM Head (`gemm_q4_q8_2row_argmax_kernel`):** поиск Top-1 встроен прямо в GEMM-ядро — исключены запись/чтение `808 КБ` логитов в HBM2 и отдельный запуск `verifier_top1_stage1_kernel`.
 * **Два одноплатных `HIP Graph` (`g_draft_exec` + `g_enc_inject_exec`) + офлайн-`Q8` (`sdot4`) для драфтера `DFlash-2` на `GPU0`:** весь конвейер `encode_inject_dev` (18 последовательных запусков ядер) реплеится одним `hipGraphLaunch`.
+* **Готовность к IDE-агентам (Cline / Roo Code / OpenCode):** полноценный парсер многошагового диалога `messages[]` с родными спецтокенами Muse-Glimmer, **Prefix Caching** (мгновенное переиспользование KV-кэша системного промпта до `87–99%` с защитой окна `SWA_WINDOW = 2048`) и разделение размышлений модели в поле `reasoning_content` (OpenAI-совместимо).
 
 ---
 
@@ -47,7 +48,7 @@
 * **Раздельная диспетчеризация ядер для Decode и Prefill (`dec4` и `pf8`):**
   * **Decode (`batch <= 4`):** компактное 8-регистровое ядро `2-Row sdot4` максимизирует occupancy волн на SIMD (`22.13 мс/ток`).
   * **Пакетный Prefill (`chunk = 256`):** 2D-грид `sdot4` с локальным поиском эмбеддингов прямо в VRAM (`embed_lookup_rmsnorm_kernel`) выходит на **`145.67 tok/s`** (в **4.2 раза** быстрее по-токенного префилла).
-* **Векторизованный Top-1 Argmax верификатора на `__half2`:** пропускает проход `scale·tanh` softcap (монотонен — argmax не меняется) и сортировку Top-16 на верификаторе LM Head, убирает остаточную PCIe-копию 400 KB `h_hidden_snap` — пик **`53.60 tok/s`** (`18.66 мс/ток`).
+* **Векторизованный Top-1 Argmax верификатора на `__half2`:** пропускает проход `scale·tanh` softcap (монотонен — argmax не меняется) и сортировку Top-16 на верификаторе LM Head, убирает остаточную PCIe-копию 400 KB `h_hidden_snap` — пик **`54.93–56.58 tok/s`** (`17.67–18.21 мс/ток`).
 * **Асимметричное окно спекуляции DFlash-2 (`6 -> 4`):** 5-слойный двунаправленный драфтер `DFlash-2` работает на окне `active_block = 6` (`avg 2.46 tok/step`), тогда как 52-слойный верификатор и `LM Head` проверяют только `3` черновых токена (`batch = 4`). Zero-PCIe конвейер удерживает `target_feats`, `anchor_embd` и `block_norm` в HBM2 `GPU0`.
 * **Кастомный PCIe `AllReduce` для десктопных чипсетов (`comm_b760.hpp`):** обходит отсутствие аппаратного P2P (`can_peer == 0`) на чипсетах B760 через pinned host-буферы и размерность блока `wave64` (`64` потока под все `64` CU карты).
 * **Гибридный аппаратно-квантованный KV-кэш (`Global + SWA`, `Q8_0`):** чередующиеся слои Global Attention (`128K` контекст) и Sliding Window Attention (`2048` слотов) с мгновенным откатом (`rollback`); int8 + `half2`-scale на голову (`char2` I/O) срезают VRAM KV-кэша до **`442.3 MB` на GPU @ 128K** (против `871 MB` FP16) и вдвое уменьшают трафик чтения HBM2 на длинном контексте.
@@ -80,7 +81,7 @@ podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=uncon
 # Запуск OpenAI-совместимого HTTP-сервера в фоне
 podman run -d --name vegapulse-srv --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined -p 8080:8080 \
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
-  /work/build/vegapulse-cli --weights /work/weights --serve 8080 --spec
+  /work/build/vegapulse-cli --weights /work/weights --port 8080 --spec
 ```
 
 ---
