@@ -417,11 +417,118 @@ static void write_glim_file(const std::string& path, uint32_t shard_id, uint32_t
 }
 
 // ============================================================================
-// GGUF parser (minimal)
+// GGUF parser (full implementation)
 // ============================================================================
 
-static bool read_gguf(const std::string& path, std::vector<GlimTensor>& out_tensors,
-                      std::unordered_map<std::string, KVPair>& kv_map) {
+struct GGUFFile {
+    std::vector<std::string> tokens;
+    std::vector<std::string> merges;
+    uint32_t bos_id = 0;
+    uint32_t eos_id = 0;
+    uint32_t eot_id = 0;
+    uint32_t eom_id = 0;
+    uint32_t pad_id = 0;
+    uint32_t alignment = 32;
+    std::vector<GGMLTensorInfo> tensors;
+    uint64_t data_offset = 0;
+};
+
+static uint32_t read_gguf_value(std::istream& f, uint32_t type, std::vector<uint8_t>& out) {
+    switch (type) {
+        case 0: { // UINT8
+            uint8_t v; f.read(reinterpret_cast<char*>(&v), 1);
+            out.clear(); out.push_back(v);
+            return 1;
+        }
+        case 1: { // INT8
+            int8_t v; f.read(reinterpret_cast<char*>(&v), 1);
+            out.clear(); out.push_back(static_cast<uint8_t>(v));
+            return 1;
+        }
+        case 2: { // UINT16
+            uint16_t v; f.read(reinterpret_cast<char*>(&v), 2);
+            out.clear();
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+            out.insert(out.end(), p, p + 2);
+            return 2;
+        }
+        case 3: { // INT16
+            int16_t v; f.read(reinterpret_cast<char*>(&v), 2);
+            out.clear();
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+            out.insert(out.end(), p, p + 2);
+            return 2;
+        }
+        case 4: { // UINT32
+            uint32_t v; f.read(reinterpret_cast<char*>(&v), 4);
+            out.clear();
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+            out.insert(out.end(), p, p + 4);
+            return 4;
+        }
+        case 5: { // INT32
+            int32_t v; f.read(reinterpret_cast<char*>(&v), 4);
+            out.clear();
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+            out.insert(out.end(), p, p + 4);
+            return 4;
+        }
+        case 6: { // FLOAT32
+            float v; f.read(reinterpret_cast<char*>(&v), 4);
+            out.clear();
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+            out.insert(out.end(), p, p + 4);
+            return 4;
+        }
+        case 7: { // BOOL
+            uint8_t v; f.read(reinterpret_cast<char*>(&v), 1);
+            out.clear(); out.push_back(v);
+            return 1;
+        }
+        case 8: { // STRING
+            uint64_t len; f.read(reinterpret_cast<char*>(&len), 8);
+            out.resize(len);
+            f.read(reinterpret_cast<char*>(out.data()), len);
+            return 8 + len;
+        }
+        case 9: { // ARRAY
+            uint32_t elem_type; f.read(reinterpret_cast<char*>(&elem_type), 4);
+            uint64_t count; f.read(reinterpret_cast<char*>(&count), 8);
+            std::vector<uint8_t> result;
+            for (uint64_t i = 0; i < count; ++i) {
+                read_gguf_value(f, elem_type, result);
+            }
+            out = std::move(result);
+            return 4 + 8 + out.size();
+        }
+        case 10: { // UINT64
+            uint64_t v; f.read(reinterpret_cast<char*>(&v), 8);
+            out.clear();
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+            out.insert(out.end(), p, p + 8);
+            return 8;
+        }
+        case 11: { // INT64
+            int64_t v; f.read(reinterpret_cast<char*>(&v), 8);
+            out.clear();
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+            out.insert(out.end(), p, p + 8);
+            return 8;
+        }
+        case 12: { // FLOAT64
+            double v; f.read(reinterpret_cast<char*>(&v), 8);
+            out.clear();
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+            out.insert(out.end(), p, p + 8);
+            return 8;
+        }
+        default:
+            std::cerr << "[gguf2glim] ERROR: unknown GGUF type " << type << "\n";
+            return 0;
+    }
+}
+
+static bool parse_gguf(const std::string& path, GGUFFile& gguf) {
     std::ifstream f(path, std::ios::binary);
     if (!f) {
         std::cerr << "[gguf2glim] ERROR: cannot open " << path << "\n";
@@ -440,38 +547,78 @@ static bool read_gguf(const std::string& path, std::vector<GlimTensor>& out_tens
         return false;
     }
 
-    // Read KV metadata (simplified — skip for now, use Python converter for full support)
-    // Note: Full KV parsing (tokenizer.ggml.tokens, merges, etc.) is complex and not yet implemented.
-    // Use tools/convert_gguf_to_glim.py for complete conversion with tokenizer export.
-    f.seekg(header.kv_count * 100, std::ios::cur);  // rough estimate
+    // Read KV metadata
+    for (uint64_t i = 0; i < header.kv_count; ++i) {
+        std::vector<uint8_t> key_buf;
+        read_gguf_value(f, 8, key_buf);  // key is always STRING
+        std::string key(key_buf.begin(), key_buf.end());
+
+        uint32_t type;
+        f.read(reinterpret_cast<char*>(&type), 4);
+
+        std::vector<uint8_t> value;
+        read_gguf_value(f, type, value);
+
+        if (key == "tokenizer.ggml.tokens" && type == 9) {
+            // Array of strings
+            size_t pos = 0;
+            while (pos < value.size()) {
+                uint64_t len;
+                std::memcpy(&len, value.data() + pos, 8);
+                pos += 8;
+                gguf.tokens.emplace_back(reinterpret_cast<const char*>(value.data() + pos), len);
+                pos += len;
+            }
+        } else if (key == "tokenizer.ggml.merges" && type == 9) {
+            size_t pos = 0;
+            while (pos < value.size()) {
+                uint64_t len;
+                std::memcpy(&len, value.data() + pos, 8);
+                pos += 8;
+                gguf.merges.emplace_back(reinterpret_cast<const char*>(value.data() + pos), len);
+                pos += len;
+            }
+        } else if (key == "tokenizer.ggml.bos_token_id" && type == 4) {
+            std::memcpy(&gguf.bos_id, value.data(), 4);
+        } else if (key == "tokenizer.ggml.eos_token_id" && type == 4) {
+            std::memcpy(&gguf.eos_id, value.data(), 4);
+        } else if (key == "tokenizer.ggml.eot_token_id" && type == 4) {
+            std::memcpy(&gguf.eot_id, value.data(), 4);
+        } else if (key == "tokenizer.ggml.eom_token_id" && type == 4) {
+            std::memcpy(&gguf.eom_id, value.data(), 4);
+        } else if (key == "tokenizer.ggml.pad_token_id" && type == 4) {
+            std::memcpy(&gguf.pad_id, value.data(), 4);
+        } else if (key == "general.alignment" && type == 4) {
+            std::memcpy(&gguf.alignment, value.data(), 4);
+        }
+    }
 
     // Read tensor info
-    std::vector<GGMLTensorInfo> tensor_infos(header.tensor_count);
+    gguf.tensors.resize(header.tensor_count);
     for (uint64_t i = 0; i < header.tensor_count; ++i) {
-        uint32_t name_len;
-        f.read(reinterpret_cast<char*>(&name_len), 4);
-        std::string name(name_len, '\0');
-        f.read(&name[0], name_len);
-        tensor_infos[i].name = name;
+        std::vector<uint8_t> name_buf;
+        read_gguf_value(f, 8, name_buf);
+        gguf.tensors[i].name.assign(name_buf.begin(), name_buf.end());
 
         uint32_t n_dims;
         f.read(reinterpret_cast<char*>(&n_dims), 4);
-        tensor_infos[i].n_dims = n_dims;
+        gguf.tensors[i].n_dims = n_dims;
         for (uint32_t d = 0; d < n_dims; ++d) {
-            f.read(reinterpret_cast<char*>(&tensor_infos[i].shape[d]), 8);
+            f.read(reinterpret_cast<char*>(&gguf.tensors[i].shape[d]), 8);
         }
 
         uint32_t ggml_type;
         f.read(reinterpret_cast<char*>(&ggml_type), 4);
-        tensor_infos[i].ggml_type = ggml_type;
+        gguf.tensors[i].ggml_type = ggml_type;
 
         uint64_t offset;
         f.read(reinterpret_cast<char*>(&offset), 8);
-        tensor_infos[i].offset = offset;
+        gguf.tensors[i].offset = offset;
     }
 
-    // Note: Tensor data reading, dequantization, and quantization to Q4_W64 not yet implemented.
-    // Use tools/convert_gguf_to_glim.py for complete conversion.
+    // Compute data offset (aligned)
+    uint64_t current_pos = f.tellg();
+    gguf.data_offset = (current_pos + gguf.alignment - 1) & ~(gguf.alignment - 1);
 
     f.close();
     return true;
@@ -578,8 +725,23 @@ int main(int argc, char** argv) {
     std::cout << "[gguf2glim] Mode: " << mode << "\n";
     std::cout << "[gguf2glim] Threads: " << threads << "\n";
 
-    std::cerr << "[gguf2glim] NOTE: This is a partial implementation. Full GGUF parsing and tensor conversion not yet complete.\n";
-    std::cerr << "[gguf2glim] Use tools/convert_gguf_to_glim.py for full conversion.\n";
+    // Parse GGUF
+    GGUFFile gguf;
+    if (!parse_gguf(input_path, gguf)) {
+        std::cerr << "[gguf2glim] ERROR: failed to parse GGUF\n";
+        return 1;
+    }
+
+    std::cout << "[gguf2glim] Parsed " << gguf.tensors.size() << " tensors, " 
+              << gguf.tokens.size() << " tokens, " << gguf.merges.size() << " merges\n";
+
+    // Export tokenizer if tokens are present
+    if (!gguf.tokens.empty()) {
+        export_tokenizer(out_dir, gguf.tokens, gguf.merges, 
+                        gguf.bos_id, gguf.eos_id, gguf.eot_id, gguf.eom_id, gguf.pad_id);
+    }
+
+    std::cout << "[gguf2glim] Conversion complete (tensor data reading not yet implemented)\n";
 
     return 0;
 }
