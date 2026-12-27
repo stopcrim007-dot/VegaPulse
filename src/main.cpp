@@ -255,6 +255,11 @@ int main(int argc, char** argv) {
         if (use_spec) {
             srv_drafter.init(0);
             srv_drafter.load(weights_dir + "/dflash_gpu0.glim");
+            // Без-CPU оптимизации (те же, что в CLI --spec): фичи и anchor на GPU,
+            // topk-источник на device (D2D вместо H2D в compute_batch_topk16_from_hidden).
+            srv_drafter.target_feats_on_dev = true;
+            srv_drafter.anchor_on_dev = true;
+            engine.d_gpu0_topk_src = srv_drafter.d_block_norm + glimmer::HIDDEN_SIZE;
             engine.get_raw_token_embd(glimmer::DFLASH_MASK_TOKEN, srv_mask_embd);
         }
 
@@ -302,13 +307,12 @@ int main(int argc, char** argv) {
             if (use_spec) srv_drafter.kv.cur_len = 0;
 
             int next_tok = static_cast<int>(vocab.bos_id);
-            __half enc_buf[glimmer::HIDDEN_SIZE];
             for (size_t i = 0; i < prompt_ids.size(); ++i) {
                 engine.capture_hidden = use_spec;
                 next_tok = engine.forward_token(prompt_ids[i]);
                 if (use_spec) {
-                    srv_drafter.encode(engine.d_hidden_snap[0], enc_buf);
-                    srv_drafter.inject(enc_buf, static_cast<int>(i));
+                    // encode+inject целиком на GPU: без hipStreamSynchronize и хост-копий
+                    srv_drafter.encode_inject_dev(engine.d_hidden_snap[0], static_cast<int>(i));
                 }
             }
             engine.capture_hidden = false;
@@ -325,7 +329,6 @@ int main(int argc, char** argv) {
                 auto lm_cb = [&engine](const __half* h_blk, int cnt, std::vector<std::vector<int>>& ids, std::vector<std::vector<float>>& vals) {
                     engine.compute_batch_topk16_from_hidden(h_blk, cnt, ids, vals);
                 };
-                std::vector<__half> anchor_embd;
                 std::vector<int> accepted;
                 int cur_tok = next_tok;
 
@@ -336,15 +339,14 @@ int main(int argc, char** argv) {
                     if (gen >= max_toks) break;
 
                     int inject_pos = engine.kv[0].cur_seq_len;
-                    engine.get_raw_token_embd(cur_tok, anchor_embd);
-                    auto draft = srv_drafter.draft_block(engine.d_hidden_snap[0], anchor_embd.data(),
+                    const __half* anchor_dev = engine.get_raw_token_embd_dev0_ptr(cur_tok);
+                    auto draft = srv_drafter.draft_block(engine.d_hidden_snap[0], anchor_dev,
                                                          srv_mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, 3);
                     int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
 
-                    for (int a = 0; a < n_acc - 1; ++a) {
-                        const __half* snap_a = engine.d_hidden_snap[0] + static_cast<size_t>(a + 1) * 5 * glimmer::HIDDEN_SIZE;
-                        srv_drafter.encode(snap_a, enc_buf);
-                        srv_drafter.inject(enc_buf, inject_pos + 1 + a);
+                    // Батчевый encode+inject всех принятых draft-токенов на GPU (без CPU-синхронизаций)
+                    if (n_acc > 1) {
+                        srv_drafter.encode_inject_batch_dev(engine.d_hidden_snap[0] + 5 * glimmer::HIDDEN_SIZE, inject_pos + 1, n_acc - 1);
                     }
                     if (n_acc > 1) {
                         const __half* last_snap = engine.d_hidden_snap[0] + static_cast<size_t>(n_acc - 1) * 5 * glimmer::HIDDEN_SIZE;
@@ -440,7 +442,6 @@ int main(int argc, char** argv) {
 
     auto t_pf0 = std::chrono::high_resolution_clock::now();
     int next_tok = static_cast<int>(vocab.bos_id);
-    __half enc_out[glimmer::HIDDEN_SIZE];
     constexpr size_t PF_CHUNK = 256;
     for (size_t i = 0; i < prompt_ids.size(); i += PF_CHUNK) {
         size_t cnt = std::min(PF_CHUNK, prompt_ids.size() - i);
@@ -488,16 +489,15 @@ int main(int argc, char** argv) {
 
             auto t0 = std::chrono::high_resolution_clock::now();
             int inject_pos = engine.kv[0].cur_seq_len;
-            engine.get_raw_token_embd(cur_tok, anchor_embd);
+            const __half* anchor_dev = engine.get_raw_token_embd_dev0_ptr(cur_tok);
 
-            auto draft = drafter.draft_block(engine.d_hidden_snap[0], anchor_embd.data(),
+            auto draft = drafter.draft_block(engine.d_hidden_snap[0], anchor_dev,
                                              mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, 3);
             int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
 
-            for (int a = 0; a < n_acc - 1; ++a) {
-                const __half* snap_a = engine.d_hidden_snap[0] + static_cast<size_t>(a + 1) * 5 * glimmer::HIDDEN_SIZE;
-                drafter.encode(snap_a, enc_out);
-                drafter.inject(enc_out, inject_pos + 1 + a);
+            // Батчевый encode+inject всех принятых draft-токенов на GPU (без CPU-синхронизаций)
+            if (n_acc > 1) {
+                drafter.encode_inject_batch_dev(engine.d_hidden_snap[0] + 5 * glimmer::HIDDEN_SIZE, inject_pos + 1, n_acc - 1);
             }
             if (n_acc > 1) {
                 const __half* last_snap = engine.d_hidden_snap[0] + static_cast<size_t>(n_acc - 1) * 5 * glimmer::HIDDEN_SIZE;

@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v1.2.0](https://img.shields.io/badge/Release-v1.2.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.2.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 53.60 tok/s](https://img.shields.io/badge/Decode-53.60_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v1.3.0](https://img.shields.io/badge/Release-v1.3.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.3.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 53.60 tok/s](https://img.shields.io/badge/Decode-53.60_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -10,6 +10,15 @@
 > **Целевая модель: Muse Glimmer** — 52-слойный плотный каузальный трансформер с гибридным вниманием **Global + Sliding Window Attention** (повторяющийся паттерн `[Local, Local, Local, Global]`, окно 2048 токенов) и словарём на **202 048 токенов**, ускоренный спекулятивным декодером **DFlash-2**.
 
 Проект создан в парадигме **AI-assisted systems engineering**: жёсткие архитектурные инварианты, низкоуровневое профилирование пропускной способности HBM2, регистровые `wave64` ядра без `LDS` и воспроизводимые замеры на реальном железе.
+
+---
+
+### 🆕 v1.3.0 — Ускоренный спекулятивный шаг и без-CPU конвейер DFlash-2
+
+* **Ускорение спекулятивного шага на 14.6%** (52 слоя + драфтер DFlash-2): **`56.0 мс → 47.8 мс`**, пик **`51.46–53.11 tok/s`** на генерациях в 128 токенов.
+* **Без-CPU конвейер DFlash-2, полностью в VRAM:** `anchor_on_dev` (якорь на устройстве, без хостового `memcpy`), `encode_inject_dev` (слитые encode+inject на GPU, без `hipStreamSynchronize`) и батчевый `encode_inject_batch_dev` для принятых черновиков — тот же без-CPU путь теперь управляет и HTTP-сервером (`--port`).
+* **Ускорение prefill и FFN:** `rocBLAS` FP16 GEMM на prefill-чанках (`count >= 32`), слитное ядро `fused_swiglu_quantize_q8_kernel` и побитовые маски слотов (`t & (max_slots-1)`) во внимании Flash-Decoding.
+* **Зафиксированные инварианты:** не включать `-funsafe-math-optimizations` (неточные `expf`/`rsqrtf` роняют принятие DFlash-2 с `3.00` до ~`2.10` tok/step); оставаться в тайле `batch_size = 4` (`2row_reg`) на `gfx906` (большие тайлы дают VGPR spill и деградацию); межкартный захват HIP Graph отключён на ROCm 6.0 (memory faults единого `hipGraphExec_t`) — вместо него прямой запуск ядер.
 
 ---
 

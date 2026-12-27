@@ -310,6 +310,60 @@ public:
     }
 
     // ------------------------------------------------------------------------
+    // Encode + Inject целиком на GPU (target_feats_on_dev == true):
+    // БЕЗ hipStreamSynchronize и БЕЗ копий на хост — K/V gemv читают d_enc_out
+    // напрямую сразу после rmsnorm (порядок гарантируется очередью stream).
+    // ------------------------------------------------------------------------
+    void encode_inject_dev(const __half* target_feats_5x6656, int pos) {
+        GLIM_HIP_CHECK(hipSetDevice(gpu_id));
+
+        // 1. Копируем 5x6656 фич на GPU (D2D, async — хост не участвует)
+        GLIM_HIP_CHECK(hipMemcpyAsync(d_enc_in, target_feats_5x6656, 5 * HIDDEN_SIZE * sizeof(__half),
+                                      hipMemcpyDeviceToDevice, stream));
+
+        // 2. fc: [6656, 33280] Q4 @ [33280] -> d_enc_out
+        hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, stream,
+                           fc, d_enc_in, d_enc_out, HIDDEN_SIZE, 5 * HIDDEN_SIZE);
+
+        // 3. enc_norm: RMSNorm [6656] (in-place в d_enc_out)
+        hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(1), dim3(256), 0, stream,
+                           d_enc_out, enc_norm, d_enc_out, HIDDEN_SIZE, RMS_EPS);
+
+        // 4. Inject: K/V проекции читают d_enc_out напрямую, запись в KV-кэш (позиция pos)
+        int write_slot = pos % kv.max_slots;
+        for (int i = 0; i < DFLASH_LAYERS; ++i) {
+            const auto& L = layers[i];
+
+            // K = attn_k @ d_enc_out [1024, 6656] -> [1024]
+            hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((DFLASH_KV_HEADS * HEAD_DIM + 3) / 4), dim3(256), 0, stream,
+                               L.attn_k, d_enc_out, d_inject_k, DFLASH_KV_HEADS * HEAD_DIM, HIDDEN_SIZE);
+
+            // V = attn_v @ d_enc_out [1024, 6656] -> [1024]
+            hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((DFLASH_KV_HEADS * HEAD_DIM + 3) / 4), dim3(256), 0, stream,
+                               L.attn_v, d_enc_out, d_inject_v, DFLASH_KV_HEADS * HEAD_DIM, HIDDEN_SIZE);
+
+            // K-norm: per-head RMSNorm [8 heads, 128]
+            hipLaunchKernelGGL(dflash_qk_norm_kernel, dim3(DFLASH_KV_HEADS), dim3(64), 0, stream,
+                               nullptr, d_inject_k, nullptr, L.k_norm, 0, DFLASH_KV_HEADS, HEAD_DIM, RMS_EPS);
+
+            // RoPE для K (позиция pos)
+            hipLaunchKernelGGL(dflash_rope_kernel, dim3(DFLASH_KV_HEADS), dim3(64), 0, stream,
+                               d_inject_k, pos, ROPE_THETA);
+
+            // Запись в KV-кэш: [max_slots, 8, 128]
+            size_t kv_off = i * kv.layer_stride() + (static_cast<size_t>(write_slot) * DFLASH_KV_HEADS) * HEAD_DIM;
+            GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_k + kv_off, d_inject_k, DFLASH_KV_HEADS * HEAD_DIM * sizeof(__half),
+                                          hipMemcpyDeviceToDevice, stream));
+            GLIM_HIP_CHECK(hipMemcpyAsync(kv.d_v + kv_off, d_inject_v, DFLASH_KV_HEADS * HEAD_DIM * sizeof(__half),
+                                          hipMemcpyDeviceToDevice, stream));
+        }
+
+        kv.cur_len = std::max(kv.cur_len, pos + 1);
+        // БЕЗ hipStreamSynchronize: очередь stream гарантирует порядок,
+        // а последующий decode_block/topk выровняются на том же stream.
+    }
+
+    // ------------------------------------------------------------------------
     // Inject: K/V проекции из enc_out [6656] -> запись в KV-кэш (позиция pos)
     // ------------------------------------------------------------------------
 
@@ -396,13 +450,11 @@ public:
     // ------------------------------------------------------------------------
     void decode_block(const __half* block_embd_16x6656, __half* out_16x6656, int active_block = DFLASH_BLOCK_SIZE) {
         GLIM_HIP_CHECK(hipSetDevice(gpu_id));
-        if (anchor_on_dev) {
-            GLIM_HIP_CHECK(hipMemcpyAsync(d_block_embd, block_embd_16x6656, HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice, stream));
-            if (active_block > 1) GLIM_HIP_CHECK(hipMemcpyAsync(d_block_embd + HIDDEN_SIZE, block_embd_16x6656 + HIDDEN_SIZE, (active_block - 1) * HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice, stream));
-        } else {
+        // d_block_embd уже заполнен в draft_block; хостовое копирование только для прямого вызова из tests/test_dflash.cpp
+        if (!anchor_on_dev && block_embd_16x6656 != nullptr) {
             GLIM_HIP_CHECK(hipMemcpy(d_block_embd, block_embd_16x6656, active_block * HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice));
         }
-        GLIM_HIP_CHECK(hipMemcpy(d_block_h, d_block_embd, active_block * HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice));
+        GLIM_HIP_CHECK(hipMemcpyAsync(d_block_h, d_block_embd, active_block * HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice, stream));
 
         int pos_base = std::max(0, kv.cur_len - 1);
         int cache_len = kv.cur_len;
@@ -501,19 +553,33 @@ public:
     BlockQ8W64* d_q8_buf = nullptr;
     std::vector<int> draft_block(const __half* target_feats_5x6656, const __half* anchor_embd_6656,
                                  const __half* mask_embd_6656, int pos, int anchor_id = 0,
-                                 TopK16Fn topk_fn = nullptr, float p_min = 0.01f, int max_draft = 7) {
-        int active_block = std::min(DFLASH_BLOCK_SIZE, max_draft); // 8 по умолчанию (1 anchor + 7 draft)
+                                 TopK16Fn topk_fn = nullptr, float p_min = 0.01f, int max_draft = 3) {
+        int active_block = std::min(DFLASH_BLOCK_SIZE, max_draft + 1); // 1 anchor + max_draft draft (max_draft=3 → 4 токена, batch 4 в 2row_reg без VGPR spill)
 
         // 1. Encoder + 2. Inject
-        __half enc_out[6656];
-        encode(target_feats_5x6656, enc_out);
-        inject(enc_out, pos);
+        if (target_feats_on_dev) {
+            // Полностью на GPU: без hipStreamSynchronize и без хост-копий
+            encode_inject_dev(target_feats_5x6656, pos);
+        } else {
+            __half enc_out[6656];
+            encode(target_feats_5x6656, enc_out);
+            inject(enc_out, pos);
+        }
 
         // 3. Build block embeddings: [anchor, MASK x (active_block - 1)]
-        h_block_embd.assign(256 * HIDDEN_SIZE, __half(0));
-        std::memcpy(h_block_embd.data(), anchor_embd_6656, HIDDEN_SIZE * sizeof(__half));
-        for (int t = 1; t < active_block; ++t) {
-            std::memcpy(h_block_embd.data() + t * HIDDEN_SIZE, mask_embd_6656, HIDDEN_SIZE * sizeof(__half));
+        if (anchor_on_dev) {
+            GLIM_HIP_CHECK(hipSetDevice(gpu_id));
+            GLIM_HIP_CHECK(hipMemcpyAsync(d_block_embd, anchor_embd_6656, HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+            for (int t = 1; t < active_block; ++t) {
+                GLIM_HIP_CHECK(hipMemcpyAsync(d_block_embd + t * HIDDEN_SIZE, mask_embd_6656, HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice, stream));
+            }
+        } else {
+            std::memcpy(h_block_embd.data(), anchor_embd_6656, HIDDEN_SIZE * sizeof(__half));
+            for (int t = 1; t < active_block; ++t) {
+                std::memcpy(h_block_embd.data() + t * HIDDEN_SIZE, mask_embd_6656, HIDDEN_SIZE * sizeof(__half));
+            }
+            GLIM_HIP_CHECK(hipSetDevice(gpu_id));
+            GLIM_HIP_CHECK(hipMemcpyAsync(d_block_embd, h_block_embd.data(), active_block * HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice, stream));
         }
 
         // 4. Decode block (прогоняем active_block позиций)

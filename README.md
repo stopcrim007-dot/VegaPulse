@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v1.2.0](https://img.shields.io/badge/Release-v1.2.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.2.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 53.60 tok/s](https://img.shields.io/badge/Decode-53.60_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v1.3.0](https://img.shields.io/badge/Release-v1.3.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.3.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 53.60 tok/s](https://img.shields.io/badge/Decode-53.60_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -13,6 +13,15 @@
 > **Target model: Muse Glimmer** — a 52-layer dense causal transformer with hybrid **Global + Sliding Window Attention** (repeating `[Local, Local, Local, Global]` pattern, 2048-token window) and a **202,048-token** vocabulary, accelerated by the **DFlash-2** speculative decoder.
 
 Built in the paradigm of **AI-assisted systems engineering**: strict architectural invariants, bare-metal HBM2 bandwidth profiling, custom `wave64` register-only kernels, and reproducible benchmarks on real hardware.
+
+---
+
+### 🆕 v1.3.0 — Faster Speculative Step & Zero-CPU DFlash-2 Pipeline
+
+* **14.6% faster speculative step** (52-layer target + DFlash-2 drafter): **`56.0 ms → 47.8 ms`**, peaking at **`51.46–53.11 tok/s`** on 128-token generations.
+* **Zero-CPU DFlash-2 pipeline, fully in VRAM:** `anchor_on_dev` (device-resident anchor embedding, no host `memcpy`), `encode_inject_dev` (fused encode+inject on-GPU, no `hipStreamSynchronize`), and batched `encode_inject_batch_dev` for accepted drafts — the same zero-CPU path now drives the HTTP server (`--port`).
+* **Prefill & FFN speedups:** `rocBLAS` FP16 GEMM on prefill chunks (`count >= 32`), the fused `fused_swiglu_quantize_q8_kernel`, and bitwise slot masks (`t & (max_slots-1)`) in Flash-Decoding attention.
+* **Hard-won invariants:** avoid `-funsafe-math-optimizations` (inexact `expf`/`rsqrtf` collapse DFlash-2 acceptance from `3.00` to ~`2.10` tok/step); stay within the `batch_size = 4` `2row_reg` tile on `gfx906` (larger tiles spill VGPRs and regress); cross-device HIP Graph capture stays off on ROCm 6.0 (single-`hipGraphExec_t` memory faults) in favor of direct kernel launch.
 
 ---
 

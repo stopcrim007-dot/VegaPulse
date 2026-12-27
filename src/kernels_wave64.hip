@@ -266,7 +266,7 @@ __global__ void gated_attn_decode_f16_kernel(
     float max_score = -1e30f, sum_exp = 0.0f, acc0 = 0.0f, acc1 = 0.0f;
 
     for (int t = 0; t < seq_len; ++t) {
-        size_t kv_off = (static_cast<size_t>(t % max_slots) * num_kv_heads + kv_head) * 128;
+        size_t kv_off = (static_cast<size_t>(t & (max_slots - 1)) * num_kv_heads + kv_head) * 128;
         float dot = (q0 * __half2float(k_cache[kv_off + lane]) + q1 * __half2float(k_cache[kv_off + lane + 64])) * scale;
         for (int offset = 32; offset > 0; offset >>= 1) dot += __shfl_down(dot, offset, 64);
         float score = __shfl(dot, 0, 64);
@@ -823,7 +823,7 @@ __global__ void gated_attn_batch_f16_kernel(
     const char2* vb = reinterpret_cast<const char2*>(v_cache);
     const __half2* sc = reinterpret_cast<const __half2*>(reinterpret_cast<const int8_t*>(k_cache) + th * 128);
     for (int t = wave_id; t < seq_len; t += 8) {
-        size_t hidx = static_cast<size_t>(t % max_slots) * n_kv_heads + kvh;
+        size_t hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kvh;
         float2 s2 = __half22float2(sc[hidx]);
         char2 kc = kb[hidx * 64 + lane], vc = vb[hidx * 64 + lane];
         float dot = (qf.x * kc.x + qf.y * kc.y) * (s2.x * scale);
@@ -846,6 +846,7 @@ __global__ void gated_attn_batch_f16_kernel(
         reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn((f0 * inv) / (1.0f + expf(-gf.x)), (f1 * inv) / (1.0f + expf(-gf.y)));
     }
 }
+
 // ============================================================================
 // 4-Row Register-Only sdot4 GEMM: 1 wave64 = 4 строки W x до 6 токенов X (0 LDS!)
 // ============================================================================
@@ -1444,9 +1445,25 @@ __global__ void dequant_q4_w64_to_f16_kernel(
     if (blk_idx >= total_blocks) return;
     const BlockQ4W64* blk = W + blk_idx;
     float d = __half2float(__ushort_as_half(blk->d_fp16));
-    uint8_t byte_val = blk->qs[lane >> 1];
-    int q = ((lane & 1) == 0) ? (byte_val & 0x0F) : (byte_val >> 4);
+    uint8_t byte_val = blk->qs[lane & 31];
+    int q = (lane < 32) ? (byte_val & 0x0F) : (byte_val >> 4);
     out_f16[static_cast<size_t>(blk_idx) * 64 + lane] = __float2half(static_cast<float>(q - 8) * d);
+}
+
+// Копирует batch_size строк по row_elems элементов: src имеет шаг строк src_row_stride,
+// dst — шаг токенов dst_token_stride и фиксированный row_offset внутри каждого токена.
+// Используется для снапшота d_x_batch -> d_hidden_snap: D2D hipMemcpyAsync внутри
+// захвата HIP Graph возвращает invalid argument на ROCm, а kernel-нода валидна всегда.
+__global__ void copy_batch_rows_kernel(const __half* __restrict__ src, __half* __restrict__ dst,
+                                       int batch_size, int src_row_stride, int dst_token_stride,
+                                       int row_offset, int row_elems) {
+    int b = blockIdx.y;
+    if (b >= batch_size) return;
+    const __half* s = src + static_cast<size_t>(b) * src_row_stride;
+    __half* d = dst + static_cast<size_t>(b) * dst_token_stride + row_offset;
+    for (int i = threadIdx.x; i < row_elems; i += blockDim.x) {
+        d[i] = s[i];
+    }
 }
 
 } // namespace glimmer
