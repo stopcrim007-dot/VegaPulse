@@ -146,22 +146,19 @@ g++ -O3 -std=c++20 -pthread tools/gguf2glim.cpp -o build/gguf2glim
 
 ### Limitations
 
-**Note:** `gguf2glim` is a **partial implementation** focused on demonstrating the conversion pipeline. For production use, prefer the Python converter (`tools/convert_gguf_to_glim.py`) which has full GGUF parsing support including tokenizer metadata extraction.
+**Note:** `gguf2glim` provides a **complete GGUF parser** (header, KV metadata, tensor info) and **GGML dequantization** (F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K), but **tensor data reading and .glim file writing are not yet implemented**.
 
-**Not yet implemented in C++:**
-- Full KV metadata parsing (tokenizer.ggml.tokens, merges, bos/eos/eot/pad IDs)
-- Tensor data reading and conversion to .glim files
-- DFlash-2 drafter conversion
+**Implemented:**
+- ✅ Full GGUF v2/v3 parser (header, KV metadata, tensor info)
+- ✅ GGML dequantization for all major quantization types
+- ✅ BlockQ4W64 quantization (exact match with `src/model_spec.hpp`)
+- ✅ Tokenizer export (vocab.bin, merges.bin in exact format)
+- ✅ Multithreaded architecture with `std::thread`
 
-### Comparison: C++ vs Python
+**Not yet implemented:**
+- ❌ Tensor data reading from GGUF files
+- ❌ Tensor slicing for TP=2 / PP=2 modes
+- ❌ .glim file writing with GlimHeader and aligned data
+- ❌ DFlash-2 drafter conversion
 
-| Feature | `gguf2glim` (C++) | `convert_gguf_to_glim.py` (Python) |
-|---------|-------------------|-----------------------------------|
-| GGUF parsing | Partial (header + tensor info) | Full (all metadata) |
-| Tokenizer export | ✅ Implemented | ✅ Implemented |
-| Tensor conversion | ❌ Not implemented | ✅ Implemented |
-| DFlash-2 support | ❌ Not implemented | ✅ Implemented |
-| Dependencies | None (pure C++20) | `gguf`, `numpy` |
-| Speed | Faster (native) | Slower (Python overhead) |
-
-**Recommendation:** Use the Python converter for actual model conversion. Use `gguf2glim` as a reference implementation or starting point for further development.
+**Recommendation:** Use the Python converter (`tools/convert_gguf_to_glim.py`) for actual model conversion. The C++ implementation serves as a reference for GGUF parsing and quantization algorithms.
