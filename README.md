@@ -50,6 +50,11 @@ podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=uncon
 podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
   /work/build/vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
+
+# Run OpenAI-compatible HTTP server (background)
+podman run -d --name vegapulse-srv --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined -p 8080:8080 \
+  -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
+  /work/build/vegapulse-cli --weights /work/weights --serve 8080 --spec
 ```
 
 ---

@@ -38,6 +38,16 @@
 ### 🛠 Сборка и запуск (Podman / ROCm)
 
 ```bash
+# Сборка внутри ROCm-контейнера под gfx906
+podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
+  -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
+  bash -c "mkdir -p /work/build && cd /work/build && cmake .. && make -j\$(nproc) vegapulse-cli"
+
+# Запуск TP=2 + DFlash-2 Speculative Decode (45.19 tok/s)
+podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
+  -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
+  /work/build/vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
+
 # Запуск OpenAI-совместимого HTTP-сервера в фоне
 podman run -d --name vegapulse-srv --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined -p 8080:8080 \
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
