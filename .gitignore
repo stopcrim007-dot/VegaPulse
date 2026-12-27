@@ -9,3 +9,5 @@ weights_test/
 *.npy
 glimmer-cli
 vegapulse-cli
+__pycache__/
+*.pyc
