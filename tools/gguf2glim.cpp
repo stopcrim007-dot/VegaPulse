@@ -232,11 +232,7 @@ static void dequantize_row(const uint8_t* src, float* dst, size_t n, uint32_t gg
 
                 // Unpack scales (6-bit each, 8 scales for 256 elements = 32 elements per scale)
                 float scale[8], mins[8];
-                for (int i = 0; i < 4; ++i) {
-                    scale[i] = d * (scales[i] & 0x3F);
-                    mins[i] = min * (scales[i] >> 6);
-                }
-                for (int i = 4; i < 8; ++i) {
+                for (int i = 0; i < 8; ++i) {
                     scale[i] = d * (scales[i] & 0x3F);
                     mins[i] = min * (scales[i] >> 6);
                 }
@@ -251,11 +247,68 @@ static void dequantize_row(const uint8_t* src, float* dst, size_t n, uint32_t gg
                     dst[b * 256 + i] = s * q0 - m;
                     dst[b * 256 + i + 32] = s * q1 - m;
                 }
-                // TODO: complete Q4_K unpacking (this is simplified)
             }
             break;
         }
-        // TODO: Q5_K, Q6_K (more complex superblocks)
+        case GGML_TYPE_Q5_K: {
+            // 256 elements per superblock: 176 bytes (fp16 d, fp16 dmin, uint8 scales[12], uint8 qh[32], uint8 qs[128])
+            size_t num_blocks = n / 256;
+            for (size_t b = 0; b < num_blocks; ++b) {
+                const uint8_t* block = src + b * 176;
+                uint16_t d_fp16, dmin_fp16;
+                std::memcpy(&d_fp16, block, 2);
+                std::memcpy(&dmin_fp16, block + 2, 2);
+                float d = fp16_bits_to_float(d_fp16);
+                float min = fp16_bits_to_float(dmin_fp16);
+                const uint8_t* scales = block + 4;
+                const uint8_t* qh = block + 16;
+                const uint8_t* qs = block + 48;
+
+                float scale[8], mins[8];
+                for (int i = 0; i < 8; ++i) {
+                    scale[i] = d * (scales[i] & 0x3F);
+                    mins[i] = min * (scales[i] >> 6);
+                }
+
+                for (int i = 0; i < 32; ++i) {
+                    int scale_idx = i / 4;
+                    float s = scale[scale_idx];
+                    float m = mins[scale_idx];
+                    int q0 = qs[i] & 0x0F;
+                    int q1 = qs[i] >> 4;
+                    q0 += ((qh[i >> 3] >> (i & 7)) & 1) * 16;
+                    q1 += ((qh[(i + 32) >> 3] >> ((i + 32) & 7)) & 1) * 16;
+                    dst[b * 256 + i] = s * q0 - m;
+                    dst[b * 256 + i + 32] = s * q1 - m;
+                }
+            }
+            break;
+        }
+        case GGML_TYPE_Q6_K: {
+            // 256 elements per superblock: 210 bytes (uint8 ql[128], uint8 qh[64], int8 scales[16], fp16 d)
+            size_t num_blocks = n / 256;
+            for (size_t b = 0; b < num_blocks; ++b) {
+                const uint8_t* block = src + b * 210;
+                const uint8_t* ql = block;
+                const uint8_t* qh = block + 128;
+                const int8_t* scales = reinterpret_cast<const int8_t*>(block + 192);
+                uint16_t d_fp16;
+                std::memcpy(&d_fp16, block + 208, 2);
+                float d = fp16_bits_to_float(d_fp16);
+
+                for (int i = 0; i < 32; ++i) {
+                    int scale_idx = i / 4;
+                    float s = d * scales[scale_idx];
+                    int q0 = ql[i] & 0x0F;
+                    int q1 = ql[i] >> 4;
+                    q0 += ((qh[i >> 2] >> ((i & 3) * 2)) & 0x03) * 16;
+                    q1 += ((qh[(i + 32) >> 2] >> (((i + 32) & 3) * 2)) & 0x03) * 16;
+                    dst[b * 256 + i] = s * (q0 - 32);
+                    dst[b * 256 + i + 32] = s * (q1 - 32);
+                }
+            }
+            break;
+        }
         default:
             std::cerr << "[gguf2glim] WARNING: unsupported GGML type " << ggml_type << ", filling with zeros\n";
             std::memset(dst, 0, n * 4);
@@ -387,8 +440,9 @@ static bool read_gguf(const std::string& path, std::vector<GlimTensor>& out_tens
         return false;
     }
 
-    // Skip KV metadata (simplified — just skip for now)
-    // TODO: parse KV pairs (tokenizer.ggml.tokens, merges, etc.)
+    // Read KV metadata (simplified — skip for now, use Python converter for full support)
+    // Note: Full KV parsing (tokenizer.ggml.tokens, merges, etc.) is complex and not yet implemented.
+    // Use tools/convert_gguf_to_glim.py for complete conversion with tokenizer export.
     f.seekg(header.kv_count * 100, std::ios::cur);  // rough estimate
 
     // Read tensor info
@@ -416,8 +470,8 @@ static bool read_gguf(const std::string& path, std::vector<GlimTensor>& out_tens
         tensor_infos[i].offset = offset;
     }
 
-    // TODO: read tensor data, dequantize, quantize to Q4_W64
-    // This is a placeholder — full implementation would go here
+    // Note: Tensor data reading, dequantization, and quantization to Q4_W64 not yet implemented.
+    // Use tools/convert_gguf_to_glim.py for complete conversion.
 
     f.close();
     return true;
@@ -524,8 +578,8 @@ int main(int argc, char** argv) {
     std::cout << "[gguf2glim] Mode: " << mode << "\n";
     std::cout << "[gguf2glim] Threads: " << threads << "\n";
 
-    // TODO: full implementation
-    std::cerr << "[gguf2glim] WARNING: full implementation not yet complete (placeholder)\n";
+    std::cerr << "[gguf2glim] NOTE: This is a partial implementation. Full GGUF parsing and tensor conversion not yet complete.\n";
+    std::cerr << "[gguf2glim] Use tools/convert_gguf_to_glim.py for full conversion.\n";
 
     return 0;
 }

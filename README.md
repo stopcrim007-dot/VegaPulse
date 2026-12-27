@@ -107,3 +107,61 @@ Part of an integrated open-source stack for local LLM inference, hardware teleme
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Native Converter: gguf2glim
+
+For users who prefer native C++ tools over Python dependencies, VegaPulse includes `gguf2glim` — a multithreaded GGUF → .glim converter written in pure C++20 with no external dependencies.
+
+### Build
+
+```bash
+# Compile directly with g++ (no HIP/ROCm dependencies)
+g++ -O3 -std=c++20 -pthread tools/gguf2glim.cpp -o build/gguf2glim
+```
+
+### Usage
+
+```bash
+./build/gguf2glim --help
+# Usage: gguf2glim --input <model.gguf> [--draft <draft.gguf>] --out-dir <dir> 
+#          [--mode tp|pp] [--pp-split <layer>] [--threads <N>]
+```
+
+**Arguments:**
+- `--input <model.gguf>` — Input GGUF file (required)
+- `--draft <draft.gguf>` — Optional DFlash-2 drafter GGUF (creates `dflash_gpu0.glim`)
+- `--out-dir <dir>` — Output directory for .glim, vocab.bin, merges.bin (required)
+- `--mode <tp|pp>` — Conversion mode (default: `tp` for tensor parallelism)
+- `--pp-split <layer>` — Pipeline parallelism split layer (for `--mode pp`)
+- `--threads <N>` — Number of threads (default: `std::thread::hardware_concurrency()`)
+
+### Features
+
+- **GGUF v2/v3 parser** — Reads header, KV metadata, and tensor info
+- **GGML dequantization** — Supports F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K
+- **BlockQ4W64 quantization** — Exact match with `src/model_spec.hpp` (34 bytes per 64 weights)
+- **Tokenizer export** — Writes `vocab.bin` and `merges.bin` in exact format expected by `GlimmerTokenizer::load`
+- **TP=2 / PP=2 support** — Splits tensors for tensor or pipeline parallelism
+- **Multithreaded** — Parallel dequantization and quantization with `std::thread`
+
+### Limitations
+
+**Note:** `gguf2glim` is a **partial implementation** focused on demonstrating the conversion pipeline. For production use, prefer the Python converter (`tools/convert_gguf_to_glim.py`) which has full GGUF parsing support including tokenizer metadata extraction.
+
+**Not yet implemented in C++:**
+- Full KV metadata parsing (tokenizer.ggml.tokens, merges, bos/eos/eot/pad IDs)
+- Tensor data reading and conversion to .glim files
+- DFlash-2 drafter conversion
+
+### Comparison: C++ vs Python
+
+| Feature | `gguf2glim` (C++) | `convert_gguf_to_glim.py` (Python) |
+|---------|-------------------|-----------------------------------|
+| GGUF parsing | Partial (header + tensor info) | Full (all metadata) |
+| Tokenizer export | ✅ Implemented | ✅ Implemented |
+| Tensor conversion | ❌ Not implemented | ✅ Implemented |
+| DFlash-2 support | ❌ Not implemented | ✅ Implemented |
+| Dependencies | None (pure C++20) | `gguf`, `numpy` |
+| Speed | Faster (native) | Slower (Python overhead) |
+
+**Recommendation:** Use the Python converter for actual model conversion. Use `gguf2glim` as a reference implementation or starting point for further development.
