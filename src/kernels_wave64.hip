@@ -1200,8 +1200,7 @@ __global__ void gated_attn_prefill_tiled_kernel(
     int q_local = tid >> 4;   // 0..15 (токен в тайле)
     int lane16 = tid & 15;    // 0..15 (каждый поток отвечает за 8 смежных элементов)
     int b = blockIdx.y * 16 + q_local;
-    
-    if (b >= count) return;
+    bool active = (b < count);  // все 256 потоков доходим до __syncthreads() на некратных 16 чанках
     
     // Shared memory для тайла KV (8.25 КБ LDS)
     __shared__ int8_t s_k[32][128];
@@ -1216,16 +1215,18 @@ __global__ void gated_attn_prefill_tiled_kernel(
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
         int q_h = q_h_base + g;
-        size_t q_off = (static_cast<size_t>(b) * n_q_heads + q_h) * 128 + lane16 * 8;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            q_reg[g][i] = __half2float(q[q_off + i]);
-            gate_reg[g][i] = __half2float(gate[q_off + i]);
-        }
         max_s[g] = -1e30f;
         sum_s[g] = 0.0f;
         acc[g][0] = acc[g][1] = acc[g][2] = acc[g][3] = 0.0f;
         acc[g][4] = acc[g][5] = acc[g][6] = acc[g][7] = 0.0f;
+        if (active) {
+            size_t q_off = (static_cast<size_t>(b) * n_q_heads + q_h) * 128 + lane16 * 8;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                q_reg[g][i] = __half2float(q[q_off + i]);
+                gate_reg[g][i] = __half2float(gate[q_off + i]);
+            }
+        }
     }
     
     float scale = rsqrtf(128.0f);
@@ -1330,17 +1331,19 @@ __global__ void gated_attn_prefill_tiled_kernel(
         __syncthreads();
     }
     
-    // Запись результата с gate
-    #pragma unroll
-    for (int g = 0; g < 4; ++g) {
-        int q_h = q_h_base + g;
-        size_t out_off = (static_cast<size_t>(b) * n_q_heads + q_h) * 128 + lane16 * 8;
-        float inv = (sum_s[g] > 0.0f) ? (1.0f / sum_s[g]) : 0.0f;
+    // Запись результата с gate (только активные потоки; все доходили до последнего __syncthreads)
+    if (active) {
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float gate_val = gate_reg[g][i];
-            float sigmoid = 1.0f / (1.0f + expf(-gate_val));
-            out[out_off + i] = __float2half(acc[g][i] * inv * sigmoid);
+        for (int g = 0; g < 4; ++g) {
+            int q_h = q_h_base + g;
+            size_t out_off = (static_cast<size_t>(b) * n_q_heads + q_h) * 128 + lane16 * 8;
+            float inv = (sum_s[g] > 0.0f) ? (1.0f / sum_s[g]) : 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float gate_val = gate_reg[g][i];
+                float sigmoid = 1.0f / (1.0f + expf(-gate_val));
+                out[out_off + i] = __float2half(acc[g][i] * inv * sigmoid);
+            }
         }
     }
 }
