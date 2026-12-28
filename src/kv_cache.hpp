@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <vector>
+#include <list>
 #include <cstdio>
 #include <unordered_map>
 #include <cstdint>
@@ -49,6 +50,71 @@ public:
     std::vector<int> free_pages;
     std::vector<int> ref_count;
     std::unordered_map<uint64_t, int> page_cache;  // hash -> physical page
+    std::unordered_map<int, uint64_t> page_hash_of; // physical page -> hash (для чистки при вытеснении)
+
+    // LRU-порядок страниц (front = LRU). Хранит ВСЕ страницы (и свободные, и
+    // закэшированные); при вытеснении выбирается первая с ref_count == 0.
+    std::list<int> lru_order;
+    std::unordered_map<int, std::list<int>::iterator> lru_pos;
+
+    // Отметить страницу как недавно использованную (перенос в хвост LRU)
+    inline void touch_page(int phys) {
+        auto it = lru_pos.find(phys);
+        if (it != lru_pos.end()) lru_order.erase(it->second);
+        lru_order.push_back(phys);
+        lru_pos[phys] = std::prev(lru_order.end());
+    }
+
+    // Вытеснить LRU-страницу с ref_count == 0 (страницы с ref_count > 0 пропускаются).
+    // Возвращает physical page или -1, если вытеснять нечего.
+    int evict_lru_page() {
+        for (auto it = lru_order.begin(); it != lru_order.end(); ++it) {
+            int phys = *it;
+            if (ref_count[phys] == 0) {
+                auto hit = page_hash_of.find(phys);
+                if (hit != page_hash_of.end()) {
+                    page_cache.erase(hit->second);
+                    page_hash_of.erase(hit);
+                }
+                lru_order.erase(it);
+                lru_pos.erase(phys);
+                return phys;
+            }
+        }
+        return -1;
+    }
+
+    // Prefix-cache-aware выделение: если страница с таким хешем уже есть в
+    // page_cache — переиспользуем её (cache hit, ref_count++), иначе берём
+    // новую из free_pages либо вытесняем LRU-страницу при нехватке.
+    // out_hit (опц.) сообщает, было ли это переиспользование.
+    int get_or_allocate_page(int layer_idx, uint64_t page_hash, bool* out_hit = nullptr) {
+        (void)layer_idx;
+        if (out_hit) *out_hit = false;
+        auto cit = page_cache.find(page_hash);
+        if (cit != page_cache.end()) {
+            int phys = cit->second;
+            if (phys >= 0 && phys < (int)ref_count.size() && ref_count[phys] >= 0) {
+                ref_count[phys]++;
+                touch_page(phys);
+                if (out_hit) *out_hit = true;
+                return phys;
+            }
+        }
+        int phys = -1;
+        if (!free_pages.empty()) {
+            phys = free_pages.back();
+            free_pages.pop_back();
+        } else {
+            phys = evict_lru_page();
+            if (phys < 0) return -1;  // пул исчерпан, вытеснять нечего
+        }
+        ref_count[phys]++;
+        page_cache[page_hash] = phys;
+        page_hash_of[phys] = page_hash;
+        touch_page(phys);
+        return phys;
+    }
 
     // FNV-1a хеш для 16-токенной страницы
     static uint64_t hash_kv_page(uint64_t prev_hash, const int* tokens) {
@@ -91,11 +157,17 @@ public:
             total_bytes += bytes_k + bytes_v + bytes_scales;
         }
 
-        // Инициализация менеджера свободных страниц
+        // Инициализация менеджера свободных страниц + LRU-порядка
         free_pages.clear();
         ref_count.assign(layers[0].num_pages, 0);
+        lru_order.clear();
+        lru_pos.clear();
+        page_cache.clear();
+        page_hash_of.clear();
         for (int p = layers[0].num_pages - 1; p >= 0; --p) {
             free_pages.push_back(p);
+            lru_order.push_back(p);
+            lru_pos[p] = std::prev(lru_order.end());
         }
 
         printf("[paged_kv] GPU%d allocated %.2f MB for %d layers (global_ctx=%d, swa=%d, page_size=%d)\n",
@@ -157,6 +229,9 @@ public:
         free_pages.clear();
         ref_count.clear();
         page_cache.clear();
+        page_hash_of.clear();
+        lru_order.clear();
+        lru_pos.clear();
     }
 };
 
