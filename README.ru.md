@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v3.0.0](https://img.shields.io/badge/Release-v3.0.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.0.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v3.1.0](https://img.shields.io/badge/Release-v3.1.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.1.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -28,6 +28,16 @@
 * **36-байтное выравнивание `BlockQ4W64` в VRAM** при загрузке `.glim`: дисковый формат остаётся 34 байта (`BlockQ4W64Disk`), но веса распаковываются в 36-байтный `BlockQ4W64` с `uint16_t pad` для одиночных 32-битных `global_load_dword` вместо парных 16-битных `global_load_ushort` — лучший коалесинг HBM2 на `gfx906`.
 * **Сквозное слияние нормализаций и квантования (`fused_post_res_pre_norm_q8_kernel`):** объединение `post_attn_norm + ffn_norm + Q8` внутри слоя и `post_ffw_norm(i) + attn_norm(i+1) + Q8` между слоями `0..50` — экономия **154 запусков ядер** и **154 проходов по HBM2** на каждый спекулятивный шаг.
 * **Ускорение драфтера `DFlash-2` на `GPU0`:** офлайн-квантование матриц свёртки (`attn_conv_proj`, `ffn_conv_proj`) и `selector_hidden` в `Q8_W64` (`sdot4`), плюс одноплатный `HIP Graph` для 5 слоёв драфтера (кэш `g_draft_exec[17]`, `d_pos_info` на GPU0).
+
+---
+
+### 🆕 v3.1.0 — Полный 32×32 `MMQ` для всех проекций Prefill, целочисленный аккумулятор `isum`, страницный `Q8_0` KV-кэш + блочный Prefix Cache
+
+* **Полный 32×32 `MMQ` для всех тяжёлых проекций Prefill (`count >= 32`):** `attn_out` (6656×2048), `ffn_gate`/`ffn_up` (9984×6656) и `ffn_down` (6656×9984) переведены с `gemm_q4_q8_2row_pf8_kernel` на `gemm_q4_q8_mmq_32x32_kernel` — в v3.0.0 на LDS-тайловый MMQ были только Q/K/V/Gate (~20% FLOPS слоя), теперь ~80% FLOPS слоя работают на bank-conflict-free тайлах 32×32. Для `2 <= count < 32` сохранён проверенный путь `2row_pf8`.
+* **Целочисленный аккумулятор `isum` в `gemm_q4_q8_mmq_32x32_kernel` (63 VGPR, ScratchSize=0, 0 spill):** умножение масштабов `(dw * dx) * isum` вынесено из внутреннего цикла по словам и выполняется ровно один раз на блок `bk` (ранее 8 раз на блок, хотя масштабы веса/активации постоянны для всех 64 элементов блока); `sdot4` теперь накапливает прямо в четыре живых int32-регистра. `#pragma unroll 1` на цикле по словам (unroll 2 держал две итерации загрузок одновременно и давал spill 6 VGPR).
+* **Страничный `Q8_0` KV-кэш (`PagedKVCache`, `src/kv_cache.hpp`):** физический пул страниц по `KV_PAGE_SIZE = 16` токенов (`d_k_pool`/`d_v_pool`/`d_scales` + device-таблица `d_block_table`), менеджер свободных страниц с `ref_count` и LRU `page_cache`, блочный Prefix Cache на базе 64-битной FNV-1a цепочки хешей 16-токенных страниц (`hash_kv_page(prev_hash, &tokens[p * 16])`). Ядра `qk_norm_rope_kv_batch_kernel`, `gated_attn_batch_f16_kernel` и `gated_attn_splitk_uint2_stage1_kernel` принимают опциональный `block_table` (nullptr = legacy ring buffer — нулевой оверхед: 33/32/47 VGPR, 0 spill).
+* **Блочный Prefix Cache в HTTP-сервере:** линейное сравнение `cached_ids` заменено постраничным матчингом по FNV-1a цепочке страниц с точной сверкой токенов (защита от коллизий), лог `[cache] prompt=… hit=… (%), pages_reused=%d/%d` — IDE-агенты (Cline / Roo Code) мгновенно переиспользуют неизменённые 16-токенные страницы префикса, даже если файл в середине контекста изменился.
+* **Неизменённые пути:** короткий Decode (`seq_max <= 2048`) и `uint2` Split-K attention (`> 2048`) побайтово идентичны; все пять целей пересобираются чисто (`BUILD_EXIT=0`) в `ghcr.io/g0ldd1/ruby-gfx906:2.2.2` с `-Rpass-analysis=kernel-resource-usage`.
 
 ---
 

@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <fstream>
 #include <chrono>
+#include <algorithm>
 #include "engine.hpp"
 #include "pp_engine.hpp"
 #include "dflash.hpp"
@@ -514,18 +515,55 @@ int main(int argc, char** argv) {
         auto run_generation = [&](const std::vector<int>& prompt_ids, int max_toks,
                                   std::function<void(const std::string&)> on_piece,
                                   std::function<void(const std::string&)> on_reasoning = nullptr) -> int {
-            // v1.5.1: Prefix Caching с защитой кольцевого буфера SWA
+            // v3.1.0: Блочный Prefix Cache — постраничный матчинг по hash_kv_page
+            // (шаг 16 токенов, FNV-1a цепочка). Замени линейный cached_ids:
+            // переиспользуются любые неизменённые 16-токенные страницы префикса
+            // (даже если изменён файл в середине контекста — Cline / Roo Code).
             static std::vector<int> cached_ids;
+            static std::vector<uint64_t> cached_page_hashes;  // FNV-1a цепочка страниц cached_ids
             static int cached_next_tok = -1;
 
+            // Строим FNV-1a цепочку 16-токенных страниц нового промпта
+            auto build_page_chain = [](const std::vector<int>& ids) {
+                std::vector<uint64_t> chain;
+                chain.reserve(ids.size() / 16 + 1);
+                uint64_t h = 0xcbf29ce484222325ULL;
+                for (size_t p = 0; p * 16 < ids.size(); ++p) {
+                    // Для неполной последней страницы добиваем нулями (детерминированно)
+                    int page_buf[16] = {};
+                    for (int j = 0; j < 16 && p * 16 + j < static_cast<int>(ids.size()); ++j)
+                        page_buf[j] = ids[p * 16 + j];
+                    h = glimmer::PagedKVCache::hash_kv_page(h, page_buf);
+                    chain.push_back(h);
+                }
+                return chain;
+            };
+            std::vector<uint64_t> prompt_page_hashes = build_page_chain(prompt_ids);
+            const size_t total_pages = prompt_page_hashes.size();
+
+            // Постраничный матчинг по hash_kv_page (шаг 16 токенов) с точной
+            // побайтовой сверкой токенов совпавших страниц (защита от коллизий
+            // 64-битного FNV-1a). Цепочка prev_hash детерминирована: одинаковые
+            // токены → одинаковый хеш, поэтому расхождение хеша полной страницы
+            // означает расхождение токенов на ней (или раньше).
             size_t common = 0;
-            while (common < cached_ids.size() && common < prompt_ids.size() && cached_ids[common] == prompt_ids[common]) {
-                ++common;
+            size_t pages_reused = 0;
+            const size_t min_len = std::min(cached_ids.size(), prompt_ids.size());
+            for (size_t p = 0; p * 16 < min_len; ++p) {
+                const size_t base = p * 16;
+                const size_t len = std::min<size_t>(16, min_len - base);
+                const bool both_full = (len == 16);
+                if (both_full && cached_page_hashes[p] != prompt_page_hashes[p]) break;
+                if (!std::equal(cached_ids.begin() + base, cached_ids.begin() + base + len,
+                                prompt_ids.begin() + base)) break;
+                common = base + len;
+                if (both_full) ++pages_reused;
             }
 
             // Защита SWA_WINDOW (2048) и DFLASH_KV_WINDOW (2048)
             if (common < cached_ids.size() && cached_ids.size() > 2048 && common < (cached_ids.size() - 2048)) {
                 common = 0;
+                pages_reused = 0;
             }
             if (common == prompt_ids.size() && common > 0) {
                 common = prompt_ids.size() - 1;
@@ -557,16 +595,18 @@ int main(int argc, char** argv) {
                 }
                 engine.capture_hidden = false;
                 
-                // Сохраняем состояние кэша
+                // Сохраняем состояние кэша (id + FNV-1a цепочка страниц)
                 cached_ids = prompt_ids;
+                cached_page_hashes = std::move(prompt_page_hashes);
                 cached_next_tok = next_tok;
             } else if (cached_next_tok >= 0) {
                 // Идентичный промпт — используем закэшированный next_tok
                 next_tok = cached_next_tok;
             }
 
-            printf("[cache] prompt=%zu tokens, hit=%zu tokens (%.1f%%), prefill=%zu new tokens\n",
-                   prompt_ids.size(), common, 100.0 * common / prompt_ids.size(), prompt_ids.size() - common);
+            printf("[cache] prompt=%zu tokens, hit=%zu tokens (%.1f%%), pages_reused=%d/%d\n",
+                   prompt_ids.size(), common, 100.0 * common / prompt_ids.size(),
+                   static_cast<int>(pages_reused), static_cast<int>(total_pages));
 
             // v1.5.1: отслеживание состояния мыслей (to=self<|message|>...) для reasoning_content
             bool in_thought = true;

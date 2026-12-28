@@ -21,8 +21,8 @@ namespace glimmer {
 // ============================================================================
 
 __global__ void swiglu_mul_f16_kernel(const __half*, const __half*, __half*, int);
-__global__ void qk_norm_rope_kv_batch_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, int, int, int, int, int, float, float);
-__global__ void gated_attn_batch_f16_kernel(const __half*, const __half*, const __half*, const __half*, __half*, int, int, int, int);
+__global__ void qk_norm_rope_kv_batch_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, int, int, int, int, int, float, float, const int*);
+__global__ void gated_attn_batch_f16_kernel(const __half*, const __half*, const __half*, const __half*, __half*, int, int, int, int, const int*);
 
 __global__ void quantize_f16_to_q8_w64_kernel(const __half*, BlockQ8W64*, int);
 __global__ void gemm_q4_q8_2row_reg_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
@@ -413,7 +413,7 @@ public:
         if (no_splitk || batch_size >= 32 || seq_max <= 2048) {
             hipLaunchKernelGGL(gated_attn_batch_f16_kernel,
                 dim3(NUM_HEADS, batch_size), dim3(512), 0, stream,
-                q, k_cache, v_cache, gate, out, NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots);
+                q, k_cache, v_cache, gate, out, NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots, nullptr);
             return;
         }
         int num_splits = std::min(std::max((128 + 16 * batch_size - 1) / (16 * batch_size), 2), 16);
@@ -423,7 +423,7 @@ public:
         hipLaunchKernelGGL(gated_attn_splitk_uint2_stage1_kernel,
             dim3(NUM_HEADS, batch_size, num_splits), dim3(512), 0, stream,
             q, k_cache, v_cache, split_max, split_sum, split_acc,
-            NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots, num_splits);
+            NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots, num_splits, nullptr);
         // stage2: gridDim.x = n_q_heads = 32; blockDim.x = 128 (редукция сплитов + gating)
         hipLaunchKernelGGL(gated_attn_splitk_stage2_kernel,
             dim3(NUM_HEADS, batch_size), dim3(128), 0, stream,
@@ -503,7 +503,7 @@ public:
             } else {
                 hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(NUM_HEADS + NUM_KV_HEADS, batch_size), dim3(64), 0, streams[gpu],
                                    d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, K.layers[li].d_k, K.layers[li].d_v,
-                                   NUM_HEADS, NUM_KV_HEADS, base_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS);
+                                   NUM_HEADS, NUM_KV_HEADS, base_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS, nullptr);
                 // v2.3.0: на длинном контексте (seq_max > 2048) Global-слои PP=2
                 // переключаются на Full-Wave64 sdot4 Split-K Flash-Decoding.
                 launch_pp_gated_attn(gpu, batch_size, attn_len_base, max_slots,

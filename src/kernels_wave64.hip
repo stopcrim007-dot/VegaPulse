@@ -786,7 +786,8 @@ __global__ void qk_norm_rope_kv_batch_kernel(
     __half* __restrict__ q, __half* __restrict__ k, const __half* __restrict__ v,
     const float* __restrict__ q_norm, const float* __restrict__ k_norm,
     __half* __restrict__ k_cache, __half* __restrict__ v_cache,
-    int n_q_heads, int n_kv_heads, int base_pos, int write_slot_base, int max_slots, float theta, float eps
+    int n_q_heads, int n_kv_heads, int base_pos, int write_slot_base, int max_slots, float theta, float eps,
+    const int* __restrict__ block_table  // v3.1.0: PagedKV block table (nullptr = legacy ring buffer)
 ) {
     int head = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
     bool is_q = (head < n_q_heads);
@@ -803,8 +804,17 @@ __global__ void qk_norm_rope_kv_batch_kernel(
     float r0 = v0 * cs - v1 * sn, r1 = v0 * sn + v1 * cs;
     vec[lane * 2] = __float2half(r0); vec[lane * 2 + 1] = __float2half(r1);
     if (!is_q) {
-        int slot = (write_slot_base + b) % max_slots;
-        size_t hidx = static_cast<size_t>(slot) * n_kv_heads + h_local, th = static_cast<size_t>(max_slots) * n_kv_heads;
+        // v3.1.0: PagedKV — чтение физического номера страницы через block_table
+        size_t hidx;
+        if (block_table) {
+            int pos = base_pos + b;
+            int phys_page = block_table[pos >> 4];
+            hidx = (static_cast<size_t>(phys_page) * n_kv_heads + h_local) * 16 + (pos & 15);
+        } else {
+            int slot = (write_slot_base + b) % max_slots;
+            hidx = static_cast<size_t>(slot) * n_kv_heads + h_local;
+        }
+        size_t th = static_cast<size_t>(max_slots) * n_kv_heads;
         const __half* vb = v + (static_cast<size_t>(b) * n_kv_heads + h_local) * 128;
         float vv0 = __half2float(vb[lane * 2]), vv1 = __half2float(vb[lane * 2 + 1]);
         float mk = fmaxf(fabsf(r0), fabsf(r1)), mv = fmaxf(fabsf(vv0), fabsf(vv1));
@@ -826,7 +836,8 @@ __global__ void qk_norm_rope_kv_batch_kernel(
 // ============================================================================
 __global__ void gated_attn_batch_f16_kernel(
     const __half* __restrict__ q, const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
-    const __half* __restrict__ gate, __half* __restrict__ out, int n_q_heads, int n_kv_heads, int attn_len_base, int max_slots
+    const __half* __restrict__ gate, __half* __restrict__ out, int n_q_heads, int n_kv_heads, int attn_len_base, int max_slots,
+    const int* __restrict__ block_table  // v3.1.0: PagedKV block table (nullptr = legacy ring buffer)
 ) {
     int qh = blockIdx.x, b = blockIdx.y, tid = threadIdx.x, wave_id = tid >> 6, lane = tid & 63;
     int kvh = qh / (n_q_heads / n_kv_heads);
@@ -839,7 +850,14 @@ __global__ void gated_attn_batch_f16_kernel(
     const char2* vb = reinterpret_cast<const char2*>(v_cache);
     const __half2* sc = reinterpret_cast<const __half2*>(reinterpret_cast<const int8_t*>(k_cache) + th * 128);
     for (int t = wave_id; t < seq_len; t += 8) {
-        size_t hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kvh;
+        // v3.1.0: PagedKV — чтение физического номера страницы через block_table
+        size_t hidx;
+        if (block_table) {
+            int phys_page = block_table[t >> 4];
+            hidx = (static_cast<size_t>(phys_page) * n_kv_heads + kvh) * 16 + (t & 15);
+        } else {
+            hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kvh;
+        }
         float2 s2 = __half22float2(sc[hidx]);
         char2 kc = kb[hidx * 64 + lane], vc = vb[hidx * 64 + lane];
         float dot = (qf.x * kc.x + qf.y * kc.y) * (s2.x * scale);
@@ -1140,7 +1158,8 @@ __global__ void gated_attn_splitk_uint2_stage1_kernel(
     int n_kv_heads,
     int attn_len_base,
     int max_slots,
-    int num_splits
+    int num_splits,
+    const int* __restrict__ block_table  // v3.1.0: PagedKV block table (nullptr = legacy ring buffer)
 ) {
     int gqa = n_q_heads / n_kv_heads;
     int q_h = blockIdx.x;              // 0..n_q_heads-1 (один q-head на блок)
@@ -1199,7 +1218,14 @@ __global__ void gated_attn_splitk_uint2_stage1_kernel(
         int t = t_base + slot_sub;
         bool active = (t < t_end);
 
-        size_t hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kv_h;
+        // v3.1.0: PagedKV — чтение физического номера страницы через block_table
+        size_t hidx;
+        if (block_table) {
+            int phys_page = block_table[t >> 4];
+            hidx = (static_cast<size_t>(phys_page) * n_kv_heads + kv_h) * 16 + (t & 15);
+        } else {
+            hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kv_h;
+        }
         float2 s2 = __half22float2(sc[hidx]);
         float k_scale = s2.x * inv_sqrt_d;
         float v_scale = s2.y;
@@ -2220,8 +2246,13 @@ __global__ void gemm_q4_q8_mmq_32x32_kernel(
         // Цикл по K-tile (НЕ ставь #pragma unroll на внешний цикл bk,
         // чтобы компилятор не раздул VGPR выше 64!)
         for (int bk = 0; bk < 4; ++bk) {
-            // Внутренний цикл по 8 словам (unroll 2 — полный unroll даёт spill 14 VGPR)
-            #pragma unroll 2
+            // v3.1.0: целочисленные аккумуляторы isum — dw*dx выносится наружу цикла k
+            // (ранее умножение выполнялось 8 раз на блок bk, хотя масштабы постоянны)
+            int32_t isum00 = 0, isum01 = 0, isum10 = 0, isum11 = 0;
+
+            // Внутренний цикл по 8 словам (unroll 1 — при unroll 2 компилятор
+            // держит 2 итерации загрузок одновременно и spill-ит 6 VGPR)
+            #pragma unroll 1
             for (int k = 0; k < 8; ++k) {
                 // Беззаёмная распаковка s_w_qs[wr][bk * 8 + k] в w_lo/w_hi
                 uint32_t w_pk0 = s_w_qs[wr0][bk * 8 + k];
@@ -2237,24 +2268,24 @@ __global__ void gemm_q4_q8_mmq_32x32_kernel(
                 int32_t x_lo1 = s_x_qs[xm1][bk * 16 + k];
                 int32_t x_hi1 = s_x_qs[xm1][bk * 16 + k + 8];
 
-                // sdot4: 4×int8 → int32 dot-product за 1 цикл
-                float dw0 = s_w_d[wr0][bk], dx0 = s_x_d[xm0][bk];
-                float dw1 = s_w_d[wr1][bk], dx1 = s_x_d[xm1][bk];
-
-                int32_t isum00 = __builtin_amdgcn_sdot4(w_lo0, x_lo0, 0, false);
+                // sdot4: 4×int8 → int32 dot-product за 1 цикл (накопление в isum без float)
+                isum00 = __builtin_amdgcn_sdot4(w_lo0, x_lo0, isum00, false);
                 isum00 = __builtin_amdgcn_sdot4(w_hi0, x_hi0, isum00, false);
-                int32_t isum01 = __builtin_amdgcn_sdot4(w_lo0, x_lo1, 0, false);
+                isum01 = __builtin_amdgcn_sdot4(w_lo0, x_lo1, isum01, false);
                 isum01 = __builtin_amdgcn_sdot4(w_hi0, x_hi1, isum01, false);
-                int32_t isum10 = __builtin_amdgcn_sdot4(w_lo1, x_lo0, 0, false);
+                isum10 = __builtin_amdgcn_sdot4(w_lo1, x_lo0, isum10, false);
                 isum10 = __builtin_amdgcn_sdot4(w_hi1, x_hi0, isum10, false);
-                int32_t isum11 = __builtin_amdgcn_sdot4(w_lo1, x_lo1, 0, false);
+                isum11 = __builtin_amdgcn_sdot4(w_lo1, x_lo1, isum11, false);
                 isum11 = __builtin_amdgcn_sdot4(w_hi1, x_hi1, isum11, false);
-
-                acc[0][0] += (dw0 * dx0) * static_cast<float>(isum00);
-                acc[0][1] += (dw0 * dx1) * static_cast<float>(isum01);
-                acc[1][0] += (dw1 * dx0) * static_cast<float>(isum10);
-                acc[1][1] += (dw1 * dx1) * static_cast<float>(isum11);
             }
+
+            // v3.1.0: умножение на масштабы dw*dx — ровно один раз на блок bk
+            float dw0 = s_w_d[wr0][bk], dx0 = s_x_d[xm0][bk];
+            float dw1 = s_w_d[wr1][bk], dx1 = s_x_d[xm1][bk];
+            acc[0][0] += (dw0 * dx0) * static_cast<float>(isum00);
+            acc[0][1] += (dw0 * dx1) * static_cast<float>(isum01);
+            acc[1][0] += (dw1 * dx0) * static_cast<float>(isum10);
+            acc[1][1] += (dw1 * dx1) * static_cast<float>(isum11);
         }
 
         __syncthreads();

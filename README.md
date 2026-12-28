@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v3.0.0](https://img.shields.io/badge/Release-v3.0.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.0.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v3.1.0](https://img.shields.io/badge/Release-v3.1.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.1.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -31,6 +31,16 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 * **36-byte aligned `BlockQ4W64` in VRAM** during `.glim` load: disk format stays 34 bytes (`BlockQ4W64Disk`), but weights are unpacked to 36-byte `BlockQ4W64` with `uint16_t pad` for single `global_load_dword` (32-bit) reads instead of paired 16-bit `global_load_ushort` — better HBM2 coalescing on `gfx906`.
 * **Fused inter-layer Norm+Q8 (`fused_post_res_pre_norm_q8_kernel`):** merges `post_attn_norm + ffn_norm + Q8` within a layer and `post_ffw_norm(i) + attn_norm(i+1) + Q8` across layers `0..50` — saves **154 kernel launches** and **154 HBM2 passes** per speculative step.
 * **Accelerated `DFlash-2` drafter on `GPU0`:** offline quantization of conv matrices (`attn_conv_proj`, `ffn_conv_proj`) and `selector_hidden` to `Q8_W64` (`sdot4`), plus single-GPU `HIP Graph` capture for 5 drafter layers (`g_draft_exec[17]` cache, `d_pos_info` on GPU0).
+
+---
+
+### 🆕 v3.1.0 — Full 32×32 `MMQ` for All Prefill Projections, int32 `isum` Accumulator, Paged `Q8_0` KV-Cache + Block Prefix Cache
+
+* **Full 32×32 `MMQ` for every heavy Prefill projection (`count >= 32`):** `attn_out` (6656×2048), `ffn_gate`/`ffn_up` (9984×6656) and `ffn_down` (6656×9984) move from `gemm_q4_q8_2row_pf8_kernel` onto `gemm_q4_q8_mmq_32x32_kernel` — in v3.0.0 only Q/K/V/Gate (~20% of layer FLOPS) ran on the LDS-tiled MMQ; now ~80% of layer FLOPS use the bank-conflict-free 32×32 tiles. `2 <= count < 32` keeps the proven `2row_pf8` path.
+* **int32 `isum` accumulator in `gemm_q4_q8_mmq_32x32_kernel` (63 VGPR, ScratchSize=0, 0 spill):** the `(dw * dx) * isum` scale multiply is hoisted out of the inner word loop and executed exactly once per `bk` block (previously 8× per block, although the weight/activation scales are constant across all 64 elements of a block); `sdot4` now accumulates straight into four live int32 registers. `#pragma unroll 1` on the word loop (unroll 2 kept two iterations of loads in flight and spilled 6 VGPR).
+* **Paged `Q8_0` KV-Cache (`PagedKVCache`, `src/kv_cache.hpp`):** `KV_PAGE_SIZE = 16`-token physical page pool (`d_k_pool`/`d_v_pool`/`d_scales` + device `d_block_table`), free-page manager with `ref_count` and LRU `page_cache`, and a block Prefix Cache built on a 64-bit FNV-1a hash chain of 16-token pages (`hash_kv_page(prev_hash, &tokens[p * 16])`). `qk_norm_rope_kv_batch_kernel`, `gated_attn_batch_f16_kernel` and `gated_attn_splitk_uint2_stage1_kernel` accept an optional `block_table` (nullptr = legacy ring buffer — zero overhead: 33/32/47 VGPR, 0 spill).
+* **Block Prefix Cache in the HTTP server:** the linear `cached_ids` comparison is replaced by page-granular matching over the FNV-1a page chain with exact token verification (collision-safe), logging `[cache] prompt=… hit=… (%), pages_reused=%d/%d` — IDE agents (Cline / Roo Code) instantly reuse unchanged 16-token prefix pages even when a file in the middle of the context changed.
+* **Untouched paths:** short Decode (`seq_max <= 2048`) and `uint2` Split-K attention (`> 2048`) are byte-identical; all five targets rebuild clean (`BUILD_EXIT=0`) in `ghcr.io/g0ldd1/ruby-gfx906:2.2.2` with `-Rpass-analysis=kernel-resource-usage`.
 
 ---
 
