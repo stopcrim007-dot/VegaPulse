@@ -86,53 +86,57 @@ static_assert(sizeof(CommBlockQ8) == 68, "CommBlockQ8 must be 68 bytes");
 
 // Квантование FP16 -> INT8 и запись в Host-Mapped RAM (4 волны по 64 потока на блок, 0 байт LDS)
 // v1.7.0: lock-free синхронизация — последний блок делает __threadfence_system() + atomicExch(flag, gen)
+// v1.7.1: FIXED — убран ранний return, все блоки гарантированно доходят до atomicAdd(d_done_blocks)
 __global__ void comm_push_q8_to_host_kernel(
     const __half* __restrict__ local_in,
     CommBlockQ8* __restrict__ my_host,
     int num_blocks,
     uint32_t* __restrict__ my_flag_base,  // v1.7.0: host-mapped sync-флаги (104 слота, 64B stride)
     uint32_t* __restrict__ d_done_blocks,  // v1.7.0: device-счётчик завершённых блоков
-    uint32_t* __restrict__ d_step_gen      // v1.7.0: device-генератор шагов
+    uint32_t gen                           // v1.7.1: генератор шагов (передаётся по значению)
 ) {
     int tid = threadIdx.x;
     int wave_id = tid >> 6;  // 0..3 (4 волны по 64 потока)
     int lane = tid & 63;     // 0..63
     int blk = blockIdx.x * 4 + wave_id;
-    if (blk >= num_blocks) return;
+    
+    // v1.7.1: FIXED — guard вместо раннего return (все блоки доходят до atomicAdd)
+    if (blk < num_blocks) {
+        // Читаем 1 элемент на поток (64 потока = 64 элемента блока)
+        float v = __half2float(local_in[blk * 64 + lane]);
 
-    // Читаем 1 элемент на поток (64 потока = 64 элемента блока)
-    float v = __half2float(local_in[blk * 64 + lane]);
+        // Находим amax по волне через __shfl_xor
+        float amax = fabsf(v);
+        for (int o = 32; o > 0; o >>= 1) {
+            amax = fmaxf(amax, __shfl_xor(amax, o, 64));
+        }
 
-    // Находим amax по волне через __shfl_xor
-    float amax = fabsf(v);
-    for (int o = 32; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor(amax, o, 64));
-    }
+        // Вычисляем масштаб и квантуем
+        float d = amax / 127.0f;
+        float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = max(-127, min(127, __float2int_rn(v * inv_d)));
 
-    // Вычисляем масштаб и квантуем
-    float d = amax / 127.0f;
-    float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    int q = max(-127, min(127, __float2int_rn(v * inv_d)));
+        // Пакуем 4 соседних int8 в int32_t через __shfl (как в quantize_f16_to_q8_w64_kernel)
+        int q_packed = 0;
+        for (int k = 0; k < 4; ++k) {
+            int q_neighbor = __shfl(q, lane - (lane % 4) + k, 64);
+            q_packed |= (q_neighbor & 0xFF) << (k * 8);
+        }
 
-    // Пакуем 4 соседних int8 в int32_t через __shfl (как в quantize_f16_to_q8_w64_kernel)
-    int q_packed = 0;
-    for (int k = 0; k < 4; ++k) {
-        int q_neighbor = __shfl(q, lane - (lane % 4) + k, 64);
-        q_packed |= (q_neighbor & 0xFF) << (k * 8);
-    }
-
-    // Поток lane == 0 (или lane % 4 == 0) записывает блок
-    if (lane % 4 == 0) {
-        int block_idx = lane >> 2;  // 0..15
-        my_host[blk].qs[block_idx] = q_packed;
-        if (block_idx == 0) {
-            // Записываем масштаб (только один поток на блок)
-            my_host[blk].d_fp16 = __half_as_ushort(__float2half(d));
-            my_host[blk].pad = 0;
+        // Поток lane == 0 (или lane % 4 == 0) записывает блок
+        if (lane % 4 == 0) {
+            int block_idx = lane >> 2;  // 0..15
+            my_host[blk].qs[block_idx] = q_packed;
+            if (block_idx == 0) {
+                // Записываем масштаб (только один поток на блок)
+                my_host[blk].d_fp16 = __half_as_ushort(__float2half(d));
+                my_host[blk].pad = 0;
+            }
         }
     }
     
     // v1.7.0: lock-free синхронизация — последний блок сигналит peer
+    // v1.7.1: FIXED — все блоки (даже с blk >= num_blocks) доходят сюда
     __syncthreads();  // Все потоки блока завершили запись
     __threadfence_system();  // Гарантируем видимость записи для peer GPU
     
@@ -145,8 +149,8 @@ __global__ void comm_push_q8_to_host_kernel(
             *d_done_blocks = 0;  // Сбрасываем счётчик для следующего шага
             __threadfence_system();  // Гарантируем порядок: сброс -> сигнал
             
-            // Сигналим peer: записываем текущий gen в sync-флаг (slot blk, stride 64B)
-            uint32_t gen = *d_step_gen;
+            // v1.7.1: FIXED — используем gen по значению вместо чтения из d_step_gen
+            // Сигналим peer: записываем gen в sync-флаг (slot blk, stride 64B)
             uint32_t* my_flag = my_flag_base + (blk * 16);  // stride = 16 uint32_t = 64 байта
             atomicExch(my_flag, gen);
         }
@@ -155,46 +159,49 @@ __global__ void comm_push_q8_to_host_kernel(
 
 // Чтение INT8 из Host-Mapped RAM, деквантование и редукция (та же сетка, что и push)
 // v1.7.0: lock-free синхронизация — spin-wait на peer flag перед чтением
+// v1.7.1: FIXED — убран ранний return, gen передаётся по значению
 __global__ void comm_pull_q8_and_reduce_kernel(
     const __half* __restrict__ local_in,
     const CommBlockQ8* __restrict__ peer_host,
     __half* __restrict__ local_out,
     int num_blocks,
     const uint32_t* __restrict__ peer_flag_base,  // v1.7.0: host-mapped sync-флаги peer GPU
-    uint32_t* __restrict__ d_step_gen             // v1.7.0: device-генератор шагов
+    uint32_t gen                                   // v1.7.1: генератор шагов (передаётся по значению)
 ) {
     int tid = threadIdx.x;
     int wave_id = tid >> 6;
     int lane = tid & 63;
     int blk = blockIdx.x * 4 + wave_id;
-    if (blk >= num_blocks) return;
-
-    // v1.7.0: spin-wait на peer flag (tid == 0 спинит, остальные ждут __syncthreads)
-    if (tid == 0) {
-        uint32_t target_gen = *d_step_gen;
-        const uint32_t* peer_flag = peer_flag_base + (blk * 16);  // stride = 16 uint32_t = 64 байта
-        
-        // Spin-wait: ждём пока peer не запишет target_gen в свой sync-флаг
-        while (atomicAdd(const_cast<uint32_t*>(peer_flag), 0) != target_gen) {
-            __builtin_amdgcn_s_sleep(1);  // Пауза 1 цикл, чтобы не перегружать шину
+    
+    // v1.7.1: FIXED — guard вместо раннего return
+    if (blk < num_blocks) {
+        // v1.7.0: spin-wait на peer flag (tid == 0 спинит, остальные ждут __syncthreads)
+        if (tid == 0) {
+            const uint32_t* peer_flag = peer_flag_base + (blk * 16);  // stride = 16 uint32_t = 64 байта
+            
+            // v1.7.1: FIXED — используем gen по значению вместо чтения из d_step_gen
+            // Spin-wait: ждём пока peer не запишет gen в свой sync-флаг
+            while (atomicAdd(const_cast<uint32_t*>(peer_flag), 0) != gen) {
+                __builtin_amdgcn_s_sleep(1);  // Пауза 1 цикл, чтобы не перегружать шину
+            }
         }
+        __syncthreads();  // Все потоки блока ждут, пока tid == 0 не увидит flag
+
+        // Поток lane == 0 читает масштаб и раздаёт всей волне
+        float d = 0.0f;
+        if (lane == 0) {
+            d = __half2float(__ushort_as_half(peer_host[blk].d_fp16));
+        }
+        d = __shfl(d, 0, 64);
+
+        // Каждый поток читает свой байт int8 (64 потока читают 64 байта — коалесцированная транзакция PCIe)
+        int8_t q_byte = reinterpret_cast<const int8_t*>(peer_host[blk].qs)[lane];
+        float peer_val = static_cast<float>(q_byte) * d;
+
+        // Редукция: local + peer
+        float local_val = __half2float(local_in[blk * 64 + lane]);
+        local_out[blk * 64 + lane] = __float2half(local_val + peer_val);
     }
-    __syncthreads();  // Все потоки блока ждут, пока tid == 0 не увидит flag
-
-    // Поток lane == 0 читает масштаб и раздаёт всей волне
-    float d = 0.0f;
-    if (lane == 0) {
-        d = __half2float(__ushort_as_half(peer_host[blk].d_fp16));
-    }
-    d = __shfl(d, 0, 64);
-
-    // Каждый поток читает свой байт int8 (64 потока читают 64 байта — коалесцированная транзакция PCIe)
-    int8_t q_byte = reinterpret_cast<const int8_t*>(peer_host[blk].qs)[lane];
-    float peer_val = static_cast<float>(q_byte) * d;
-
-    // Редукция: local + peer
-    float local_val = __half2float(local_in[blk * 64 + lane]);
-    local_out[blk * 64 + lane] = __float2half(local_val + peer_val);
 }
 
 // Слияние PCIe AllReduce (чтение peer_host) + Residual Add + RMSNorm (убирает 104 запуска ядра на 52 слоях!)
@@ -365,7 +372,7 @@ public:
     // v1.7.0: Lock-free atomic PCIe AllReduce
     uint32_t* h_sync_flags[2] = {nullptr, nullptr};  // Host-Mapped sync-флаги (104 слота, 64B stride)
     uint32_t* d_done_blocks[2] = {nullptr, nullptr};  // Device-счётчик завершённых блоков
-    uint32_t* d_step_gen[2] = {nullptr, nullptr};     // Device-генератор шагов
+    uint32_t host_gen = 0;  // v1.7.1: хостовый счётчик поколений (инкремент на каждый барьер)
 
     void init(int n_gpus, int max_elems) {
         num_gpus = n_gpus;
@@ -404,9 +411,7 @@ public:
                 GLIM_HIP_CHECK(hipMalloc(&d_done_blocks[d], sizeof(uint32_t)));
                 GLIM_HIP_CHECK(hipMemset(d_done_blocks[d], 0, sizeof(uint32_t)));
                 
-                // Device-генератор шагов (для spin-wait в pull-ядре)
-                GLIM_HIP_CHECK(hipMalloc(&d_step_gen[d], sizeof(uint32_t)));
-                GLIM_HIP_CHECK(hipMemset(d_step_gen[d], 0, sizeof(uint32_t)));
+                // v1.7.1: d_step_gen больше не нужен — gen передаётся по значению
             }
         }
     }
@@ -442,36 +447,27 @@ public:
                 int num_blocks = num_elems >> 6;
                 int grid_q8 = (num_blocks + 3) / 4;  // 4 блока на grid (4 волны по 64 потока)
 
-                // v1.7.0: инкрементируем генератор шагов (для lock-free синхронизации)
-                for (int d = 0; d < 2; ++d) {
-                    GLIM_HIP_CHECK(hipSetDevice(d));
-                    uint32_t one = 1;
-                    GLIM_HIP_CHECK(hipMemcpyAsync(d_step_gen[d], &one, sizeof(uint32_t), hipMemcpyHostToDevice, streams[d]));
-                    // Читаем текущий gen, инкрементируем на device
-                    // Альтернатива: использовать host-side счётчик и копировать его
-                    // Пока: используем host-side static counter
-                    static uint32_t host_gen = 0;
-                    ++host_gen;
-                    GLIM_HIP_CHECK(hipMemcpyAsync(d_step_gen[d], &host_gen, sizeof(uint32_t), hipMemcpyHostToDevice, streams[d]));
-                }
+                // v1.7.1: инкрементируем хостовый счётчик поколений (один на каждый барьер)
+                uint32_t gen = ++host_gen;
+                int barrier_slot = (gen - 1) % 104;  // 104 слота флага (HIDDEN_SIZE / 64)
 
                 // 1. Обе карты квантуют свои шарды в INT8 и сбрасывают в Host-Mapped RAM
-                // v1.7.0: lock-free — передаём sync-флаги и счётчики
+                // v1.7.1: FIXED — gen передаётся по значению, barrier_slot для выбора слота флага
                 for (int d = 0; d < 2; ++d) {
                     GLIM_HIP_CHECK(hipSetDevice(d));
                     hipLaunchKernelGGL(
                         comm_push_q8_to_host_kernel, dim3(grid_q8), dim3(256), 0, streams[d],
                         d_in[d], reinterpret_cast<CommBlockQ8*>(h_buf[d]), num_blocks,
-                        h_sync_flags[d], d_done_blocks[d], d_step_gen[d]
+                        h_sync_flags[d] + barrier_slot * 16, d_done_blocks[d], gen
                     );
                 }
-                // 2. v1.7.0: lock-free — pull-ядро спинит на peer flag вместо hipStreamWaitEvent
+                // 2. v1.7.1: lock-free — pull-ядро спинит на peer flag (gen по значению)
                 for (int d = 0; d < 2; ++d) {
                     GLIM_HIP_CHECK(hipSetDevice(d));
                     hipLaunchKernelGGL(
                         comm_pull_q8_and_reduce_kernel, dim3(grid_q8), dim3(256), 0, streams[d],
                         d_in[d], reinterpret_cast<const CommBlockQ8*>(h_buf[1 - d]), d_out[d], num_blocks,
-                        h_sync_flags[1 - d], d_step_gen[d]
+                        h_sync_flags[1 - d] + barrier_slot * 16, gen
                     );
                 }
             } else {
@@ -532,13 +528,15 @@ public:
         int grid_q8 = (batch_size * num_blocks + 3) / 4;  // 4 блока на grid (4 волны по 64 потока)
 
         // 1. Обе карты квантуют свои шарды в INT8 и сбрасывают в Host-Mapped RAM
-        // v1.7.0: lock-free — передаём sync-флаги и счётчики
+        // v1.7.1: FIXED — gen по значению, barrier_slot для выбора слота флага
+        uint32_t gen = ++host_gen;
+        int barrier_slot = (gen - 1) % 104;
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));
             hipLaunchKernelGGL(
                 comm_push_q8_to_host_kernel, dim3(grid_q8), dim3(256), 0, streams[d],
                 d_in[d], reinterpret_cast<CommBlockQ8*>(h_buf[d]), batch_size * num_blocks,
-                h_sync_flags[d], d_done_blocks[d], d_step_gen[d]
+                h_sync_flags[d] + barrier_slot * 16, d_done_blocks[d], gen
             );
         }
 
@@ -572,10 +570,7 @@ public:
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 GLIM_HIP_CHECK(hipFree(d_done_blocks[d]));
             }
-            if (d_step_gen[d]) {
-                GLIM_HIP_CHECK(hipSetDevice(d));
-                GLIM_HIP_CHECK(hipFree(d_step_gen[d]));
-            }
+            // v1.7.1: d_step_gen больше не нужен
         }
     }
 };
