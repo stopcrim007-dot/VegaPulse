@@ -99,6 +99,13 @@ Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch f
 4. **Нативный `rocblas_gemm_ex` с FP16 деквантованием Q4_W64 на префилле**: без отдельной перестановки раскладки весов нарушает точность активаций префилла; собственный `gemm_q4_q8_2row_pf8_kernel` (sdot4) обеспечивает 100% точность и 145.67 tok/s (TP=2). В PP=2 rocBLAS допустим только через предварительный деквант в FP16 (`dequant_q4_w64_to_f16_kernel`).
 5. **Барьер B760 (без P2P/XGMI)**: главный барьер для дальнейшего обгона llama-muse (69.56 tok/s на 1K и 260 tok/s на Prefill) — **104 синхронных AllReduce через хост-RAM на каждый проход TP=2** и глубина дерева кандидатов драфтера.
 
+6. **4-блочный `fused_pcie_allreduce_q8_post_norm_q8_kernel` (`gridDim.x = batch_size = 4`):** проигрывает связке 104-блочного `comm_pull_q8_and_reduce_kernel` + `fused_post_res_pre_norm_q8_kernel` на +12 мс/шаг (46.5 → 58.7 мс), так как 4 блока оставляют 60 из 64 CU пустыми при чтении PCIe Host-Mapped RAM.
+7. **Группировка голов GQA (`gridDim.x = 4`) без `Split-K` по оси Z:** падение скорости вдвое на SWA/коротком контексте из-за простоя 48 из 64 CU. Использовать `sdot4 Split-K` (`dim3(4, batch, num_splits)`) строго для 13 Global-слоёв при `seq_max > 2048`.
+8. **Тайловый `FlashAttention Prefill` (`Q_TILE=16 × KV_TILE=32` в LDS):** медленнее 8-волнового `char2` Flash-Decoding (124.9 против 141.8 tok/s на 1K) из-за барьеров `__syncthreads()` и простоя половины потоков (`lane >= 32`).
+9. **Удаление `apply_logit_scale_softcap_kernel` перед Top-16:** обрушивает acceptance DFlash-2 с 2.61–2.84 до 2.33 tok/step из-за раскалибровки порога `p_min`.
+10. **Увеличение `--max-draft` с `3` до `5` (`batch_size = 6`):** переключает GEMM с регистрового `2row_reg` на `2row_pf8` и замедляет генерацию с 48.4 до 32.97 tok/s. Оптимум: `--max-draft 3` (`batch_size = 4`).
+11. **Смешивание FP16 и Q8 KV-кэша в `bs=1` (`forward_token`):** переполняет 132-байтный слот `HybridKVCache`. Все пути должны работать через единый Q8-путь.
+
 ### Честное сравнение с llama-muse (llama.cpp-rocm7 + DFlash-2) на том же стенде
 
 Конфигурация llama-muse: `--model-draft dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-draft-n-max 6 --split-mode layer --tensor-split 44,56 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0`
