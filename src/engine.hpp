@@ -419,7 +419,7 @@ public:
                 gemv(L.attn_out, d_attn_act_batch[d], d_attn_part[d], HIDDEN_SIZE, 2048, streams[d]);
             }
 
-            comm.allreduce_fp16(d_attn_part, d_attn_sum, HIDDEN_SIZE, streams);
+            comm.allreduce_fp16(d_attn_part, d_attn_sum, HIDDEN_SIZE, streams, i * 2);
 
             for (int d = 0; d < 2; ++d) {
                 GLIM_HIP_CHECK(hipSetDevice(d));
@@ -432,7 +432,7 @@ public:
                 gemv(L.ffn_down, d_fact[d], d_ffn_part[d], HIDDEN_SIZE, 9984, streams[d]);
             }
 
-            comm.allreduce_fp16(d_ffn_part, d_ffn_sum, HIDDEN_SIZE, streams);
+            comm.allreduce_fp16(d_ffn_part, d_ffn_sum, HIDDEN_SIZE, streams, i * 2 + 1);
 
             for (int d = 0; d < 2; ++d) {
                 GLIM_HIP_CHECK(hipSetDevice(d));
@@ -635,7 +635,7 @@ public:
                     hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[d], L.attn_out, d_attn_act_batch[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, 1);
                 }
             }
-                        comm.allreduce_fp16(d_attn_part_batch, d_attn_sum_batch, count * HIDDEN_SIZE, streams);
+                        comm.allreduce_fp16(d_attn_part_batch, d_attn_sum_batch, count * HIDDEN_SIZE, streams, i * 2);
             for (int d = 0; d < 2; ++d) {
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 const auto& L = shards[d].layers[i];
@@ -656,7 +656,7 @@ public:
                     hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[d], L.ffn_down, d_fact_batch[d], d_ffn_part_batch[d], HIDDEN_SIZE, 9984, 1);
                 }
             }
-            comm.allreduce_fp16(d_ffn_part_batch, d_ffn_sum_batch, count * HIDDEN_SIZE, streams);
+            comm.allreduce_fp16(d_ffn_part_batch, d_ffn_sum_batch, count * HIDDEN_SIZE, streams, i * 2 + 1);
             for (int d = 0; d < 2; ++d) {
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 const auto& L = shards[d].layers[i];
@@ -772,7 +772,7 @@ public:
                 }
                 // v1.6.1: возврат к 104-блочной связке (allreduce_fp16 + fused_post_res_pre_norm_q8)
                 // 4-блочный fused_pcie_allreduce_q8_post_norm_q8_kernel проигрывает на +12 мс/шаг
-                comm.allreduce_fp16(d_attn_part_batch, d_attn_sum_batch, batch_size * HIDDEN_SIZE, streams);
+                comm.allreduce_fp16(d_attn_part_batch, d_attn_sum_batch, batch_size * HIDDEN_SIZE, streams, i * 2);
                 for (int d = 0; d < 2; ++d) {
                     GLIM_HIP_CHECK(hipSetDevice(d));
                     const auto& L = shards[d].layers[i];
@@ -806,7 +806,7 @@ public:
                     }
                 }
                 // v1.6.1: возврат к 104-блочной связке (allreduce_fp16 + fused_post_res_pre_norm_q8)
-                comm.allreduce_fp16(d_ffn_part_batch, d_ffn_sum_batch, batch_size * HIDDEN_SIZE, streams);
+                comm.allreduce_fp16(d_ffn_part_batch, d_ffn_sum_batch, batch_size * HIDDEN_SIZE, streams, i * 2 + 1);
                 for (int d = 0; d < 2; ++d) {
                     GLIM_HIP_CHECK(hipSetDevice(d));
                     const auto& L = shards[d].layers[i];

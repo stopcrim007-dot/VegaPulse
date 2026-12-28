@@ -179,15 +179,15 @@ __global__ void comm_pull_q8_and_reduce_kernel(
     
     // v1.7.1: FIXED — guard вместо раннего return
     if (blk < num_blocks) {
-        // v1.7.2: spin-wait на peer flag (tid == 0 спинит, остальные ждут __syncthreads)
-        // FIXED: используем peer_flag_base напрямую (без + blk*16) и volatile чтение вместо atomicAdd
+        // v1.7.3: spin-wait на peer flag (tid == 0 спинит, остальные ждут __syncthreads)
+        // FIXED: L1-bypass atomicAdd(0) для обхода локального L1-кэша CU на gfx906
         if (tid == 0) {
             // v1.7.2: вычисляем target_gen из d_step_gen + barrier_idx + 1
             uint32_t target_gen = (*d_step_gen) + barrier_idx + 1;
-            const volatile uint32_t* vflag = reinterpret_cast<const volatile uint32_t*>(peer_flag_base);
             
-            // Spin-wait: ждём пока peer не запишет target_gen в свой sync-флаг
-            while (*vflag != target_gen) {
+            // v1.7.3: L1-bypass — atomicAdd(ptr, 0) обходит локальный L1-кэш и читает актуальное значение по PCIe
+            // (volatile чтение *vflag попадает в L1 и читает старое закэшированное значение на Vega 20)
+            while (atomicAdd(const_cast<uint32_t*>(peer_flag_base), 0) != target_gen) {
                 __builtin_amdgcn_s_sleep(1);  // Пауза 1 цикл, чтобы не перегружать шину
             }
         }
