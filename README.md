@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v2.3.0](https://img.shields.io/badge/Release-v2.3.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.3.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v2.4.0](https://img.shields.io/badge/Release-v2.4.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.4.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -31,6 +31,16 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 * **36-byte aligned `BlockQ4W64` in VRAM** during `.glim` load: disk format stays 34 bytes (`BlockQ4W64Disk`), but weights are unpacked to 36-byte `BlockQ4W64` with `uint16_t pad` for single `global_load_dword` (32-bit) reads instead of paired 16-bit `global_load_ushort` — better HBM2 coalescing on `gfx906`.
 * **Fused inter-layer Norm+Q8 (`fused_post_res_pre_norm_q8_kernel`):** merges `post_attn_norm + ffn_norm + Q8` within a layer and `post_ffw_norm(i) + attn_norm(i+1) + Q8` across layers `0..50` — saves **154 kernel launches** and **154 HBM2 passes** per speculative step.
 * **Accelerated `DFlash-2` drafter on `GPU0`:** offline quantization of conv matrices (`attn_conv_proj`, `ffn_conv_proj`) and `selector_hidden` to `Q8_W64` (`sdot4`), plus single-GPU `HIP Graph` capture for 5 drafter layers (`g_draft_exec[17]` cache, `d_pos_info` on GPU0).
+
+---
+
+### 🆕 v2.4.0 — GPU-native `PP=2` Prefill, Zero-CPU DFlash-2 in `PP=2`, batch=8 verify window (`--max-draft 7`), `gguf2glim` fix
+
+* **GPU-native `PP=2` Prefill (`src/pp_engine.hpp`):** embedding lookup + RMSNorm now run entirely on GPU0 in a single `embed_lookup_rmsnorm_kernel` (`dim3(count)`×`dim3(256)` over a device token buffer `d_toks_pp`) — the 256 synchronous D2H `get_raw_token_embd` calls (13 KB each) + CPU `norm_embd` + H2D per prefill chunk are gone; hidden snapshots are taken with one `copy_batch_rows_kernel` kernel node instead of up to 1280 individual `hipMemcpyAsync` (D2D memcpy is invalid inside `hipStreamBeginCapture` on ROCm 6.0). Target: **230–260 tok/s** `PP=2` Prefill.
+* **Zero-CPU `DFlash-2` in `PP=2` (`src/main.cpp`, `src/pp_engine.hpp`):** `merge_hidden_snaps_dev0` copies hidden slots {26,38,50} from GPU1 straight into `d_hidden_snap[0]` on GPU0 with one strided `hipMemcpy2D` over enabled peer access (host-staging fallback on B760 without P2P); the `--pp --spec` branch enables `target_feats_on_dev`/`anchor_on_dev` — `encode_inject_batch_dev` in chunks of 16 directly from VRAM on prefill, `encode_inject_dev` for the bs=1 fallback, and the anchor as a device pointer into `token_embd` (no per-step D2H).
+* **batch=8 verify window (`--max-draft 7`):** end-to-end `INT8` `fused_int8` extended to batch 2..8; `2row_pf8` dispatch for batch 5..8 (QKV `fused_qkvg_2row_pf8_kernel`, attn_out/FFN `gemm_q4_q8_2row_pf8_kernel`, `fused_swiglu_quantize_q8_kernel`); single-board position-independent HIP Graph cache `g_pp0_spec_exec[9]`/`g_pp1_spec_exec[9]` keyed by batch_size (`pos <= 2048`) — one `hipGraphLaunch` per GPU per verify step.
+* **`gguf2glim` fix (`tools/gguf2glim.cpp`):** the drafter's `conv_base`/`norm` and all 1D/3D tensors are now written as F32 (previously `conv_base` was wrongly quantized to Q4_W64 with `cols=2`, producing zero-byte blocks); full 256-element `Q6_K` dequantization (canonical llama.cpp layout, bit-exact against `gguf/quants.py` on 200 random blocks).
+* **The `TP=2` path (`src/engine.hpp`) is untouched:** peak decode **55.72–56.58 tok/s**, `before_correction`, 104-block Coherent 64B SoA PCIe AllReduce.
 
 ---
 

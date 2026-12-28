@@ -147,9 +147,18 @@ public:
     // gated_attn_batch_f16_ptr_kernel), поэтому один и тот же граф переиспользуется
     // на каждом шаге декодирования.
     int* d_pos_pp[2]{nullptr, nullptr};
-    hipGraphExec_t g_pp0_spec4_exec = nullptr;
-    hipGraphExec_t g_pp1_spec4_exec = nullptr;
+    // v2.4.0 (Этап 4): кэш одноплатных HIP Graph по размеру окна верификации
+    // (index = batch_size, 2..8; --max-draft 7 -> batch до 8). Позиция через d_pos_pp.
+    hipGraphExec_t g_pp0_spec_exec[9] = {};
+    hipGraphExec_t g_pp1_spec_exec[9] = {};
     bool use_ptr_kernels = false;
+
+    // v2.4.0: GPU-native embedding (Этап 2) — device-буфер токенов на GPU0 для
+    // embed_lookup_rmsnorm_kernel (устраняет 256xD2H get_raw_token_embd на чанк).
+    int* d_toks_pp = nullptr;
+    // v2.4.0: peer access GPU0<->GPU1 включён в init(); если недоступен (B760 x16+x4),
+    // merge_hidden_snaps_dev0 откатывается на host-staging через h_hidden_snap.
+    bool peer_ok = false;
 
     // v2.3.0: динамический сплит слоёв — split_layer читается из заголовка
     // pp_shard0.glim (header.num_layers); по умолчанию 26. Если веса перепакованы
@@ -290,6 +299,24 @@ public:
                 GLIM_HIP_CHECK(hipMalloc(&d_argmax_pids_1, static_cast<size_t>(MAX_BATCH) * grid_lm * sizeof(int)));
             }
         }
+        // v2.4.0 (Этап 2): device-буфер токенов для GPU-native embedding на GPU0.
+        GLIM_HIP_CHECK(hipSetDevice(0));
+        GLIM_HIP_CHECK(hipMalloc(&d_toks_pp, MAX_BATCH * sizeof(int)));
+        // v2.4.0 (Этап 3): peer access GPU0<->GPU1 для прямого D2D-merge hidden snaps
+        // (zero-CPU DFlash). Паттерн из comm_b760.hpp: AlreadyEnabled не является ошибкой.
+        {
+            int can_peer = 0;
+            if (hipDeviceCanAccessPeer(&can_peer, 0, 1) == hipSuccess && can_peer) {
+                hipError_t e0 = hipSuccess, e1 = hipSuccess;
+                GLIM_HIP_CHECK(hipSetDevice(0));
+                e0 = hipDeviceEnablePeerAccess(1, 0);
+                GLIM_HIP_CHECK(hipSetDevice(1));
+                e1 = hipDeviceEnablePeerAccess(0, 0);
+                peer_ok = (e0 == hipSuccess || e0 == hipErrorPeerAccessAlreadyEnabled)
+                       && (e1 == hipSuccess || e1 == hipErrorPeerAccessAlreadyEnabled);
+            }
+            printf("[pp_engine] peer access GPU0<->GPU1: %s\n", peer_ok ? "enabled" : "unavailable (host-staging fallback)");
+        }
     }
 
     void get_raw_token_embd(int token_id, std::vector<__half>& out) {
@@ -297,6 +324,24 @@ public:
         GLIM_HIP_CHECK(hipSetDevice(0));
         GLIM_HIP_CHECK(hipMemcpy(out.data(), shards[0].token_embd + static_cast<size_t>(token_id) * HIDDEN_SIZE,
                                  HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToHost));
+    }
+
+    // v2.4.0 (Этап 3): device-указатель на эмбеддинг токена на GPU0 (anchor_on_dev DFlash) —
+    // заменяет get_raw_token_embd + host-копию на каждом шаге спекуляции.
+    const __half* get_raw_token_embd_dev0_ptr(int token_id) {
+        return shards[0].token_embd + static_cast<size_t>(token_id) * HIDDEN_SIZE;
+    }
+
+    // v2.4.0 (Этап 2): GPU-native embedding lookup + RMSNorm целиком на GPU0.
+    // Заменяет цикл get_raw_token_embd (256xD2H по 13 КБ) + norm_embd (CPU) + H2D.
+    // vocab_per_shard = VOCAB_SIZE: tok < VOCAB_SIZE всегда истинно, emb1 не читается
+    // (в оба аргумента передан shards[0].token_embd). Результат в d_x[0][b*HIDDEN..].
+    inline void embed_tokens_gpu0(const int* toks, int count) {
+        GLIM_HIP_CHECK(hipSetDevice(0));
+        GLIM_HIP_CHECK(hipMemcpyAsync(d_toks_pp, toks, count * sizeof(int), hipMemcpyHostToDevice, streams[0]));
+        hipLaunchKernelGGL(embed_lookup_rmsnorm_kernel, dim3(count), dim3(256), 0, streams[0],
+                           shards[0].token_embd, shards[0].token_embd, d_toks_pp, d_x[0],
+                           VOCAB_SIZE, HIDDEN_SIZE, RMS_EPS);
     }
 
     // Embedding RMS-norm (same as TP engine: CPU-side, eps=1e-5)
@@ -322,19 +367,13 @@ public:
 
     int forward_prefill_batch(const int* toks, int count, bool compute_next_tok) {
         int base_pos = kv[0].cur_seq_len;
-        std::vector<__half> emb_batch(static_cast<size_t>(count) * HIDDEN_SIZE);
-        for (int b = 0; b < count; ++b) {
-            std::vector<__half> row;
-            get_raw_token_embd(toks[b], row);
-            norm_embd(row);
-            std::memcpy(emb_batch.data() + static_cast<size_t>(b) * HIDDEN_SIZE, row.data(), HIDDEN_SIZE * sizeof(__half));
-        }
-        GLIM_HIP_CHECK(hipSetDevice(0));
-        GLIM_HIP_CHECK(hipMemcpy(d_x[0], emb_batch.data(), emb_batch.size() * sizeof(__half), hipMemcpyHostToDevice));
+        // v2.4.0 (Этап 2): GPU-native embedding — убраны 256x D2H get_raw_token_embd
+        // и CPU norm_embd на каждый чанк; lookup+RMSNorm одним ядром на GPU0.
+        embed_tokens_gpu0(toks, count);
         run_layers(0, 0, split_layer, count, base_pos);
         handoff(count);
         run_layers(1, split_layer, NUM_LAYERS - split_layer, count, base_pos);
-        if (capture_hidden) merge_hidden_snaps(count);
+        if (capture_hidden) merge_hidden_snaps_dev0(count);  // v2.4.0 (Этап 3): merge в VRAM GPU0
         kv[0].cur_seq_len += count;
         kv[1].cur_seq_len += count;
         if (!compute_next_tok) {
@@ -402,12 +441,12 @@ public:
             if (capture_hidden) {
                 for (int t = 0; t < NUM_TARGET_LAYERS; ++t) {
                     if (TARGET_LAYERS[t] != gid) continue;
-                    for (int b = 0; b < batch_size; ++b) {
-                        GLIM_HIP_CHECK(hipMemcpyAsync(d_hidden_snap[gpu] + (static_cast<size_t>(b) * NUM_TARGET_LAYERS + t) * HIDDEN_SIZE,
-                                                       d_x[gpu] + static_cast<size_t>(b) * HIDDEN_SIZE,
-                                                       HIDDEN_SIZE * sizeof(__half),
-                                                       hipMemcpyDeviceToDevice, streams[gpu]));
-                    }
+                    // v2.4.0 (Этап 2): одна kernel-нода вместо batch_size отдельных
+                    // hipMemcpyAsync (D2D memcpy внутри graph capture возвращает invalid
+                    // argument на ROCm — kernel-нода валидна всегда; как в GlimmerEngine).
+                    hipLaunchKernelGGL(copy_batch_rows_kernel, dim3(1, batch_size), dim3(256), 0, streams[gpu],
+                                       d_x[gpu], d_hidden_snap[gpu], batch_size, HIDDEN_SIZE,
+                                       NUM_TARGET_LAYERS * HIDDEN_SIZE, t * HIDDEN_SIZE, HIDDEN_SIZE);
                 }
             }
 
@@ -420,7 +459,8 @@ public:
             // с конца предыдущего слоя (fused_post_res_pre_norm_q8_kernel:
             // post_ffw_norm + residual + attn_norm(i+1) + Q8 в одном ядре).
             // Это убирает +104 лишних запуска rmsnorm+quantize на каждом шаге PP=2.
-            const bool fused_int8 = (batch_size >= 2 && batch_size <= 4);
+            // v2.4.0 (Этап 4): расширен до batch 2..8 (--max-draft 7 -> окно верификации до 8).
+            const bool fused_int8 = (batch_size >= 2 && batch_size <= 8);
             if (!fused_int8 || li == 0) {
                 hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[gpu],
                                    d_x[gpu], L.attn_norm, d_h[gpu], HIDDEN_SIZE, RMS_EPS);
@@ -431,8 +471,14 @@ public:
                 gemm_prefill_rocblas(gpu, L.attn_k, d_h[gpu], d_k[gpu], 256, HIDDEN_SIZE, batch_size);
                 gemm_prefill_rocblas(gpu, L.attn_v, d_h[gpu], d_v[gpu], 256, HIDDEN_SIZE, batch_size);
                 gemm_prefill_rocblas(gpu, L.attn_gate, d_h[gpu], d_gate[gpu], 4096, HIDDEN_SIZE, batch_size);
-            } else if (batch_size >= 2 && batch_size <= 6) {
+            } else if (batch_size >= 2 && batch_size <= 4) {
                 hipLaunchKernelGGL(fused_qkvg_2row_reg_kernel, dim3((4096 + 2 * 256 + 4096 + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[gpu],
+                                   L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8[gpu],
+                                   d_q[gpu], d_k[gpu], d_v[gpu], d_gate[gpu],
+                                   4096, 256, 4096, HIDDEN_SIZE, batch_size);
+            } else if (batch_size >= 5 && batch_size <= 8) {
+                // v2.4.0 (Этап 4): pf8 для окна 5..8 (--max-draft 7); сетка как в GlimmerEngine
+                hipLaunchKernelGGL(fused_qkvg_2row_pf8_kernel, dim3((4096 + 2 * 256 + 4096 + 7) / 8, (batch_size + 7) / 8), dim3(256), 0, streams[gpu],
                                    L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8[gpu],
                                    d_q[gpu], d_k[gpu], d_v[gpu], d_gate[gpu],
                                    4096, 256, 4096, HIDDEN_SIZE, batch_size);
@@ -467,8 +513,12 @@ public:
             quantize(d_attn_act[gpu], d_attn_q8[gpu], 4096, batch_size, streams[gpu]);
             if (batch_size >= 32) {
                 gemm_prefill_rocblas(gpu, L.attn_out, d_attn_act[gpu], d_branch[gpu], HIDDEN_SIZE, 4096, batch_size);
-            } else if (batch_size >= 2 && batch_size <= 6) {
+            } else if (batch_size >= 2 && batch_size <= 4) {
                 hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[gpu],
+                                   L.attn_out, d_attn_q8[gpu], d_branch[gpu], HIDDEN_SIZE, 4096, batch_size);
+            } else if (batch_size >= 5 && batch_size <= 8) {
+                // v2.4.0 (Этап 4): pf8 attn_out для окна 5..8
+                hipLaunchKernelGGL(gemm_q4_q8_2row_pf8_kernel, dim3((HIDDEN_SIZE + 7) / 8, (batch_size + 7) / 8), dim3(256), 0, streams[gpu],
                                    L.attn_out, d_attn_q8[gpu], d_branch[gpu], HIDDEN_SIZE, 4096, batch_size);
             } else {
                 hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[gpu],
@@ -485,29 +535,39 @@ public:
                                    d_branch[gpu], L.post_attn_norm, d_x[gpu], L.ffn_norm, d_h[gpu], HIDDEN_SIZE, RMS_EPS);
                 quantize(d_h[gpu], d_x_q8[gpu], HIDDEN_SIZE, batch_size, streams[gpu]);
             }
+            // v2.4.0 (Этап 4): FFN-диспетчеризация по размеру окна — каждая ветка
+            // самодостаточна (включая подготовку d_fact_q8 для ffn_down). Для 5..8 —
+            // pf8-цепочка из GlimmerEngine: gate/up 2row_pf8 + fused_swiglu_quantize_q8
+            // (SwiGLU+Q8 одним ядром — БЕЗ отдельного quantize, SwiGLU не двойится).
             if (batch_size >= 32) {
                 gemm_prefill_rocblas(gpu, L.ffn_gate, d_h[gpu], d_fact[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
                 gemm_prefill_rocblas(gpu, L.ffn_up, d_h[gpu], d_up_mlp[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
                 hipLaunchKernelGGL(swiglu_mul_f16_kernel, dim3((batch_size * INTERMEDIATE_SIZE + 255) / 256), dim3(256), 0, streams[gpu],
                                    d_fact[gpu], d_up_mlp[gpu], d_fact[gpu], batch_size * INTERMEDIATE_SIZE);
-            } else if (batch_size >= 2 && batch_size <= 6) {
+                gemm_prefill_rocblas(gpu, L.ffn_down, d_fact[gpu], d_branch[gpu], HIDDEN_SIZE, INTERMEDIATE_SIZE, batch_size);
+            } else if (batch_size >= 2 && batch_size <= 4) {
                 hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((INTERMEDIATE_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[gpu],
                                    L.ffn_gate, d_x_q8[gpu], d_fact[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
                 hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((INTERMEDIATE_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[gpu],
                                    L.ffn_up, d_x_q8[gpu], d_up_mlp[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
                 hipLaunchKernelGGL(swiglu_mul_f16_kernel, dim3((batch_size * INTERMEDIATE_SIZE + 255) / 256), dim3(256), 0, streams[gpu],
                                    d_fact[gpu], d_up_mlp[gpu], d_fact[gpu], batch_size * INTERMEDIATE_SIZE);
+                quantize(d_fact[gpu], d_fact_q8[gpu], INTERMEDIATE_SIZE, batch_size, streams[gpu]);
+                hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[gpu],
+                                   L.ffn_down, d_fact_q8[gpu], d_branch[gpu], HIDDEN_SIZE, INTERMEDIATE_SIZE, batch_size);
+            } else if (batch_size >= 5 && batch_size <= 8) {
+                hipLaunchKernelGGL(gemm_q4_q8_2row_pf8_kernel, dim3((INTERMEDIATE_SIZE + 7) / 8, (batch_size + 7) / 8), dim3(256), 0, streams[gpu],
+                                   L.ffn_gate, d_x_q8[gpu], d_fact[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(gemm_q4_q8_2row_pf8_kernel, dim3((INTERMEDIATE_SIZE + 7) / 8, (batch_size + 7) / 8), dim3(256), 0, streams[gpu],
+                                   L.ffn_up, d_x_q8[gpu], d_up_mlp[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(fused_swiglu_quantize_q8_kernel, dim3((INTERMEDIATE_SIZE / 64 + 3) / 4, batch_size), dim3(256), 0, streams[gpu],
+                                   d_fact[gpu], d_up_mlp[gpu], d_fact_q8[gpu], INTERMEDIATE_SIZE);
+                hipLaunchKernelGGL(gemm_q4_q8_2row_pf8_kernel, dim3((HIDDEN_SIZE + 7) / 8, (batch_size + 7) / 8), dim3(256), 0, streams[gpu],
+                                   L.ffn_down, d_fact_q8[gpu], d_branch[gpu], HIDDEN_SIZE, INTERMEDIATE_SIZE, batch_size);
             } else {
                 hipLaunchKernelGGL(fused_gate_up_swiglu_q4_q8_sdot4_kernel, dim3((INTERMEDIATE_SIZE + 3) / 4), dim3(256), 0, streams[gpu],
                                    L.ffn_gate, L.ffn_up, d_x_q8[gpu], d_fact[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
-            }
-            quantize(d_fact[gpu], d_fact_q8[gpu], INTERMEDIATE_SIZE, batch_size, streams[gpu]);
-            if (batch_size >= 32) {
-                gemm_prefill_rocblas(gpu, L.ffn_down, d_fact[gpu], d_branch[gpu], HIDDEN_SIZE, INTERMEDIATE_SIZE, batch_size);
-            } else if (batch_size >= 2 && batch_size <= 6) {
-                hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[gpu],
-                                   L.ffn_down, d_fact_q8[gpu], d_branch[gpu], HIDDEN_SIZE, INTERMEDIATE_SIZE, batch_size);
-            } else {
+                quantize(d_fact[gpu], d_fact_q8[gpu], INTERMEDIATE_SIZE, batch_size, streams[gpu]);
                 hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((HIDDEN_SIZE + 3) / 4), dim3(256), 0, streams[gpu],
                                    L.ffn_down, d_fact_q8[gpu], d_branch[gpu], HIDDEN_SIZE, INTERMEDIATE_SIZE, batch_size);
             }
@@ -536,12 +596,12 @@ public:
                                        hipMemcpyHostToDevice, streams[1]));
     }
 
-    // v2.2.0: захват двух одноплатных HIP Graph для верификации batch_size == 4
-    // (1 anchor + 3 draft при --max-draft 3). Внутри блока слоёв нет межкарточного
-    // PCIe-поллинга, поэтому графы чистые (только kernel/memcpy-ноды этого GPU).
+    // v2.4.0 (Этап 4): захват двух одноплатных HIP Graph для верификации batch_size 2..8
+    // (--max-draft 7 -> окно до 8 токенов). Внутри блока слоёв нет межкарточного
+    // PCIe-поллинга, поэтому графы чистые (только kernel-ноды этого GPU).
     // Позиция берётся из d_pos_pp[gpu] через ptr-ядра — граф переиспользуется
-    // на каждом шаге. Захватывается один раз (лениво) при первом шаге спекуляции.
-    void capture_spec4_graphs() {
+    // на каждом шаге. Кэш по batch_size; захват ленивый при первом шаге данного окна.
+    void capture_spec_graphs(int batch_size) {
         for (int gpu = 0; gpu < 2; ++gpu) {
             GLIM_HIP_CHECK(hipSetDevice(gpu));
             hipGraph_t graph = nullptr;
@@ -550,16 +610,16 @@ public:
             bool saved_cap = capture_hidden;
             use_ptr_kernels = true;
             capture_hidden = true;  // snapshot-ноды hidden taps {2,14} / {26,38,50}
-            run_layers(gpu, gpu == 0 ? 0 : split_layer, gpu == 0 ? split_layer : NUM_LAYERS - split_layer, 4, 0);
+            run_layers(gpu, gpu == 0 ? 0 : split_layer, gpu == 0 ? split_layer : NUM_LAYERS - split_layer, batch_size, 0);
             use_ptr_kernels = saved_ptr;
             capture_hidden = saved_cap;
             GLIM_HIP_CHECK(hipStreamEndCapture(streams[gpu], &graph));
             hipGraphExec_t exec = nullptr;
             GLIM_HIP_CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
             hipGraphDestroy(graph);
-            if (gpu == 0) g_pp0_spec4_exec = exec; else g_pp1_spec4_exec = exec;
+            if (gpu == 0) g_pp0_spec_exec[batch_size] = exec; else g_pp1_spec_exec[batch_size] = exec;
         }
-        printf("[pp_graph] Captured single-GPU spec4 HIP Graphs (batch=4, ptr kernels, pos<=2048)\n");
+        printf("[pp_graph] Captured single-GPU spec HIP Graphs (batch=%d, ptr kernels, pos<=2048)\n", batch_size);
     }
 
     // Merge per-GPU hidden snaps into host batch-major layout [batch, 5, HIDDEN]
@@ -581,6 +641,29 @@ public:
                     std::memcpy(h_hidden_snap.data() + off, tmp_snap.data() + off, HIDDEN_SIZE * sizeof(__half));
                 }
             }
+        }
+    }
+
+    // v2.4.0 (Этап 3): zero-CPU merge — слоты {26,38,50} (t=2,3,4) с GPU1 прямо в
+    // d_hidden_snap[0] (GPU0) одним strided D2D (peer access), БЕЗ хост-раунд-трипа.
+    // После вызова d_hidden_snap[0] содержит полные [batch, 5, HIDDEN] для драфтера.
+    // Fallback без peer access (B760 x16+x4): host-staging через merge_hidden_snaps + H2D.
+    void merge_hidden_snaps_dev0(int batch_size) {
+        GLIM_HIP_CHECK(hipSetDevice(1));
+        GLIM_HIP_CHECK(hipStreamSynchronize(streams[1]));  // GPU1 слоты {2,3,4} готовы
+        GLIM_HIP_CHECK(hipSetDevice(0));
+        GLIM_HIP_CHECK(hipStreamSynchronize(streams[0]));  // GPU0 слоты {0,1} готовы
+        if (peer_ok) {
+            const size_t pitch = static_cast<size_t>(NUM_TARGET_LAYERS) * HIDDEN_SIZE * sizeof(__half);
+            const size_t width = 3 * HIDDEN_SIZE * sizeof(__half);  // batch*3*HIDDEN всего
+            GLIM_HIP_CHECK(hipMemcpy2D(d_hidden_snap[0] + 2 * HIDDEN_SIZE, pitch,
+                                       d_hidden_snap[1] + 2 * HIDDEN_SIZE, pitch,
+                                       width, static_cast<size_t>(batch_size), hipMemcpyDeviceToDevice));
+        } else {
+            merge_hidden_snaps(batch_size);  // host merge в h_hidden_snap
+            GLIM_HIP_CHECK(hipMemcpy(d_hidden_snap[0], h_hidden_snap.data(),
+                                     static_cast<size_t>(batch_size) * NUM_TARGET_LAYERS * HIDDEN_SIZE * sizeof(__half),
+                                     hipMemcpyHostToDevice));
         }
     }
 
@@ -612,17 +695,13 @@ public:
 
     int forward_token(int token_id) {
         int pos = kv[0].cur_seq_len;
-        std::vector<__half> emb;
-        get_raw_token_embd(token_id, emb);
-        norm_embd(emb);
-        GLIM_HIP_CHECK(hipSetDevice(0));
-        GLIM_HIP_CHECK(hipMemcpyAsync(d_x[0], emb.data(), HIDDEN_SIZE * sizeof(__half),
-                                       hipMemcpyHostToDevice, streams[0]));
+        // v2.4.0 (Этап 2): GPU-native embedding одного токена (без D2H+CPU-norm+H2D).
+        embed_tokens_gpu0(&token_id, 1);
         run_layers(0, 0, split_layer, 1, pos);
         handoff(1);
         run_layers(1, split_layer, NUM_LAYERS - split_layer, 1, pos);
         run_head(1);
-        if (capture_hidden) merge_hidden_snaps(1);
+        if (capture_hidden) merge_hidden_snaps_dev0(1);  // v2.4.0 (Этап 3): merge в VRAM GPU0
         GLIM_HIP_CHECK(hipSetDevice(1));
         GLIM_HIP_CHECK(hipStreamSynchronize(streams[1]));
         GLIM_HIP_CHECK(hipMemcpy(h_logits_all.data(), d_logits[1], VOCAB_SIZE * sizeof(__half),
@@ -738,21 +817,16 @@ public:
         batch_toks[0] = cur_tok;
         for (int i = 0; i < num_draft; ++i) batch_toks[i + 1] = draft_tokens[i];
 
-        GLIM_HIP_CHECK(hipSetDevice(0));
-        for (int b = 0; b < batch_size; ++b) {
-            std::vector<__half> emb;
-            get_raw_token_embd(batch_toks[b], emb);
-            norm_embd(emb);
-            GLIM_HIP_CHECK(hipMemcpyAsync(d_x[0] + static_cast<size_t>(b) * HIDDEN_SIZE, emb.data(),
-                                           HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice, streams[0]));
-        }
+        // v2.4.0 (Этап 2): GPU-native embedding всего окна верификации одним ядром
+        // (вместо batch_size итераций get_raw_token_embd D2H + CPU-norm + H2D).
+        embed_tokens_gpu0(batch_toks.data(), batch_size);
         bool saved_capture = capture_hidden;
         capture_hidden = true;
-        // v2.2.0: одноплатные HIP Graph (batch=4, pos <= 2048) — внутри блока слоёв
-        // нет межкарточного PCIe-поллинга, графы исполняются без событий; между
-        // графами — единственная копия активаций GPU0 -> GPU1 (handoff).
-        if (batch_size == 4 && verify_pos <= 2048) {
-            // v2.3.0: позиция копируется в d_pos_pp[0..1] ДО capture_spec4_graphs() —
+        // v2.4.0 (Этап 4): одноплатные HIP Graph для batch 2..8 (--max-draft 7),
+        // pos <= 2048. Кэш по batch_size; позиция через d_pos_pp (ptr-ядра);
+        // между графами — единственная копия активаций GPU0 -> GPU1 (handoff).
+        if (batch_size >= 2 && batch_size <= 8 && verify_pos <= 2048) {
+            // v2.3.0: позиция копируется в d_pos_pp[0..1] ДО capture_spec_graphs() —
             // ptr-ядра читают позицию из device-буфера при исполнении, а hipMemset
             // в init() гарантирует детерминированное состояние до первого шага.
             int h_pos = verify_pos;
@@ -762,20 +836,20 @@ public:
             GLIM_HIP_CHECK(hipMemcpyAsync(d_pos_pp[1], &h_pos, sizeof(int), hipMemcpyHostToDevice, streams[1]));
             GLIM_HIP_CHECK(hipStreamSynchronize(streams[0]));
             GLIM_HIP_CHECK(hipStreamSynchronize(streams[1]));
-            if (g_pp0_spec4_exec == nullptr || g_pp1_spec4_exec == nullptr) {
-                capture_spec4_graphs();
+            if (g_pp0_spec_exec[batch_size] == nullptr || g_pp1_spec_exec[batch_size] == nullptr) {
+                capture_spec_graphs(batch_size);
             }
             GLIM_HIP_CHECK(hipSetDevice(0));
-            GLIM_HIP_CHECK(hipGraphLaunch(g_pp0_spec4_exec, streams[0]));
+            GLIM_HIP_CHECK(hipGraphLaunch(g_pp0_spec_exec[batch_size], streams[0]));
             handoff(batch_size);
             GLIM_HIP_CHECK(hipSetDevice(1));
-            GLIM_HIP_CHECK(hipGraphLaunch(g_pp1_spec4_exec, streams[1]));
+            GLIM_HIP_CHECK(hipGraphLaunch(g_pp1_spec_exec[batch_size], streams[1]));
         } else {
             run_layers(0, 0, split_layer, batch_size, verify_pos);
             handoff(batch_size);
             run_layers(1, split_layer, NUM_LAYERS - split_layer, batch_size, verify_pos);
         }
-        merge_hidden_snaps(batch_size);
+        merge_hidden_snaps_dev0(batch_size);  // v2.4.0 (Этап 3): merge в VRAM GPU0 (zero-CPU DFlash)
         capture_hidden = saved_capture;
 
         GLIM_HIP_CHECK(hipSetDevice(1));

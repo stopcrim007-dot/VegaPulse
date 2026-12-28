@@ -143,12 +143,15 @@ int main(int argc, char** argv) {
         if (use_spec) {
             drafter.init(0);
             drafter.load(weights_dir + "/dflash_gpu0.glim");
-            drafter.target_feats_on_dev = false;
-            pp_engine.get_raw_token_embd(glimmer::DFLASH_MASK_TOKEN, mask_embd);
+            // v2.4.0 (Этап 3): Zero-CPU DFlash — скрытые фичи и anchor читаются
+            // прямо из VRAM GPU0 (d_hidden_snap[0], token_embd), без хостового
+            // enc_out round-trip (2 синхронизации на каждый принятый токен).
+            drafter.target_feats_on_dev = true;
+            drafter.anchor_on_dev = true;
+            pp_engine.get_raw_token_embd(glimmer::DFLASH_MASK_TOKEN, mask_embd);  // mask: host (H2D внутри draft_block)
         }
 
         int next_tok = static_cast<int>(vocab.bos_id);
-        __half enc_out[glimmer::HIDDEN_SIZE];
         auto t_pf0 = std::chrono::high_resolution_clock::now();
         constexpr size_t PP_PF_CHUNK = 256;
         for (size_t i = 0; i < prompt_ids.size(); i += PP_PF_CHUNK) {
@@ -157,13 +160,19 @@ int main(int argc, char** argv) {
             pp_engine.capture_hidden = use_spec;
             next_tok = pp_engine.forward_prefill_batch(prompt_ids.data() + i, static_cast<int>(cnt), is_last);
             if (use_spec) {
-                for (size_t b = 0; b < cnt; ++b) {
-                    const __half* snap_b = pp_engine.h_hidden_snap.data() + b * 5 * glimmer::HIDDEN_SIZE;
-                    drafter.encode(snap_b, enc_out);
-                    drafter.inject(enc_out, static_cast<int>(i + b));
+                // v2.4.0 (Этап 3): батчевый encode+inject прямо из VRAM GPU0
+                // (чанки по 16, как в пути TP=2 — без хостового enc_out round-trip).
+                for (size_t off = 0; off < cnt; off += 16) {
+                    size_t sub = std::min<size_t>(16, cnt - off);
+                    drafter.encode_inject_batch_dev(pp_engine.d_hidden_snap[0] + off * 5 * glimmer::HIDDEN_SIZE,
+                                                    static_cast<int>(i + off), static_cast<int>(sub));
                 }
                 if (is_last && cnt > 1) {
-                    std::memcpy(pp_engine.h_hidden_snap.data(), pp_engine.h_hidden_snap.data() + (cnt - 1) * 5 * glimmer::HIDDEN_SIZE, 5 * glimmer::HIDDEN_SIZE * sizeof(__half));
+                    // Последний снап в начало буфера (D2D — драфтер читает слот 0)
+                    GLIM_HIP_CHECK(hipSetDevice(0));
+                    GLIM_HIP_CHECK(hipMemcpy(pp_engine.d_hidden_snap[0],
+                                             pp_engine.d_hidden_snap[0] + (cnt - 1) * 5 * glimmer::HIDDEN_SIZE,
+                                             5 * glimmer::HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice));
                 }
             }
         }
@@ -190,7 +199,6 @@ int main(int argc, char** argv) {
             auto lm_cb = [&pp_engine](const __half* h_blk, int cnt, std::vector<std::vector<int>>& ids, std::vector<std::vector<float>>& vals) {
                 pp_engine.compute_batch_topk16_from_hidden(h_blk, cnt, ids, vals);
             };
-            std::vector<__half> anchor_embd;
             std::vector<int> accepted;
             int cur_tok = next_tok;
             // Адаптивная спекуляция: EMA числа принятых токенов на шаг. При низкой
@@ -210,9 +218,8 @@ int main(int argc, char** argv) {
                     pp_engine.capture_hidden = true;
                     int next_t = pp_engine.forward_token(cur_tok);
                     pp_engine.capture_hidden = false;
-                    // Синхронизируем KV драфтера (host-путь, как в prefill/spec-цикле)
-                    drafter.encode(pp_engine.h_hidden_snap.data(), enc_out);
-                    drafter.inject(enc_out, tok_pos);
+                    // v2.4.0 (Этап 3): Zero-CPU инжект из VRAM GPU0 (encode_inject_dev)
+                    drafter.encode_inject_dev(pp_engine.d_hidden_snap[0], tok_pos);
                     auto t1 = std::chrono::high_resolution_clock::now();
                     decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
                     fallback_rem--;
@@ -224,10 +231,12 @@ int main(int argc, char** argv) {
 
                 auto t0 = std::chrono::high_resolution_clock::now();
                 int inject_pos = pp_engine.kv[0].cur_seq_len;
-                pp_engine.get_raw_token_embd(cur_tok, anchor_embd);
+                // v2.4.0 (Этап 3): anchor — device-указатель на token_embd GPU0
+                // (anchor_on_dev), без get_raw_token_embd D2H на каждом шаге.
+                const __half* anchor_dev = pp_engine.get_raw_token_embd_dev0_ptr(cur_tok);
                 // Full DFlash-2 window: block_size = 16 (1 anchor + up to 15 draft)
                 // v2.0.0: фиксированный p_min = 0.05f для полной глубины спекуляции на длинном контексте
-                auto draft = drafter.draft_block(pp_engine.h_hidden_snap.data(), anchor_embd.data(),
+                auto draft = drafter.draft_block(pp_engine.d_hidden_snap[0], anchor_dev,
                                                  mask_embd.data(), inject_pos, cur_tok, lm_cb,
                                                  0.05f, max_draft);
                 int n_acc = pp_engine.forward_speculative(cur_tok, draft, accepted);
@@ -236,16 +245,18 @@ int main(int argc, char** argv) {
                 acc_ema = 0.85f * acc_ema + 0.15f * static_cast<float>(n_acc);
                 if (acc_ema < 1.25f) fallback_rem = 16;
 
-                for (int a = 0; a < n_acc - 1; ++a) {
-                    const __half* snap_a = pp_engine.h_hidden_snap.data()
-                        + static_cast<size_t>(a + 1) * 5 * glimmer::HIDDEN_SIZE;
-                    drafter.encode(snap_a, enc_out);
-                    drafter.inject(enc_out, inject_pos + 1 + a);
+                // v2.4.0 (Этап 3): батчевый encode+inject всех принятых draft-токенов
+                // на GPU (encode_inject_batch_dev — без per-token CPU-синхронизаций).
+                if (n_acc > 1) {
+                    drafter.encode_inject_batch_dev(pp_engine.d_hidden_snap[0] + 5 * glimmer::HIDDEN_SIZE,
+                                                    inject_pos + 1, n_acc - 1);
                 }
                 if (n_acc > 1) {
-                    const __half* last_snap = pp_engine.h_hidden_snap.data()
-                        + static_cast<size_t>(n_acc - 1) * 5 * glimmer::HIDDEN_SIZE;
-                    std::memcpy(pp_engine.h_hidden_snap.data(), last_snap, 5 * glimmer::HIDDEN_SIZE * sizeof(__half));
+                    // Последний снап в начало буфера (D2D — драфтер читает слот 0)
+                    const __half* last_snap = pp_engine.d_hidden_snap[0] + static_cast<size_t>(n_acc - 1) * 5 * glimmer::HIDDEN_SIZE;
+                    GLIM_HIP_CHECK(hipSetDevice(0));
+                    GLIM_HIP_CHECK(hipMemcpy(pp_engine.d_hidden_snap[0], last_snap,
+                                             5 * glimmer::HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice));
                 }
                 auto t1 = std::chrono::high_resolution_clock::now();
                 decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();

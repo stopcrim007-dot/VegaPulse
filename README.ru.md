@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v2.3.0](https://img.shields.io/badge/Release-v2.3.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.3.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v2.4.0](https://img.shields.io/badge/Release-v2.4.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.4.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -28,6 +28,16 @@
 * **36-байтное выравнивание `BlockQ4W64` в VRAM** при загрузке `.glim`: дисковый формат остаётся 34 байта (`BlockQ4W64Disk`), но веса распаковываются в 36-байтный `BlockQ4W64` с `uint16_t pad` для одиночных 32-битных `global_load_dword` вместо парных 16-битных `global_load_ushort` — лучший коалесинг HBM2 на `gfx906`.
 * **Сквозное слияние нормализаций и квантования (`fused_post_res_pre_norm_q8_kernel`):** объединение `post_attn_norm + ffn_norm + Q8` внутри слоя и `post_ffw_norm(i) + attn_norm(i+1) + Q8` между слоями `0..50` — экономия **154 запусков ядер** и **154 проходов по HBM2** на каждый спекулятивный шаг.
 * **Ускорение драфтера `DFlash-2` на `GPU0`:** офлайн-квантование матриц свёртки (`attn_conv_proj`, `ffn_conv_proj`) и `selector_hidden` в `Q8_W64` (`sdot4`), плюс одноплатный `HIP Graph` для 5 слоёв драфтера (кэш `g_draft_exec[17]`, `d_pos_info` на GPU0).
+
+---
+
+### 🆕 v2.4.0 — GPU-native `PP=2` Prefill, Zero-CPU DFlash-2 в `PP=2`, окно верификации batch=8 (`--max-draft 7`), фикс `gguf2glim`
+
+* **GPU-native `PP=2` Prefill (`src/pp_engine.hpp`):** lookup + RMSNorm эмбеддингов выполняются целиком на GPU0 одним `embed_lookup_rmsnorm_kernel` (`dim3(count)`×`dim3(256)` поверх device-буфера токенов `d_toks_pp`) — убраны 256 синхронных D2H `get_raw_token_embd` (по 13 КБ) + CPU `norm_embd` + H2D на каждый чанк префилла; hidden-снапшоты снимаются одним kernel-нод `copy_batch_rows_kernel` вместо до 1280 отдельных `hipMemcpyAsync` (D2D memcpy невалиден внутри `hipStreamBeginCapture` на ROCm 6.0). Цель — **230–260 tok/s** `PP=2` Prefill.
+* **Zero-CPU `DFlash-2` в `PP=2` (`src/main.cpp`, `src/pp_engine.hpp`):** `merge_hidden_snaps_dev0` копирует hidden-слоты {26,38,50} с GPU1 прямо в `d_hidden_snap[0]` на GPU0 одним strided `hipMemcpy2D` через включённый peer access (fallback host-staging на B760 без P2P); ветка `--pp --spec` включает `target_feats_on_dev`/`anchor_on_dev` — `encode_inject_batch_dev` чанками по 16 прямо из VRAM на префилле, `encode_inject_dev` для bs=1 fallback, anchor — device-указатель в `token_embd` (без D2H на каждом шаге).
+* **Окно верификации batch=8 (`--max-draft 7`):** сквозной `INT8` `fused_int8` расширен до batch 2..8; `2row_pf8`-диспетчеризация для batch 5..8 (QKV `fused_qkvg_2row_pf8_kernel`, attn_out/FFN `gemm_q4_q8_2row_pf8_kernel`, `fused_swiglu_quantize_q8_kernel`); кэш одноплатных position-independent HIP Graph `g_pp0_spec_exec[9]`/`g_pp1_spec_exec[9]` по batch_size (`pos <= 2048`) — по одному `hipGraphLaunch` на GPU за шаг верификации.
+* **Фикс `gguf2glim` (`tools/gguf2glim.cpp`):** `conv_base`/`norm` драфтера и все 1D/3D тензоры теперь пишутся как F32 (раньше `conv_base` ошибочно квантовался в Q4_W64 с `cols=2`, давая 0-байтные блоки); полная 256-элементная деквантовка `Q6_K` (каноничная раскладка llama.cpp, побитовая сверка с `gguf/quants.py` на 200 случайных блоках).
+* **Путь `TP=2` (`src/engine.hpp`) не изменялся:** пиковый decode **55.72–56.58 tok/s**, `before_correction`, 104-блочный Coherent 64B SoA PCIe AllReduce.
 
 ---
 

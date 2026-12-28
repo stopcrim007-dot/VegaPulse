@@ -323,6 +323,11 @@ static void dequantize_row(const uint8_t* src, float* dst, size_t n, uint32_t gg
         }
         case GGML_TYPE_Q6_K: {
             // 256 elements per superblock: 210 bytes (uint8 ql[128], uint8 qh[64], int8 scales[16], fp16 d)
+            // v2.4.0: полный 256-элементный проход (был баг: цикл i<32 покрывал только 64 элемента).
+            // Каноничная раскладка llama.cpp (сверено побитово с gguf/quants.py Q6_K на 200 блоках):
+            //   ql[b] (b=0..127): lo-nibble -> out[(b/64)*128 + (b%64)], hi-nibble -> +64
+            //   qh[b] (b=0..63):  2-битный чанк sh -> out[(b/32)*128 + sh*32 + (b%32)], sh=0..3
+            //   q6 = low4 | (high2 << 4) - 32;  out[e] = d * scales[e/16] * q6  (16 scale по 16 элементов)
             size_t num_blocks = n / 256;
             for (size_t b = 0; b < num_blocks; ++b) {
                 const uint8_t* block = src + b * 210;
@@ -333,15 +338,18 @@ static void dequantize_row(const uint8_t* src, float* dst, size_t n, uint32_t gg
                 std::memcpy(&d_fp16, block + 208, 2);
                 float d = fp16_bits_to_float(d_fp16);
 
-                for (int i = 0; i < 32; ++i) {
-                    int scale_idx = i / 4;
-                    float s = d * scales[scale_idx];
-                    int q0 = ql[i] & 0x0F;
-                    int q1 = ql[i] >> 4;
-                    q0 += ((qh[i >> 2] >> ((i & 3) * 2)) & 0x03) * 16;
-                    q1 += ((qh[(i + 32) >> 2] >> (((i + 32) & 3) * 2)) & 0x03) * 16;
-                    dst[b * 256 + i] = s * (q0 - 32);
-                    dst[b * 256 + i + 32] = s * (q1 - 32);
+                int q6[256];
+                for (int e = 0; e < 256; ++e) {
+                    // low4 из ql: e = (e/128)*128 + nibble*64 + (e%64)
+                    int b_ql = (e >> 7) * 64 + (e & 63);
+                    int low4 = (ql[b_ql] >> (((e >> 6) & 1) * 4)) & 0x0F;
+                    // high2 из qh: e = (e/128)*128 + sh*32 + (e%32)
+                    int b_qh = (e >> 7) * 32 + (e & 31);
+                    int high2 = (qh[b_qh] >> (((e >> 5) & 3) * 2)) & 0x03;
+                    q6[e] = (low4 | (high2 << 4)) - 32;
+                }
+                for (int e = 0; e < 256; ++e) {
+                    dst[b * 256 + e] = d * static_cast<float>(scales[e / 16]) * static_cast<float>(q6[e]);
                 }
             }
             break;
@@ -1037,22 +1045,32 @@ int main(int argc, char** argv) {
             GlimTensor gt;
             gt.name = tensor_info.name;
             
-            // Determine dtype based on tensor name
-            if (tensor_info.name.find("norm") != std::string::npos) {
-                gt.dtype = 0;  // F32 for norms
+            // Determine dtype based on tensor name and shape
+            // v2.4.0: conv_base must be F32 (was incorrectly Q4_W64 with cols=2 -> 0-byte blocks)
+            if (tensor_info.name.find("norm") != std::string::npos ||
+                tensor_info.name.find("conv_base") != std::string::npos) {
+                gt.dtype = 0;  // F32 for norms and conv_base
             } else if (tensor_info.name.find("mask_embd") != std::string::npos) {
                 gt.dtype = 1;  // F16 for mask_embd
             } else if (tensor_info.name.find("conv_proj") != std::string::npos || 
                        tensor_info.name.find("selector_hidden") != std::string::npos) {
                 gt.dtype = 1;  // F16 for conv_proj and selector_hidden
+            } else if (tensor_info.n_dims != 2) {
+                gt.dtype = 0;  // F32 for all 1D and 3D tensors (mirrors convert_dflash_to_glim.py)
             } else {
-                gt.dtype = 2;  // Q4_W64 for other matrices
+                gt.dtype = 2;  // Q4_W64 for 2D matrices
             }
             
             if (gt.dtype == 0) {
-                // F32
-                gt.rows = 1;
-                gt.cols = num_elements;
+                // F32 — полный дамп float_data; метаданные формы как в convert_dflash_to_glim.py:
+                // 3D -> (shape[0], shape[1]*shape[2]), иначе (1, num_elements)
+                if (tensor_info.n_dims == 3) {
+                    gt.rows = tensor_info.shape[0];
+                    gt.cols = tensor_info.shape[1] * tensor_info.shape[2];
+                } else {
+                    gt.rows = 1;
+                    gt.cols = num_elements;
+                }
                 gt.data.resize(num_elements * 4);
                 std::memcpy(gt.data.data(), float_data.data(), num_elements * 4);
             } else if (gt.dtype == 1) {
