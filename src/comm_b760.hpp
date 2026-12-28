@@ -87,13 +87,15 @@ static_assert(sizeof(CommBlockQ8) == 68, "CommBlockQ8 must be 68 bytes");
 // Квантование FP16 -> INT8 и запись в Host-Mapped RAM (4 волны по 64 потока на блок, 0 байт LDS)
 // v1.7.0: lock-free синхронизация — последний блок делает __threadfence_system() + atomicExch(flag, gen)
 // v1.7.1: FIXED — убран ранний return, все блоки гарантированно доходят до atomicAdd(d_done_blocks)
+// v1.7.2: target_gen вычисляется из d_step_gen + barrier_idx (для HIP Graph readiness)
 __global__ void comm_push_q8_to_host_kernel(
     const __half* __restrict__ local_in,
     CommBlockQ8* __restrict__ my_host,
     int num_blocks,
     uint32_t* __restrict__ my_flag_base,  // v1.7.0: host-mapped sync-флаги (104 слота, 64B stride)
     uint32_t* __restrict__ d_done_blocks,  // v1.7.0: device-счётчик завершённых блоков
-    uint32_t gen                           // v1.7.1: генератор шагов (передаётся по значению)
+    const uint32_t* __restrict__ d_step_gen,  // v1.7.2: device-генератор шагов (для HIP Graph)
+    int barrier_idx                         // v1.7.2: индекс барьера (0..103)
 ) {
     int tid = threadIdx.x;
     int wave_id = tid >> 6;  // 0..3 (4 волны по 64 потока)
@@ -149,10 +151,10 @@ __global__ void comm_push_q8_to_host_kernel(
             *d_done_blocks = 0;  // Сбрасываем счётчик для следующего шага
             __threadfence_system();  // Гарантируем порядок: сброс -> сигнал
             
-            // v1.7.1: FIXED — используем gen по значению вместо чтения из d_step_gen
-            // Сигналим peer: записываем gen в sync-флаг (slot blk, stride 64B)
-            uint32_t* my_flag = my_flag_base + (blk * 16);  // stride = 16 uint32_t = 64 байта
-            atomicExch(my_flag, gen);
+            // v1.7.2: вычисляем target_gen из d_step_gen + barrier_idx + 1
+            uint32_t target_gen = (*d_step_gen) + barrier_idx + 1;
+            // Сигналим peer: записываем target_gen в sync-флаг
+            atomicExch(my_flag_base, target_gen);
         }
     }
 }
@@ -160,13 +162,15 @@ __global__ void comm_push_q8_to_host_kernel(
 // Чтение INT8 из Host-Mapped RAM, деквантование и редукция (та же сетка, что и push)
 // v1.7.0: lock-free синхронизация — spin-wait на peer flag перед чтением
 // v1.7.1: FIXED — убран ранний return, gen передаётся по значению
+// v1.7.2: target_gen вычисляется из d_step_gen + barrier_idx (для HIP Graph readiness)
 __global__ void comm_pull_q8_and_reduce_kernel(
     const __half* __restrict__ local_in,
     const CommBlockQ8* __restrict__ peer_host,
     __half* __restrict__ local_out,
     int num_blocks,
     const uint32_t* __restrict__ peer_flag_base,  // v1.7.0: host-mapped sync-флаги peer GPU
-    uint32_t gen                                   // v1.7.1: генератор шагов (передаётся по значению)
+    const uint32_t* __restrict__ d_step_gen,      // v1.7.2: device-генератор шагов (для HIP Graph)
+    int barrier_idx                               // v1.7.2: индекс барьера (0..103)
 ) {
     int tid = threadIdx.x;
     int wave_id = tid >> 6;
@@ -175,13 +179,15 @@ __global__ void comm_pull_q8_and_reduce_kernel(
     
     // v1.7.1: FIXED — guard вместо раннего return
     if (blk < num_blocks) {
-        // v1.7.0: spin-wait на peer flag (tid == 0 спинит, остальные ждут __syncthreads)
+        // v1.7.2: spin-wait на peer flag (tid == 0 спинит, остальные ждут __syncthreads)
+        // FIXED: используем peer_flag_base напрямую (без + blk*16) и volatile чтение вместо atomicAdd
         if (tid == 0) {
-            const uint32_t* peer_flag = peer_flag_base + (blk * 16);  // stride = 16 uint32_t = 64 байта
+            // v1.7.2: вычисляем target_gen из d_step_gen + barrier_idx + 1
+            uint32_t target_gen = (*d_step_gen) + barrier_idx + 1;
+            const volatile uint32_t* vflag = reinterpret_cast<const volatile uint32_t*>(peer_flag_base);
             
-            // v1.7.1: FIXED — используем gen по значению вместо чтения из d_step_gen
-            // Spin-wait: ждём пока peer не запишет gen в свой sync-флаг
-            while (atomicAdd(const_cast<uint32_t*>(peer_flag), 0) != gen) {
+            // Spin-wait: ждём пока peer не запишет target_gen в свой sync-флаг
+            while (*vflag != target_gen) {
                 __builtin_amdgcn_s_sleep(1);  // Пауза 1 цикл, чтобы не перегружать шину
             }
         }
@@ -251,117 +257,12 @@ __global__ void fused_pcie_allreduce_post_norm_kernel(
 // v1.6.0: Fused PCIe AllReduce (Q8 pull) + 2-Stage RMSNorm + Q8 Quantize
 // Убирает 103 запуска ядер и 103 прохода чтения/записи d_attn_sum_batch / d_ffn_sum_batch
 // за каждый спекулятивный шаг TP=2 (при batch_size = 2..4), снизив время шага на ~4–6 мс.
-// Grid: dim3(batch_size), Block: dim3(256) — 4 волны по 64 потока
-// math: s = local + peer (Q8 dequant), RMSNorm1(s) -> inv_rms1, r = res + s*inv_rms1*post_w,
-//        RMSNorm2(r) -> inv_rms2, quantize(r*inv_rms2*pre_w) -> BlockQ8W64
-// ============================================================================
-__global__ void fused_pcie_allreduce_q8_post_norm_q8_kernel(
-    const __half* __restrict__ local_in,
-    const CommBlockQ8* __restrict__ peer_host,
-    const float* __restrict__ post_w,
-    __half* __restrict__ res,
-    const float* __restrict__ pre_w,
-    BlockQ8W64* __restrict__ out_q8,
-    int cols, float eps
-) {
-    int b = blockIdx.x;
-    int tid = threadIdx.x;
-    int wave_id = tid >> 6;
-    int lane = tid & 63;
-    size_t off = static_cast<size_t>(b) * cols;
-    const __half* li = local_in + off;
-    __half* rs = res + off;
-    BlockQ8W64* ob = out_q8 + static_cast<size_t>(b) * (cols >> 6);
-
-    __shared__ float s_red[4];
-
-    // Проход 1: деквант peer из CommBlockQ8, s = local + peer, RMSNorm1 по s
-    float sq1 = 0.0f;
-    for (int i = tid; i < cols; i += 256) {
-        int blk = i >> 6;
-        int lane_blk = i & 63;
-        // Читаем масштаб блока из peer_host
-        float d = 0.0f;
-        if (lane_blk == 0) {
-            d = __half2float(__ushort_as_half(peer_host[blk].d_fp16));
-        }
-        d = __shfl(d, 0, 64);
-        // Читаем int8 байт из peer_host и деквантуем
-        int8_t q_byte = reinterpret_cast<const int8_t*>(peer_host[blk].qs)[lane_blk];
-        float peer_val = static_cast<float>(q_byte) * d;
-        float local_val = __half2float(li[i]);
-        float s = local_val + peer_val;
-        sq1 += s * s;
-    }
-    for (int o = 32; o > 0; o >>= 1) sq1 += __shfl_down(sq1, o, 64);
-    if (lane == 0) s_red[wave_id] = sq1;
-    __syncthreads();
-    if (tid == 0) s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / cols + eps);
-    __syncthreads();
-    float inv_rms1 = s_red[0];
-
-    // Проход 2: r = res + s*inv_rms1*post_w, RMSNorm2 по r
-    float sq2 = 0.0f;
-    for (int i = tid; i < cols; i += 256) {
-        int blk = i >> 6;
-        int lane_blk = i & 63;
-        float d = 0.0f;
-        if (lane_blk == 0) {
-            d = __half2float(__ushort_as_half(peer_host[blk].d_fp16));
-        }
-        d = __shfl(d, 0, 64);
-        int8_t q_byte = reinterpret_cast<const int8_t*>(peer_host[blk].qs)[lane_blk];
-        float peer_val = static_cast<float>(q_byte) * d;
-        float local_val = __half2float(li[i]);
-        float s = local_val + peer_val;
-        float r = __half2float(rs[i]) + s * inv_rms1 * post_w[i];
-        rs[i] = __float2half(r);
-        sq2 += r * r;
-    }
-    for (int o = 32; o > 0; o >>= 1) sq2 += __shfl_down(sq2, o, 64);
-    if (lane == 0) s_red[wave_id] = sq2;
-    __syncthreads();
-    if (tid == 0) s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / cols + eps);
-    __syncthreads();
-    float inv_rms2 = s_red[0];
-
-    // Проход 3: квантование r*inv_rms2*pre_w в BlockQ8W64 (4 волны, blk += 4)
-    int num_blocks = cols >> 6;
-    for (int blk = wave_id; blk < num_blocks; blk += 4) {
-        int c = blk * 64 + lane;
-        float r_val = __half2float(rs[c]);
-        float val = r_val * inv_rms2 * pre_w[c];
-
-        // amax через __shfl_xor (как в quantize_f16_to_q8_w64_kernel)
-        float amax = fabsf(val);
-        for (int o = 32; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 64));
-
-        float d = amax / 127.0f;
-        float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-        int q = __float2int_rn(val * inv_d);
-        q = max(-127, min(127, q));
-        uint32_t uq = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
-
-        // Пакуем 4 соседних int8 в int32_t (как в quantize_f16_to_q8_w64_kernel)
-        uint32_t q0 = __shfl(uq, (lane & ~3) + 0, 64);
-        uint32_t q1 = __shfl(uq, (lane & ~3) + 1, 64);
-        uint32_t q2 = __shfl(uq, (lane & ~3) + 2, 64);
-        uint32_t q3 = __shfl(uq, (lane & ~3) + 3, 64);
-
-        BlockQ8W64* dst = ob + blk;
-        if (lane == 0) {
-            dst->d_fp16 = __half_as_ushort(__float2half(d));
-            dst->pad = 0;
-        }
-        if ((lane & 3) == 0) {
-            int g = lane >> 2;  // 0..15
-            dst->qs[((g & 7) << 1) | (g >> 3)] = static_cast<int32_t>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
-        }
-    }
-}
 
 class CommBackend {
 public:
+    // v1.7.2: default constructor (нужен для GlimmerEngine)
+    CommBackend() = default;
+    
     int num_gpus = 1;
     int can_peer = 0;
     size_t max_bytes = 0;
@@ -372,6 +273,7 @@ public:
     // v1.7.0: Lock-free atomic PCIe AllReduce
     uint32_t* h_sync_flags[2] = {nullptr, nullptr};  // Host-Mapped sync-флаги (104 слота, 64B stride)
     uint32_t* d_done_blocks[2] = {nullptr, nullptr};  // Device-счётчик завершённых блоков
+    uint32_t* d_step_gen[2] = {nullptr, nullptr};     // v1.7.2: Device-генератор шагов (для HIP Graph)
     uint32_t host_gen = 0;  // v1.7.1: хостовый счётчик поколений (инкремент на каждый барьер)
 
     void init(int n_gpus, int max_elems) {
@@ -411,13 +313,28 @@ public:
                 GLIM_HIP_CHECK(hipMalloc(&d_done_blocks[d], sizeof(uint32_t)));
                 GLIM_HIP_CHECK(hipMemset(d_done_blocks[d], 0, sizeof(uint32_t)));
                 
-                // v1.7.1: d_step_gen больше не нужен — gen передаётся по значению
+                // v1.7.2: Device-генератор шагов (для HIP Graph readiness)
+                GLIM_HIP_CHECK(hipMalloc(&d_step_gen[d], sizeof(uint32_t)));
+                GLIM_HIP_CHECK(hipMemset(d_step_gen[d], 0, sizeof(uint32_t)));
             }
         }
     }
 
+    // v1.7.2: begin_step — увеличивает host_gen на 104 (один шаг = 104 барьера) и копирует step_base в d_step_gen
+    // Вызывать один раз в начале forward_token / forward_prefill_chunk / forward_speculative
+    void begin_step(hipStream_t streams[2]) {
+        if (num_gpus < 2 || can_peer) return;  // Только для lock-free PCIe AllReduce
+        uint32_t step_base = host_gen;
+        host_gen += 104;  // 104 барьера на шаг (HIDDEN_SIZE / 64)
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipSetDevice(d));
+            GLIM_HIP_CHECK(hipMemcpyAsync(d_step_gen[d], &step_base, sizeof(uint32_t), hipMemcpyHostToDevice, streams[d]));
+        }
+    }
+
     // Синхронизирует и суммирует d_in[0] и d_in[1] -> результат в d_out[0] и d_out[1]
-    void allreduce_fp16(__half* d_in[2], __half* d_out[2], int num_elems, hipStream_t streams[2]) {
+    // v1.7.2: barrier_idx (0..103) для выбора слота флага; target_gen вычисляется из d_step_gen в ядрах
+    void allreduce_fp16(__half* d_in[2], __half* d_out[2], int num_elems, hipStream_t streams[2], int barrier_idx = 0) {
         if (num_gpus < 2) {
             if (d_in[0] != d_out[0]) {
                 GLIM_HIP_CHECK(hipMemcpyAsync(d_out[0], d_in[0], num_elems * sizeof(__half), hipMemcpyDeviceToDevice, streams[0]));
@@ -447,27 +364,26 @@ public:
                 int num_blocks = num_elems >> 6;
                 int grid_q8 = (num_blocks + 3) / 4;  // 4 блока на grid (4 волны по 64 потока)
 
-                // v1.7.1: инкрементируем хостовый счётчик поколений (один на каждый барьер)
-                uint32_t gen = ++host_gen;
-                int barrier_slot = (gen - 1) % 104;  // 104 слота флага (HIDDEN_SIZE / 64)
+                // v1.7.2: barrier_idx (0..103) для выбора слота флага; target_gen вычисляется в ядрах из d_step_gen
+                int barrier_slot = barrier_idx;  // 0..103
 
                 // 1. Обе карты квантуют свои шарды в INT8 и сбрасывают в Host-Mapped RAM
-                // v1.7.1: FIXED — gen передаётся по значению, barrier_slot для выбора слота флага
+                // v1.7.2: передаём d_step_gen[d] и barrier_idx; ядра вычисляют target_gen = (*d_step_gen) + barrier_idx + 1
                 for (int d = 0; d < 2; ++d) {
                     GLIM_HIP_CHECK(hipSetDevice(d));
                     hipLaunchKernelGGL(
                         comm_push_q8_to_host_kernel, dim3(grid_q8), dim3(256), 0, streams[d],
                         d_in[d], reinterpret_cast<CommBlockQ8*>(h_buf[d]), num_blocks,
-                        h_sync_flags[d] + barrier_slot * 16, d_done_blocks[d], gen
+                        h_sync_flags[d] + barrier_slot * 16, d_done_blocks[d], d_step_gen[d], barrier_idx
                     );
                 }
-                // 2. v1.7.1: lock-free — pull-ядро спинит на peer flag (gen по значению)
+                // 2. v1.7.2: lock-free — pull-ядро спинит на peer flag (target_gen из d_step_gen)
                 for (int d = 0; d < 2; ++d) {
                     GLIM_HIP_CHECK(hipSetDevice(d));
                     hipLaunchKernelGGL(
                         comm_pull_q8_and_reduce_kernel, dim3(grid_q8), dim3(256), 0, streams[d],
                         d_in[d], reinterpret_cast<const CommBlockQ8*>(h_buf[1 - d]), d_out[d], num_blocks,
-                        h_sync_flags[1 - d] + barrier_slot * 16, gen
+                        h_sync_flags[1 - d] + barrier_slot * 16, d_step_gen[d], barrier_idx
                     );
                 }
             } else {
@@ -514,44 +430,6 @@ public:
         }
     }
 
-    // v1.6.0: Fused PCIe AllReduce (Q8) + 2-Stage RMSNorm + Q8 Quantize
-    // Убирает separate allreduce_fp16 вызовы и лишние HBM2 проходы для batch_size 2..4
-    // Fast-path только: can_peer == 0 && cols % 64 == 0. Fallback (can_peer == 1 или cols % 64 != 0)
-    // должен быть реализован в вызывающем коде (forward_speculative) через allreduce_fp16 + fused_post_res_pre_norm_q8_kernel.
-    void allreduce_q8_fused_post_norm_q8(
-        __half* d_in[2], const float* post_w[2], __half* d_res[2],
-        const float* pre_w[2], BlockQ8W64* d_out_q8[2],
-        int batch_size, int cols, float eps, hipStream_t streams[2]
-    ) {
-        // Fast-path: can_peer == 0 && cols % 64 == 0
-        int num_blocks = cols >> 6;
-        int grid_q8 = (batch_size * num_blocks + 3) / 4;  // 4 блока на grid (4 волны по 64 потока)
-
-        // 1. Обе карты квантуют свои шарды в INT8 и сбрасывают в Host-Mapped RAM
-        // v1.7.1: FIXED — gen по значению, barrier_slot для выбора слота флага
-        uint32_t gen = ++host_gen;
-        int barrier_slot = (gen - 1) % 104;
-        for (int d = 0; d < 2; ++d) {
-            GLIM_HIP_CHECK(hipSetDevice(d));
-            hipLaunchKernelGGL(
-                comm_push_q8_to_host_kernel, dim3(grid_q8), dim3(256), 0, streams[d],
-                d_in[d], reinterpret_cast<CommBlockQ8*>(h_buf[d]), batch_size * num_blocks,
-                h_sync_flags[d] + barrier_slot * 16, d_done_blocks[d], gen
-            );
-        }
-
-        // 2. Безблокировочное ожидание события другой карты и fused kernel (pull Q8 + 2xNorm + Q8 quantize)
-        for (int d = 0; d < 2; ++d) {
-            GLIM_HIP_CHECK(hipSetDevice(d));
-            GLIM_HIP_CHECK(hipStreamWaitEvent(streams[d], sync_ev[1 - d], 0));
-            hipLaunchKernelGGL(
-                fused_pcie_allreduce_q8_post_norm_q8_kernel, dim3(batch_size), dim3(256), 0, streams[d],
-                d_in[d], reinterpret_cast<const CommBlockQ8*>(h_buf[1 - d]),
-                post_w[d], d_res[d], pre_w ? pre_w[d] : nullptr, d_out_q8[d], cols, eps
-            );
-        }
-    }
-
     void destroy() {
         if (num_gpus < 2) return;
         for (int d = 0; d < 2; ++d) {
@@ -570,7 +448,10 @@ public:
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 GLIM_HIP_CHECK(hipFree(d_done_blocks[d]));
             }
-            // v1.7.1: d_step_gen больше не нужен
+            if (d_step_gen[d]) {
+                GLIM_HIP_CHECK(hipSetDevice(d));
+                GLIM_HIP_CHECK(hipFree(d_step_gen[d]));
+            }
         }
     }
 };

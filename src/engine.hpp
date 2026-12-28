@@ -349,6 +349,8 @@ public:
     }
 
     int forward_token(int token_id) {
+        // v1.7.2: begin_step — увеличивает host_gen на 104 и копирует step_base в d_step_gen
+        comm.begin_step(streams);
         int pos = kv[0].cur_seq_len;
         int owner = (token_id < vocab_per_shard) ? 0 : 1;
         int local_tok = (owner == 0) ? token_id : (token_id - vocab_per_shard);
@@ -583,6 +585,8 @@ public:
 
 
     int forward_prefill_chunk(const int* toks, int count, bool compute_next_tok) {
+        // v1.7.2: begin_step — увеличивает host_gen на 104 и копирует step_base в d_step_gen
+        comm.begin_step(streams);
         int base_pos = kv[0].cur_seq_len;
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));
@@ -685,6 +689,8 @@ public:
 
     int forward_speculative(const int cur_tok, const std::vector<int>& draft_tokens,
                             std::vector<int>& out_tokens) {
+        // v1.7.2: begin_step — увеличивает host_gen на 104 и копирует step_base в d_step_gen
+        comm.begin_step(streams);
         out_tokens.clear();
         int verify_pos = kv[0].cur_seq_len;
         int num_draft = static_cast<int>(draft_tokens.size());
