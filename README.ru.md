@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v1.5.0](https://img.shields.io/badge/Release-v1.5.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.5.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v2.0.0](https://img.shields.io/badge/Release-v2.0.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.0.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -28,6 +28,15 @@
 * **36-байтное выравнивание `BlockQ4W64` в VRAM** при загрузке `.glim`: дисковый формат остаётся 34 байта (`BlockQ4W64Disk`), но веса распаковываются в 36-байтный `BlockQ4W64` с `uint16_t pad` для одиночных 32-битных `global_load_dword` вместо парных 16-битных `global_load_ushort` — лучший коалесинг HBM2 на `gfx906`.
 * **Сквозное слияние нормализаций и квантования (`fused_post_res_pre_norm_q8_kernel`):** объединение `post_attn_norm + ffn_norm + Q8` внутри слоя и `post_ffw_norm(i) + attn_norm(i+1) + Q8` между слоями `0..50` — экономия **154 запусков ядер** и **154 проходов по HBM2** на каждый спекулятивный шаг.
 * **Ускорение драфтера `DFlash-2` на `GPU0`:** офлайн-квантование матриц свёртки (`attn_conv_proj`, `ffn_conv_proj`) и `selector_hidden` в `Q8_W64` (`sdot4`), плюс одноплатный `HIP Graph` для 5 слоёв драфтера (кэш `g_draft_exec[17]`, `d_pos_info` на GPU0).
+
+---
+
+### 🆕 v2.0.0 — Lock-Free Coherent 64B SoA PCIe AllReduce, Zero-CPU DFlash-2, Full-Wave64 sdot4 Split-K
+
+* **Lock-Free Coherent 64B SoA PCIe AllReduce (`src/comm_b760.hpp`):** полная замена 104 драйверных барьеров `hipEventRecord` / `hipStreamWaitEvent` на выровненные 64-байтные SoA-буферы (`int8_t* h_q8_data` + `__half* h_q8_scales` в `hipHostMallocMapped | hipHostMallocCoherent`) с синхронизацией через `Posted MWr` + `__builtin_amdgcn_buffer_wbinvl1_vol()` — специально под десктопные чипсеты B760 без P2P и PCIe AtomicOps.
+* **Zero-CPU `DFlash-2` + 10-барьерный GPU Lattice Walk (`src/dflash.hpp`, `src/kernels_dflash.hip`):** перенос `Selector Lattice Walk` из системной DDR4 в HBM2 `GPU0` (`dflash_lattice_walk_kernel`, оптимизирован с 85 до 10 барьеров `__syncthreads()`), прямая передача слитых Top-16 кандидатов через Coherent Host-Mapped буферы (`h_topk_ids` / `h_topk_vals`) и одноплатный `HIP Graph` для 5 слоёв драфтера на `GPU0` — пиковая скорость **55.72–56.58 tok/s** (`17.67–17.95 мс/ток`, длительность шага **45.7 мс**).
+* **Full-Wave64 `sdot4 Split-K` Attention для длинных Global-слоёв (`src/kernels_wave64.hip`):** 2-этапный `Split-K Flash-Decoding` с квантованием `Q` в `int8x4` (`__builtin_amdgcn_sdot4`), обработкой 2 слотов KV на волну (`lane 0..31` → `t`, `lane 32..63` → `t+1`, 100% загрузка ALU волны) и адаптивным порогом `p_min` (`0.10` при `pos > 2048`) — до **33.21 tok/s** на 4K контексте (быстрее `llama-muse` @ `31.42 tok/s`) при сохранении **127.8–145.7 tok/s** на Prefill (`2row_pf8`).
+* **Улучшения IDE-агентов и конвертера:** исправлен переход канала `reasoning_content` → `content` в спекулятивном режиме (`src/main.cpp`), добавлен флаг `--max-draft <N>` и полная 256-элементная распаковка `Q4_K` / `Q5_K` (`get_scale_min_k4`) в `tools/gguf2glim.cpp`.
 
 ---
 
@@ -59,8 +68,8 @@
 
 | Режим / Нагрузка | Базовая версия (`v0.1`) | Текущий релиз | Ускорение / Примечание |
 | :--- | :---: | :---: | :--- |
-| **Генерация (`TP=2` + DFlash-2 `--spec`, пик ctx=17)** | `19.25 tok/s` | **`54.93–56.58 tok/s`** (`17.67–18.21 мс/ток`, spec step `46.1 мс`) | **+194.0%** (**+49.3%** быстрее ванильного `llama.cpp` @ `37.9 tok/s`; `45.01` @ 4K, `34.36` @ 16K с Q8_0 KV) |
-| **Чтение промпта (`Prefill`, `TP=2`, 1024 tok)** | `~35.00 tok/s` | **`145.67 tok/s`** (`7.03 сек`) | **+316.2%** (**4.2×** быстрее за счёт `PF_CHUNK=256` + VRAM lookup) |
+| **Генерация (`TP=2` + DFlash-2 `--spec`, пик ctx=17)** | `19.25 tok/s` | **`55.72–56.58 tok/s`** (`17.67–17.95 мс/ток`, spec step `45.7 мс`) | **+190.5%** (**+47.9%** быстрее ванильного `llama.cpp` @ `37.9 tok/s`; `33.21` @ 4K со Split-K, `34.36` @ 16K с Q8_0 KV) |
+| **Чтение промпта (`Prefill`, `TP=2`, 1024 tok)** | `~35.00 tok/s` | **`145.67 tok/s`** (`7.03 сек`) | **+316.2%** (**4.2×** быстрее за счёт `PF_CHUNK=256` + VRAM lookup; `127.84 tok/s` @ 4K) |
 | **Генерация (`PP=2` + DFlash-2 `--pp --spec`, 128 tok)** | `8.04 tok/s` | **`36.76 tok/s`** | **+357.2%** (**4.6×** быстрее в Pipeline Parallel; PP Prefill `122.07 tok/s` @ 1K) |
 
 ---
@@ -76,12 +85,12 @@ podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=uncon
 # Запуск TP=2 + DFlash-2 Speculative Decode (56.58 tok/s пик)
 podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
-  /work/build/vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
+  /work/build/vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec --max-draft 3
 
 # Запуск OpenAI-совместимого HTTP-сервера в фоне
 podman run -d --name vegapulse-srv --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined -p 8080:8080 \
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
-  /work/build/vegapulse-cli --weights /work/weights --port 8080 --spec
+  /work/build/vegapulse-cli --weights /work/weights --port 8080 --spec --max-draft 3
 ```
 
 ---

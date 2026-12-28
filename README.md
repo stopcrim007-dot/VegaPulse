@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v1.5.0](https://img.shields.io/badge/Release-v1.5.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.5.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v2.0.0](https://img.shields.io/badge/Release-v2.0.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.0.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -34,6 +34,15 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 
 ---
 
+### 🆕 v2.0.0 — Lock-Free Coherent 64B SoA PCIe AllReduce, Zero-CPU DFlash-2, Full-Wave64 sdot4 Split-K
+
+* **Lock-Free Coherent 64B SoA PCIe AllReduce (`src/comm_b760.hpp`):** full replacement of 104 driver-level `hipEventRecord` / `hipStreamWaitEvent` barriers with aligned 64-byte SoA buffers (`int8_t* h_q8_data` + `__half* h_q8_scales` in `hipHostMallocMapped | hipHostMallocCoherent`) synchronized via `Posted MWr` + `__builtin_amdgcn_buffer_wbinvl1_vol()` — designed specifically for desktop chipsets (B760) without P2P and PCIe AtomicOps.
+* **Zero-CPU `DFlash-2` + 10-barrier GPU Lattice Walk (`src/dflash.hpp`, `src/kernels_dflash.hip`):** moved `Selector Lattice Walk` from system DDR4 into HBM2 `GPU0` (`dflash_lattice_walk_kernel`, optimized from 85 down to 10 `__syncthreads()` barriers), direct transfer of merged Top-16 candidates via Coherent Host-Mapped buffers (`h_topk_ids` / `h_topk_vals`), and single-GPU `HIP Graph` for 5 drafter layers on `GPU0` — peak speed **55.72–56.58 tok/s** (`17.67–17.95 ms/tok`, step duration **45.7 ms**).
+* **Full-Wave64 `sdot4 Split-K` Attention for long Global layers (`src/kernels_wave64.hip`):** 2-stage `Split-K Flash-Decoding` with `Q` quantized to `int8x4` (`__builtin_amdgcn_sdot4`), processing 2 KV slots per wave (`lane 0..31` → `t`, `lane 32..63` → `t+1`, 100% wave ALU utilization) and adaptive `p_min` threshold (`0.10` when `pos > 2048`) — up to **33.21 tok/s** on 4K context (faster than `llama-muse` @ `31.42 tok/s`) while maintaining **127.8–145.7 tok/s** on Prefill (`2row_pf8`).
+* **IDE-agent and converter improvements:** fixed `reasoning_content` → `content` channel transition in speculative mode (`src/main.cpp`), added `--max-draft <N>` flag, and full 256-element `Q4_K` / `Q5_K` unpacking (`get_scale_min_k4`) in `tools/gguf2glim.cpp`.
+
+---
+
 ### 🆕 v1.5.0 — INT8 PCIe AllReduce, 64-bit Q8 Loads, Fused LM Head Argmax, DFlash HIP Graphs, IDE-Agent Ready
 
 * **Peak decode record: `54.93–56.58 tok/s`** (`17.67–18.21 ms/tok`), speculative step duration **`46.1 ms`** — **`17.7%` faster** than v1.2.0 and **`+49.3%` faster** than baseline `llama.cpp`. Short-prompt prefill: **`120.39 tok/s`**.
@@ -62,8 +71,8 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 
 | Mode / Workload | Baseline (`v0.1`) | Current Release | Speedup / Notes |
 | :--- | :---: | :---: | :--- |
-| **Decode (`TP=2` + DFlash-2 `--spec`, peak ctx=17)** | `19.25 tok/s` | **`54.93–56.58 tok/s`** (`17.67–18.21 ms/tok`, spec step `46.1 ms`) | **+194.0%** (**+49.3%** faster than vanilla `llama.cpp` @ `37.9 tok/s`; `45.01` @ 4K, `34.36` @ 16K with Q8_0 KV) |
-| **Prompt Prefill (`TP=2`, 1024 tok)** | `~35.00 tok/s` | **`145.67 tok/s`** (`7.03 s`) | **+316.2%** (**4.2×** faster via `PF_CHUNK=256` + VRAM lookup) |
+| **Decode (`TP=2` + DFlash-2 `--spec`, peak ctx=17)** | `19.25 tok/s` | **`55.72–56.58 tok/s`** (`17.67–17.95 ms/tok`, spec step `45.7 ms`) | **+190.5%** (**+47.9%** faster than vanilla `llama.cpp` @ `37.9 tok/s`; `33.21` @ 4K with Split-K, `34.36` @ 16K with Q8_0 KV) |
+| **Prompt Prefill (`TP=2`, 1024 tok)** | `~35.00 tok/s` | **`145.67 tok/s`** (`7.03 s`) | **+316.2%** (**4.2×** faster via `PF_CHUNK=256` + VRAM lookup; `127.84 tok/s` @ 4K) |
 | **Decode (`PP=2` + DFlash-2 `--pp --spec`, 128 tok)** | `8.04 tok/s` | **`36.76 tok/s`** | **+357.2%** (**4.6×** faster pipeline-parallel; PP Prefill `122.07 tok/s` @ 1K) |
 
 ---
@@ -79,12 +88,12 @@ podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=uncon
 # Run TP=2 + DFlash-2 Speculative Decode (56.58 tok/s peak)
 podman run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
-  /work/build/vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec
+  /work/build/vegapulse-cli --weights /work/weights --prompt /work/weights/test_prompt.bin --tokens 128 --spec --max-draft 3
 
 # Run OpenAI-compatible HTTP server (background)
 podman run -d --name vegapulse-srv --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined -p 8080:8080 \
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
-  /work/build/vegapulse-cli --weights /work/weights --port 8080 --spec
+  /work/build/vegapulse-cli --weights /work/weights --port 8080 --spec --max-draft 3
 ```
 
 ---
