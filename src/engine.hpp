@@ -151,10 +151,9 @@ public:
             return e != nullptr && std::atoi(e) == 1;
         }();
         // Fast-path: восстановленный 1-головый 8-волновой kernel (char2, 0 лишнего LDS)
-        // для Prefill (batch_size >= 32) и контекста до 8K (seq_max <= 8192).
-        // v2.1.0: на gfx906 1-головый char2 Flash-Decoding быстрее 2-этапного sdot4 Split-K до 8K токенов
-        // (0 байт лишнего LDS, без онлайн-квантования Q и без второго stage2-ядра).
-        if (no_splitk || batch_size >= 32 || seq_max <= 8192) {
+        // для Prefill (batch_size >= 32) и короткого контекста / всех 39 SWA-слоёв (seq_max <= 2048).
+        // v2.0.2: A/B тест на 5146 токенах кода доказал, что sdot4 Split-K быстрее char2 на +14% (22.70 vs 19.93 tok/s)
+        if (no_splitk || batch_size >= 32 || seq_max <= 2048) {
             hipLaunchKernelGGL(gated_attn_batch_f16_kernel,
                 dim3(16, batch_size), dim3(512), 0, stream,
                 q, k_cache, v_cache, gate, out, 16, 1, attn_len_base, max_slots);
@@ -633,14 +632,9 @@ public:
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 const auto& L = shards[d].layers[i];
                 hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(count), dim3(256), 0, streams[d], d_x_batch[d], L.attn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
-                if (count >= 64) {
-                    // v2.1.0: гибридный rocBLAS FP16 для крупных матриц (attn_q/gate/out, ffn_gate/up/down) — 26.8 TFLOPS vs 6.7 TOPS sdot4
-                    gemm_prefill_rocblas(d, L.attn_q, d_h_batch[d], d_q_batch[d], 2048, HIDDEN_SIZE, count);
-                    gemm_prefill_rocblas(d, L.attn_k, d_h_batch[d], d_k_batch[d], 128, HIDDEN_SIZE, count);
-                    gemm_prefill_rocblas(d, L.attn_v, d_h_batch[d], d_v_batch[d], 128, HIDDEN_SIZE, count);
-                    gemm_prefill_rocblas(d, L.attn_gate, d_h_batch[d], d_gate_batch[d], 2048, HIDDEN_SIZE, count);
-                } else if (count >= 2) {
-                    // v2.0.1: проверенный 2row_pf8 (128.53 tok/s @ 4K) для малых батчей
+                if (count >= 2) {
+                    // v2.0.2: A/B тест на 5146 токенах — 2row_pf8 (127.8 tok/s)优于 rocBLAS FP16 в TP=2 без P2P
+                    // многократный деквант Q4 -> FP16 для rocBLAS даёт те же ~127 tok/s при большем расходе памяти
                     hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, count), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
                     hipLaunchKernelGGL(fused_qkvg_2row_pf8_kernel, dim3((4352 + 7) / 8, (count + 7) / 8), dim3(256), 0, streams[d], L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8_tp[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, count);
                 } else {
@@ -652,11 +646,8 @@ public:
                 launch_gated_attn_splitk(d, count, attn_len_base, max_slots,
                     d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d],
                     d_attn_split_max[d], d_attn_split_sum[d], d_attn_split_acc[d], streams[d]);
-                if (count >= 64) {
-                    // v2.1.0: rocBLAS FP16 для attn_out (6656×2048) при крупных батчах
-                    gemm_prefill_rocblas(d, L.attn_out, d_attn_act_batch[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, count);
-                } else if (count >= 2) {
-                    // v2.0.1: проверенный 2row_pf8
+                if (count >= 2) {
+                    // v2.0.2: проверенный 2row_pf8
                     hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((2048 / 64 + 3) / 4, count), dim3(256), 0, streams[d], d_attn_act_batch[d], d_attn_q8_tp[d], 2048);
                     hipLaunchKernelGGL(gemm_q4_q8_2row_pf8_kernel, dim3((HIDDEN_SIZE + 7) / 8, (count + 7) / 8), dim3(256), 0, streams[d], L.attn_out, d_attn_q8_tp[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, count);
                 } else {
@@ -668,14 +659,8 @@ public:
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 const auto& L = shards[d].layers[i];
                 hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(count), dim3(256), 0, streams[d], d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
-                if (count >= 64) {
-                    // v2.1.0: rocBLAS FP16 для FFN (9984×6656 gate/up, 6656×9984 down) при крупных батчах
-                    gemm_prefill_rocblas(d, L.ffn_gate, d_h_batch[d], d_fact_batch[d], 9984, HIDDEN_SIZE, count);
-                    gemm_prefill_rocblas(d, L.ffn_up, d_h_batch[d], d_up_batch[d], 9984, HIDDEN_SIZE, count);
-                    hipLaunchKernelGGL(swiglu_f16_kernel, dim3(9984), dim3(256), 0, streams[d], d_fact_batch[d], d_up_batch[d], d_fact_batch[d], 9984);
-                    gemm_prefill_rocblas(d, L.ffn_down, d_fact_batch[d], d_ffn_part_batch[d], HIDDEN_SIZE, 9984, count);
-                } else if (count >= 2) {
-                    // v2.0.1: проверенный 2row_pf8
+                if (count >= 2) {
+                    // v2.0.2: проверенный 2row_pf8
                     hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, count), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
                     hipLaunchKernelGGL(gemm_q4_q8_2row_pf8_kernel, dim3((9984 + 7) / 8, (count + 7) / 8), dim3(256), 0, streams[d], L.ffn_gate, d_x_q8_tp[d], d_fact_batch[d], 9984, HIDDEN_SIZE, count);
                     hipLaunchKernelGGL(gemm_q4_q8_2row_pf8_kernel, dim3((9984 + 7) / 8, (count + 7) / 8), dim3(256), 0, streams[d], L.ffn_up, d_x_q8_tp[d], d_up_batch[d], 9984, HIDDEN_SIZE, count);
