@@ -143,7 +143,6 @@ int main(int argc, char** argv) {
         if (use_spec) {
             drafter.init(0);
             drafter.load(weights_dir + "/dflash_gpu0.glim");
-        drafter.target_feats_on_dev = false;
             drafter.target_feats_on_dev = false;
             pp_engine.get_raw_token_embd(glimmer::DFLASH_MASK_TOKEN, mask_embd);
         }

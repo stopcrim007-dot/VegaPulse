@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v2.0.0](https://img.shields.io/badge/Release-v2.0.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.0.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v2.2.0](https://img.shields.io/badge/Release-v2.2.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.2.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -31,6 +31,21 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 * **36-byte aligned `BlockQ4W64` in VRAM** during `.glim` load: disk format stays 34 bytes (`BlockQ4W64Disk`), but weights are unpacked to 36-byte `BlockQ4W64` with `uint16_t pad` for single `global_load_dword` (32-bit) reads instead of paired 16-bit `global_load_ushort` — better HBM2 coalescing on `gfx906`.
 * **Fused inter-layer Norm+Q8 (`fused_post_res_pre_norm_q8_kernel`):** merges `post_attn_norm + ffn_norm + Q8` within a layer and `post_ffw_norm(i) + attn_norm(i+1) + Q8` across layers `0..50` — saves **154 kernel launches** and **154 HBM2 passes** per speculative step.
 * **Accelerated `DFlash-2` drafter on `GPU0`:** offline quantization of conv matrices (`attn_conv_proj`, `ffn_conv_proj`) and `selector_hidden` to `Q8_W64` (`sdot4`), plus single-GPU `HIP Graph` capture for 5 drafter layers (`g_draft_exec[17]` cache, `d_pos_info` on GPU0).
+
+---
+
+### 🆕 v2.2.0 — `dflash_softcap_post` (after_correction) + `PP=2` Speculative DFlash-2 with Single-GPU HIP Graphs
+
+* **`dflash_softcap_post = after_correction` (`src/engine.hpp`, `src/pp_engine.hpp`, `src/kernels_dflash.hip`, `src/dflash.hpp`):** ported from llama-muse — `LOGIT_SCALE` is applied to logits **before** Top-16 (new scale-only `apply_logit_scale_kernel`), while `LOGIT_SOFTCAP * tanh(x / LOGIT_SOFTCAP)` is applied **after** adding `dot(prev, next)` inside the lattice (`dflash_lattice_walk_kernel` on GPU0 and the CPU fallback in `DFlashDrafter::draft_block`), for both `TP=2` and `PP=2` paths.
+* **`PP=2` + `DFlash-2` speculative decoding (`src/pp_engine.hpp`, `src/main.cpp`):** the pipeline mode (GPU0 = layers `0..25`, GPU1 = layers `26..51` + full LM head, exactly **one** activation handoff per pass instead of 104 PCIe AllReduce barriers) now supports `--spec`: hidden taps `{2, 14}` (GPU0) and `{26, 38, 50}` (GPU1) are captured per verify batch, Top-16 unary logits are computed on GPU1 (full `[202048, 6656]` head, no vocab sharding), and the `DFlash-2` drafter runs on GPU0 with the GPU Lattice Walk.
+* **Single-GPU HIP Graphs for `PP=2` verify (`g_pp0_spec4_exec` / `g_pp1_spec4_exec`):** since neither GPU0's nor GPU1's layer block contains any inter-GPU PCIe polling, both blocks are captured as position-independent graphs (`qk_norm_rope_kv_batch_ptr_kernel` / `gated_attn_batch_f16_ptr_kernel` read the position from a device buffer) for `batch_size == 4` at `pos <= 2048` — one graph launch per GPU per verify step, with a single activation copy GPU0 → GPU1 between them.
+* **TP=2 thresholds re-verified:** `sdot4 Split-K` for `seq_max <= 2048` (+14% over single-pass `char2` on 5K real code) and `2row_pf8` Prefill for all batches `count >= 2`.
+
+---
+
+### 🆕 v2.1.5 — `dflash_softcap_post` (after_correction) in GPU Lattice Walk
+
+* Softcap moved **after** the lattice correction term (`dot(prev, next)`) in `dflash_lattice_walk_kernel` and the CPU fallback; only `LOGIT_SCALE` is applied before Top-16 (`apply_logit_scale_kernel`), matching llama-muse's `Muse-Glimmer-1.5-30B + DFlash-2` configuration.
 
 ---
 

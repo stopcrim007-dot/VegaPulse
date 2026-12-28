@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v2.0.0](https://img.shields.io/badge/Release-v2.0.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.0.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v2.2.0](https://img.shields.io/badge/Release-v2.2.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.2.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -28,6 +28,21 @@
 * **36-байтное выравнивание `BlockQ4W64` в VRAM** при загрузке `.glim`: дисковый формат остаётся 34 байта (`BlockQ4W64Disk`), но веса распаковываются в 36-байтный `BlockQ4W64` с `uint16_t pad` для одиночных 32-битных `global_load_dword` вместо парных 16-битных `global_load_ushort` — лучший коалесинг HBM2 на `gfx906`.
 * **Сквозное слияние нормализаций и квантования (`fused_post_res_pre_norm_q8_kernel`):** объединение `post_attn_norm + ffn_norm + Q8` внутри слоя и `post_ffw_norm(i) + attn_norm(i+1) + Q8` между слоями `0..50` — экономия **154 запусков ядер** и **154 проходов по HBM2** на каждый спекулятивный шаг.
 * **Ускорение драфтера `DFlash-2` на `GPU0`:** офлайн-квантование матриц свёртки (`attn_conv_proj`, `ffn_conv_proj`) и `selector_hidden` в `Q8_W64` (`sdot4`), плюс одноплатный `HIP Graph` для 5 слоёв драфтера (кэш `g_draft_exec[17]`, `d_pos_info` на GPU0).
+
+---
+
+### 🆕 v2.2.0 — `dflash_softcap_post` (after_correction) + спекулятивный `DFlash-2` в режиме `PP=2` с одноплатными HIP Graph
+
+* **`dflash_softcap_post = after_correction` (`src/engine.hpp`, `src/pp_engine.hpp`, `src/kernels_dflash.hip`, `src/dflash.hpp`):** перенесено из llama-muse — `LOGIT_SCALE` применяется к логитам **до** Top-16 (новое scale-only ядро `apply_logit_scale_kernel`), а `LOGIT_SOFTCAP * tanh(x / LOGIT_SOFTCAP)` — **после** прибавления `dot(prev, next)` внутри решётки (`dflash_lattice_walk_kernel` на GPU0 и CPU fallback в `DFlashDrafter::draft_block`) для обоих путей — `TP=2` и `PP=2`.
+* **Спекулятивное декодирование `PP=2` + `DFlash-2` (`src/pp_engine.hpp`, `src/main.cpp`):** конвейерный режим (GPU0 = слои `0..25`, GPU1 = слои `26..51` + полная LM-голова, ровно **одна** пересылка активаций на проход вместо 104 PCIe AllReduce барьеров) теперь поддерживает `--spec`: hidden taps `{2, 14}` (GPU0) и `{26, 38, 50}` (GPU1) снимаются на каждый verify-батч, Top-16 unary-логиты вычисляются на GPU1 (полная голова `[202048, 6656]` без шардирования словаря), драфтер `DFlash-2` работает на GPU0 с GPU Lattice Walk.
+* **Одноплатные HIP Graph для верификации `PP=2` (`g_pp0_spec4_exec` / `g_pp1_spec4_exec`):** поскольку ни в блоке слоёв GPU0, ни в блоке GPU1 нет межкарточного PCIe-поллинга, оба блока захватываются как position-independent графы (`qk_norm_rope_kv_batch_ptr_kernel` / `gated_attn_batch_f16_ptr_kernel` читают позицию из device-буфера) для `batch_size == 4` при `pos <= 2048` — по одному запуску графа на GPU на шаг верификации и единственной копии активаций GPU0 → GPU1 между ними.
+* **Пороги TP=2 перепроверены:** `sdot4 Split-K` при `seq_max <= 2048` (+14% над однопроходным `char2` на 5K реального кода) и Prefill `2row_pf8` для всех батчей `count >= 2`.
+
+---
+
+### 🆕 v2.1.5 — `dflash_softcap_post` (after_correction) в GPU Lattice Walk
+
+* Softcap перенесён **после** корректирующего члена решётки (`dot(prev, next)`) в `dflash_lattice_walk_kernel` и CPU fallback; до Top-16 применяется только `LOGIT_SCALE` (`apply_logit_scale_kernel`) — в точности как в конфигурации llama-muse `Muse-Glimmer-1.5-30B + DFlash-2`.
 
 ---
 

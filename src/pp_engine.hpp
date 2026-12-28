@@ -47,6 +47,7 @@ __global__ void qk_norm_rope_kv_cache_kernel(__half*, __half*, const __half*, co
 __global__ void gated_attn_decode_f16_kernel(const __half*, const __half*, const __half*, const __half*,
     __half*, int, int, int, int);
 __global__ void apply_logit_scale_softcap_kernel(__half*, int, float, float);
+__global__ void apply_logit_scale_kernel(__half*, int, float);
 __global__ void dequant_q4_w64_to_f16_kernel(const BlockQ4W64*, __half*, int);
 
 struct PPShardWeights {
@@ -138,6 +139,18 @@ public:
     bool capture_hidden = false;
     __half* h_transfer = nullptr;  // pinned host, [MAX_BATCH, HIDDEN_SIZE]
 
+    // v2.2.0: одноплатные HIP Graph для PP=2 + DFlash-2 (batch_size == 4, pos <= 2048).
+    // Внутри блока слоёв GPU0 (0..25) и GPU1 (26..51) НЕТ межкарточного PCIe-поллинга,
+    // поэтому графы захватываются и исполняются на ROCm 6.0 без событий; между графами —
+    // единственная копия активаций GPU0 -> GPU1 через h_transfer. Позиция передаётся
+    // через device-буфер d_pos_pp (ptr-ядра qk_norm_rope_kv_batch_ptr_kernel /
+    // gated_attn_batch_f16_ptr_kernel), поэтому один и тот же граф переиспользуется
+    // на каждом шаге декодирования.
+    int* d_pos_pp[2]{nullptr, nullptr};
+    hipGraphExec_t g_pp0_spec4_exec = nullptr;
+    hipGraphExec_t g_pp1_spec4_exec = nullptr;
+    bool use_ptr_kernels = false;
+
     void load_pp_shard(const std::string& path, int gpu_id) {
         GLIM_HIP_CHECK(hipSetDevice(gpu_id));
         std::ifstream f(path, std::ios::binary);
@@ -217,6 +230,8 @@ public:
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));
             GLIM_HIP_CHECK(hipStreamCreate(&streams[d]));
+            // v2.2.0: device-буфер текущей позиции для ptr-ядер в HIP Graph
+            GLIM_HIP_CHECK(hipMalloc(&d_pos_pp[d], sizeof(int)));
             rocblas_create_handle(&blas_handles[d]);
             rocblas_set_stream(blas_handles[d], streams[d]);
             GLIM_HIP_CHECK(hipMalloc(&d_w_f16[d], static_cast<size_t>(INTERMEDIATE_SIZE) * HIDDEN_SIZE * sizeof(__half)));
@@ -352,12 +367,23 @@ public:
                                    4096, 256, 4096, HIDDEN_SIZE, batch_size);
             }
 
-            hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(NUM_HEADS + NUM_KV_HEADS, batch_size), dim3(64), 0, streams[gpu],
-                               d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, K.layers[li].d_k, K.layers[li].d_v,
-                               NUM_HEADS, NUM_KV_HEADS, base_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS);
-            hipLaunchKernelGGL(gated_attn_batch_f16_kernel, dim3(NUM_HEADS, batch_size), dim3(512), 0, streams[gpu],
-                               d_q[gpu], K.layers[li].d_k, K.layers[li].d_v, d_gate[gpu], d_attn_act[gpu],
-                               NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots);
+            // v2.2.0: ptr-ядра читают позицию из device-буфера d_pos_pp[gpu] —
+            // обязательны для захвата в HIP Graph (position-independent launch).
+            if (use_ptr_kernels) {
+                hipLaunchKernelGGL(qk_norm_rope_kv_batch_ptr_kernel, dim3(NUM_HEADS + NUM_KV_HEADS, batch_size), dim3(64), 0, streams[gpu],
+                                   d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, K.layers[li].d_k, K.layers[li].d_v,
+                                   d_pos_pp[gpu], NUM_HEADS, NUM_KV_HEADS, max_slots, ROPE_THETA, RMS_EPS);
+                hipLaunchKernelGGL(gated_attn_batch_f16_ptr_kernel, dim3(NUM_HEADS, batch_size), dim3(512), 0, streams[gpu],
+                                   d_q[gpu], K.layers[li].d_k, K.layers[li].d_v, d_gate[gpu], d_attn_act[gpu],
+                                   d_pos_pp[gpu], NUM_HEADS, NUM_KV_HEADS, max_slots);
+            } else {
+                hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(NUM_HEADS + NUM_KV_HEADS, batch_size), dim3(64), 0, streams[gpu],
+                                   d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, K.layers[li].d_k, K.layers[li].d_v,
+                                   NUM_HEADS, NUM_KV_HEADS, base_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS);
+                hipLaunchKernelGGL(gated_attn_batch_f16_kernel, dim3(NUM_HEADS, batch_size), dim3(512), 0, streams[gpu],
+                                   d_q[gpu], K.layers[li].d_k, K.layers[li].d_v, d_gate[gpu], d_attn_act[gpu],
+                                   NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots);
+            }
 
             quantize(d_attn_act[gpu], d_attn_q8[gpu], 4096, batch_size, streams[gpu]);
             if (batch_size >= 32) {
@@ -412,6 +438,32 @@ public:
         GLIM_HIP_CHECK(hipSetDevice(1));
         GLIM_HIP_CHECK(hipMemcpyAsync(d_x[1], h_transfer, static_cast<size_t>(batch_size) * HIDDEN_SIZE * sizeof(__half),
                                        hipMemcpyHostToDevice, streams[1]));
+    }
+
+    // v2.2.0: захват двух одноплатных HIP Graph для верификации batch_size == 4
+    // (1 anchor + 3 draft при --max-draft 3). Внутри блока слоёв нет межкарточного
+    // PCIe-поллинга, поэтому графы чистые (только kernel/memcpy-ноды этого GPU).
+    // Позиция берётся из d_pos_pp[gpu] через ptr-ядра — граф переиспользуется
+    // на каждом шаге. Захватывается один раз (лениво) при первом шаге спекуляции.
+    void capture_spec4_graphs() {
+        for (int gpu = 0; gpu < 2; ++gpu) {
+            GLIM_HIP_CHECK(hipSetDevice(gpu));
+            hipGraph_t graph = nullptr;
+            GLIM_HIP_CHECK(hipStreamBeginCapture(streams[gpu], hipStreamCaptureModeThreadLocal));
+            bool saved_ptr = use_ptr_kernels;
+            bool saved_cap = capture_hidden;
+            use_ptr_kernels = true;
+            capture_hidden = true;  // snapshot-ноды hidden taps {2,14} / {26,38,50}
+            run_layers(gpu, gpu == 0 ? 0 : 26, 26, 4, 0);
+            use_ptr_kernels = saved_ptr;
+            capture_hidden = saved_cap;
+            GLIM_HIP_CHECK(hipStreamEndCapture(streams[gpu], &graph));
+            hipGraphExec_t exec = nullptr;
+            GLIM_HIP_CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            hipGraphDestroy(graph);
+            if (gpu == 0) g_pp0_spec4_exec = exec; else g_pp1_spec4_exec = exec;
+        }
+        printf("[pp_graph] Captured single-GPU spec4 HIP Graphs (batch=4, ptr kernels, pos<=2048)\n");
     }
 
     // Merge per-GPU hidden snaps into host batch-major layout [batch, 5, HIDDEN]
@@ -498,9 +550,11 @@ public:
             hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((VOCAB_SIZE + 3) / 4), dim3(256), 0, streams[1],
                                shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, count);
         }
-        hipLaunchKernelGGL(apply_logit_scale_softcap_kernel,
+        // v2.1.5: dflash_softcap_post = after_correction — до Top-16 только LOGIT_SCALE;
+        // tanh-softcap применяется ПОСЛЕ dot(prev, next) внутри решётки (GPU0).
+        hipLaunchKernelGGL(apply_logit_scale_kernel,
                            dim3((static_cast<size_t>(count) * VOCAB_SIZE + 255) / 256), dim3(256), 0, streams[1],
-                           d_logits[1], count * VOCAB_SIZE, LOGIT_SCALE, LOGIT_SOFTCAP);
+                           d_logits[1], count * VOCAB_SIZE, LOGIT_SCALE);
         hipLaunchKernelGGL(dflash_shard_topk16_stage1_kernel, dim3(32, count), dim3(256), 0, streams[1],
                            d_logits[1], d_topk_pvals_1, d_topk_pids_1, VOCAB_SIZE, 0);
         hipLaunchKernelGGL(dflash_shard_topk16_stage2_kernel, dim3(1, count), dim3(256), 0, streams[1],
@@ -526,9 +580,11 @@ public:
             hipLaunchKernelGGL(gemm_q4_q8_sdot4_kernel, dim3((VOCAB_SIZE + 3) / 4), dim3(256), 0, streams[1],
                                shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, count);
         }
-        hipLaunchKernelGGL(apply_logit_scale_softcap_kernel,
+        // v2.1.5: dflash_softcap_post = after_correction — до Top-16 только LOGIT_SCALE;
+        // tanh-softcap применяется ПОСЛЕ dot(prev, next) внутри решётки (GPU0).
+        hipLaunchKernelGGL(apply_logit_scale_kernel,
                            dim3((static_cast<size_t>(count) * VOCAB_SIZE + 255) / 256), dim3(256), 0, streams[1],
-                           d_logits[1], count * VOCAB_SIZE, LOGIT_SCALE, LOGIT_SOFTCAP);
+                           d_logits[1], count * VOCAB_SIZE, LOGIT_SCALE);
         hipLaunchKernelGGL(dflash_shard_topk16_stage1_kernel, dim3(32, count), dim3(256), 0, streams[1],
                            d_logits[1], d_topk_pvals_1, d_topk_pids_1, VOCAB_SIZE, 0);
         hipLaunchKernelGGL(dflash_shard_topk16_stage2_kernel, dim3(1, count), dim3(256), 0, streams[1],
@@ -594,9 +650,28 @@ public:
         }
         bool saved_capture = capture_hidden;
         capture_hidden = true;
-        run_layers(0, 0, 26, batch_size, verify_pos);
-        handoff(batch_size);
-        run_layers(1, 26, 26, batch_size, verify_pos);
+        // v2.2.0: одноплатные HIP Graph (batch=4, pos <= 2048) — внутри блока слоёв
+        // нет межкарточного PCIe-поллинга, графы исполняются без событий; между
+        // графами — единственная копия активаций GPU0 -> GPU1 (handoff).
+        if (batch_size == 4 && verify_pos <= 2048) {
+            if (g_pp0_spec4_exec == nullptr || g_pp1_spec4_exec == nullptr) {
+                capture_spec4_graphs();
+            }
+            int h_pos = verify_pos;
+            GLIM_HIP_CHECK(hipSetDevice(0));
+            GLIM_HIP_CHECK(hipMemcpyAsync(d_pos_pp[0], &h_pos, sizeof(int), hipMemcpyHostToDevice, streams[0]));
+            GLIM_HIP_CHECK(hipSetDevice(1));
+            GLIM_HIP_CHECK(hipMemcpyAsync(d_pos_pp[1], &h_pos, sizeof(int), hipMemcpyHostToDevice, streams[1]));
+            GLIM_HIP_CHECK(hipSetDevice(0));
+            GLIM_HIP_CHECK(hipGraphLaunch(g_pp0_spec4_exec, streams[0]));
+            handoff(batch_size);
+            GLIM_HIP_CHECK(hipSetDevice(1));
+            GLIM_HIP_CHECK(hipGraphLaunch(g_pp1_spec4_exec, streams[1]));
+        } else {
+            run_layers(0, 0, 26, batch_size, verify_pos);
+            handoff(batch_size);
+            run_layers(1, 26, 26, batch_size, verify_pos);
+        }
         run_head(batch_size);
         merge_hidden_snaps(batch_size);
         capture_hidden = saved_capture;
