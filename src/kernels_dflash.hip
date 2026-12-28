@@ -545,6 +545,9 @@ __global__ void dflash_lattice_walk_kernel(
             int cid = d_cand_ids[(t - 1) * 16 + r];
             float dot = s_wave[r][0] + s_wave[r][1] + s_wave[r][2] + s_wave[r][3];
             float sc = dot + d_cand_unary[(t - 1) * 16 + r];
+            // v2.1.5: dflash_softcap_post = after_correction — softcap применяется
+            // ПОСЛЕ прибавления dot(prev, next) (unary уже содержит только LOGIT_SCALE).
+            sc = LOGIT_SOFTCAP * tanhf(sc / LOGIT_SOFTCAP);
             scores[r] = sc;
             cids[r] = cid;
         }
@@ -556,6 +559,8 @@ __global__ void dflash_lattice_walk_kernel(
             for (int j = 0; j < 16; ++j) {
                 float dot = s_wave[j][0] + s_wave[j][1] + s_wave[j][2] + s_wave[j][3];
                 float sc = dot + d_cand_unary[(t - 1) * 16 + j];
+                // v2.1.5: after_correction softcap (см. выше)
+                sc = LOGIT_SOFTCAP * tanhf(sc / LOGIT_SOFTCAP);
                 scores[j] = sc;
                 cids[j] = d_cand_ids[(t - 1) * 16 + j];
                 if (sc > max_s) {

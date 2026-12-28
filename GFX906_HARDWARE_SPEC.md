@@ -1,13 +1,14 @@
 # AMD Instinct MI50 (gfx906) Hardware Specification
 
-> **Текущий статус движка: VegaPulse v2.0.2** (28.12.2026). Ключевые изменения v1.8.0 → v2.0.2:
+> **Текущий статус движка: VegaPulse v2.1.5** (28.12.2026). Ключевые изменения v1.8.0 → v2.1.5:
 > - **v1.8.0:** SoA 64B PCIe TLP layout (`uint4`) для Lock-Free Coherent B760 AllReduce — 16 потоков волны пишут 16B за одну PCIe TLP транзакцию.
 > - **v1.8.5:** Zero-CPU Top-16 (Host-Mapped Coherent buffers) + одноплатный HIP Graph на GPU0 для DFlash-2 drafter.
 > - **v1.9.0:** 16-token register-tiled Prefill GEMM (`gemm_q4_q8_1row_pf16_kernel`) — каждая волна wave64 обрабатывает 1 строку W × 16 токенов (M=16), weight reuse 16×, прямое чтение BlockQ4W64 без FP16 декванта.
 > - **v1.9.5:** Full-Wave64 2-slot-per-wave Split-K attention (потоки 0–31: слот t, 32–63: слот t+1, merge через `__shfl_xor(…, 32, 64)`) + адаптивный `p_min` DFlash (0.10 при pos > 2048, иначе 0.05).
 > - **v2.0.0:** 2-row 16-token Prefill GEMM (`gemm_q4_q8_2row_pf16_kernel`, 59 VGPR, 0 spill) — удвоение пропускной способности Prefill; 1-барьерный GPU Lattice Walk (`dflash_lattice_walk_kernel`, с 85 до 10 барьеров, 8× сокращение синхронизаций); защита от `-1e30f - (-1e30f)` в Split-K merge.
 > - **v2.0.1:** Возврат на `2row_pf8` (128.53 tok/s @ 4K) — `2row_pf16` (59 VGPR) проиграл из-за падения wave occupancy; фиксированный `p_min = 0.05f` для полной глубины спекуляции.
-> - **v2.0.2:** A/B тест на 5146 токенах кода: `sdot4 Split-K` быстрее однопроходного `char2` на +14% (22.70 vs 19.93 tok/s) — порог `seq_max <= 2048`; `2row_pf8` (127.8 tok/s)优于 rocBLAS FP16 в TP=2 без P2P — многократный деквант Q4 -> FP16 даёт те же ~127 tok/s при большем расходе памяти. Пик **55.72–56.04 tok/s** на коротком контексте.
+> - **v2.0.2:** A/B тест на 5146 токенах кода: `sdot4 Split-K` быстрее однопроходного `char2` на +14% (22.70 vs 19.93 tok/s) — порог `seq_max <= 2048`; `2row_pf8` (127.8 tok/s) лучше rocBLAS FP16 в TP=2 без P2P — многократный деквант Q4 -> FP16 даёт те же ~127 tok/s при большем расходе памяти. Пик **55.72–56.04 tok/s** на коротком контексте.
+> - **v2.1.5:** `dflash_softcap_post = after_correction` (как в llama-muse): `LOGIT_SCALE` применяется к логитам до Top-16 (`apply_logit_scale_kernel`, scale-only), а `LOGIT_SOFTCAP*tanh(x/LOGIT_SOFTCAP)` — ПОСЛЕ прибавления `dot(prev, next)` внутри решётки (`dflash_lattice_walk_kernel` + CPU fallback в `DFlashDrafter::draft_block`); пороги TP=2 зафиксированы (`sdot4 Split-K` при `seq_max <= 2048`, `2row_pf8` при `count >= 2`).
 
 ## Архитектура
 

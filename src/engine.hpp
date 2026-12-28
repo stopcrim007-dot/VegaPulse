@@ -23,7 +23,8 @@ __global__ void fused_post_res_pre_norm_f16_kernel(const __half*, const float*, 
 __global__ void qk_norm_rope_kv_cache_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, int, int, int, int, float, float);
 __global__ void gated_attn_decode_f16_kernel(const __half*, const __half*, const __half*, const __half*, __half*, int, int, int, int);
 __global__ void swiglu_f16_kernel(const __half*, const __half*, __half*, int);
-__global__ void apply_logit_scale_softcap_kernel(__half*, int, float, float);
+__global__ void apply_logit_scale_softcap_kernel(__half* logits, int vocab_size, float scale, float softcap);
+__global__ void apply_logit_scale_kernel(__half* logits, int vocab_size, float scale);
 __global__ void dequant_q4_w64_to_f16_kernel(const BlockQ4W64*, __half*, int);
 __global__ void dflash_shard_topk16_stage1_kernel(const __half*, float*, int*, int, int);
 __global__ void dflash_shard_topk16_stage2_kernel(const float*, const int*, float*, int*, int);
@@ -538,12 +539,14 @@ public:
                 hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((vocab_per_shard + 3) / 4), dim3(256), 0, streams[d],
                                    shards[d].output_head, d_x_batch[d], d_logits_batch[d], vocab_per_shard, HIDDEN_SIZE, count);
             }
-            // v1.6.0: softcap восстановлен перед top-16 (как в v1.5.0) — GPU-ядро применяет
-            // LOGIT_SOFTCAP*tanh(x*LOGIT_SCALE/LOGIT_SOFTCAP) к логитам до отбора top-16;
-            // DFlashDrafter::draft_block использует softcap-значения напрямую (без CPU-пересчёта).
-            hipLaunchKernelGGL(apply_logit_scale_softcap_kernel,
+            // v2.1.5: dflash_softcap_post = after_correction — до Top-16 применяется
+            // только масштабирование raw_logit * LOGIT_SCALE (без tanh-softcap);
+            // softcap LOGIT_SOFTCAP*tanh(x/LOGIT_SOFTCAP) применяется ПОСЛЕ
+            // прибавления dot(prev, next) внутри решётки (dflash_lattice_walk_kernel
+            // и CPU fallback в DFlashDrafter::draft_block).
+            hipLaunchKernelGGL(apply_logit_scale_kernel,
                                dim3((count * vocab_per_shard + 255) / 256), dim3(256), 0, streams[d],
-                               d_logits_batch[d], count * vocab_per_shard, LOGIT_SCALE, LOGIT_SOFTCAP);
+                               d_logits_batch[d], count * vocab_per_shard, LOGIT_SCALE);
             hipLaunchKernelGGL(dflash_shard_topk16_stage1_kernel, dim3(32, count), dim3(256), 0, streams[d],
                                d_logits_batch[d], d_topk_pvals[d], d_topk_pids[d], vocab_per_shard, d * vocab_per_shard);
             hipLaunchKernelGGL(dflash_shard_topk16_stage2_kernel, dim3(1, count), dim3(256), 0, streams[d],

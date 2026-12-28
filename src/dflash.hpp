@@ -872,9 +872,9 @@ public:
             for (int t = 1; t < eval_block; ++t) {
                 cand_ids[t] = std::move(sub_ids[t - 1]);
                 cand_unary[t] = std::move(sub_vals[t - 1]);
-                // v1.6.0: softcap применяется на GPU в compute_batch_topk16_from_hidden до отбора
-                // top-16 (как в v1.5.0), поэтому cand_unary уже содержит softcap-значения —
-                // CPU-пересчёт LOGIT_SOFTCAP*tanh(...) здесь не нужен (избегаем двойного softcap).
+                // v2.1.5: dflash_softcap_post = after_correction — cand_unary содержит
+                // только LOGIT_SCALE (без tanh); softcap применяется ПОСЛЕ прибавления
+                // dot(prev, next) в решётке (GPU kernel и CPU fallback ниже).
             }
         }
         active_block = eval_block;
@@ -949,6 +949,9 @@ public:
                     dot += __half2float(next_vec[r]) * cond[r];
                 }
                 scores[j] = dot + cand_unary[t][j];
+                // v2.1.5: dflash_softcap_post = after_correction — softcap применяется
+                // ПОСЛЕ прибавления dot(prev, next) (cand_unary содержит только LOGIT_SCALE).
+                scores[j] = LOGIT_SOFTCAP * std::tanh(scores[j] / LOGIT_SOFTCAP);
                 if (scores[j] > max_s) { max_s = scores[j]; best_k = j; }
             }
 

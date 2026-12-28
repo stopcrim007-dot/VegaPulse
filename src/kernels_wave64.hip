@@ -307,6 +307,16 @@ __global__ void apply_logit_scale_softcap_kernel(__half* __restrict__ logits, in
     }
 }
 
+// v2.1.5: scale-only (без softcap) для dflash_softcap_post = after_correction:
+// LOGIT_SCALE применяется к логитам до Top-16, а tanh-softcap — ПОСЛЕ прибавления
+// dot(prev, next) внутри решётки (dflash_lattice_walk_kernel и CPU fallback).
+__global__ void apply_logit_scale_kernel(__half* __restrict__ logits, int vocab_size, float scale) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < vocab_size) {
+        logits[idx] = __float2half(__half2float(logits[idx]) * scale);
+    }
+}
+
 
 
 __global__ void fused_qkvg_q4_w64_kernel(
