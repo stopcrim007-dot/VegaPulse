@@ -5,18 +5,11 @@
 
 namespace glimmer {
 
-// v1.7.0: DPP (Data Parallel Primitives) редукция для wave64
-// row_shr с bound_ctrl=true подставляет 0.0f и накапливает сумму 16-поточной группы в lane%16 == 15;
-// после __shfl_down(16) и __shfl_down(32) полная сумма всех 64 потоков волны находится в lane == 15,
-// а __shfl(val, 15, 64) раздаёт её во все 64 потока.
+// v1.7.1: Классическая 100%-точная редукция __shfl_down для wave64
+// (DPP row_shr искажала dot-product на ROCm 6.0 / gfx906 — возврат к стандартной реализации)
 __device__ __forceinline__ float wave64_sum_dpp(float val) {
-    val += __builtin_amdgcn_update_dpp(val, val, 0x111, 0xf, 0xf, true); // row_shr:1
-    val += __builtin_amdgcn_update_dpp(val, val, 0x112, 0xf, 0xf, true); // row_shr:2
-    val += __builtin_amdgcn_update_dpp(val, val, 0x114, 0xf, 0xf, true); // row_shr:4
-    val += __builtin_amdgcn_update_dpp(val, val, 0x118, 0xf, 0xf, true); // row_shr:8
-    val += __shfl_down(val, 16, 64);
-    val += __shfl_down(val, 32, 64);
-    return __shfl(val, 15, 64);
+    for (int o = 32; o > 0; o >>= 1) val += __shfl_down(val, o, 64);
+    return val;
 }
 
 __global__ void gemv_q4_w64_kernel(

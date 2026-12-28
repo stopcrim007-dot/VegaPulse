@@ -822,85 +822,10 @@ public:
             }
         };
 
-        // v1.7.0: два независимых одноплатных HIP Graph для batch_size == 4 && can_peer == 0
-        // Каждый граф захватывается на своём GPU без hipEventRecord/hipStreamWaitEvent.
-        if (batch_size == 4 && comm.can_peer == 0) {
-            comm.begin_step(streams);
-            for (int d = 0; d < 2; ++d) {
-                GLIM_HIP_CHECK(hipSetDevice(d));
-                GLIM_HIP_CHECK(hipMemcpyAsync(d_cur_pos[d], &verify_pos, sizeof(int), hipMemcpyHostToDevice, streams[d]));
-            }
-
-            // Lambda-тело 52 слоёв для одного GPU d
-            auto run_single_gpu_layers = [&](int d) {
-                for (int i = 0; i < num_layers; ++i) {
-                    // D2D снапшоты целевых слоёв только на GPU0
-                    if (d == 0) {
-                        for (int t = 0; t < NUM_TARGET_LAYERS; ++t) {
-                            if (TARGET_LAYERS[t] == i) {
-                                hipLaunchKernelGGL(copy_batch_rows_kernel, dim3(1, batch_size), dim3(256), 0, streams[0],
-                                                   d_x_batch[0], d_hidden_snap[0], batch_size, HIDDEN_SIZE,
-                                                   NUM_TARGET_LAYERS * HIDDEN_SIZE, t * HIDDEN_SIZE, HIDDEN_SIZE);
-                            }
-                        }
-                    }
-                    int attn_len_base = kv[0].get_attn_len(i);
-                    int write_slot_base = kv[0].get_write_slot(i, verify_pos);
-                    int max_slots = kv[0].layers[i].max_slots;
-
-                    GLIM_HIP_CHECK(hipSetDevice(d));
-                    const auto& L = shards[d].layers[i];
-                    if (i == 0) {
-                        hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d], d_x_batch[d], L.attn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
-                        hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
-                    }
-                    hipLaunchKernelGGL(fused_qkvg_2row_reg_kernel, dim3((4352 + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[d], L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8_tp[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, batch_size);
-                    // ptr-ядра: позиции читаются из d_cur_pos[d]
-                    hipLaunchKernelGGL(qk_norm_rope_kv_batch_ptr_kernel, dim3(17, batch_size), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_cur_pos[d], 16, 1, max_slots, ROPE_THETA, RMS_EPS);
-                    hipLaunchKernelGGL(gated_attn_batch_f16_ptr_kernel, dim3(16, batch_size), dim3(512), 0, streams[d], d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d], d_cur_pos[d], 16, 1, max_slots);
-                    hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((2048 / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_attn_act_batch[d], d_attn_q8_tp[d], 2048);
-                    hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[d], L.attn_out, d_attn_q8_tp[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, batch_size);
-
-                    // AllReduce после Attention (barrier_idx = i * 2)
-                    comm.allreduce_q8_push_single(d, d_attn_part_batch[d], batch_size * HIDDEN_SIZE, i * 2, streams[d]);
-                    comm.allreduce_q8_pull_single(d, d_attn_part_batch[d], d_attn_sum_batch[d], batch_size * HIDDEN_SIZE, i * 2, streams[d]);
-
-                    // Post-Attention norm + FFN
-                    hipLaunchKernelGGL(fused_post_res_pre_norm_q8_kernel, dim3(batch_size), dim3(256), 0, streams[d],
-                                       d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_x_q8_tp[d], HIDDEN_SIZE, RMS_EPS);
-                    hipLaunchKernelGGL(fused_gate_up_swiglu_q4_w64_kernel, dim3((9984 + 3) / 4), dim3(256), 0, streams[d], L.ffn_gate, L.ffn_up, d_h_batch[d], d_fact_batch[d], 9984, HIDDEN_SIZE, batch_size);
-                    hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[d], L.ffn_down, d_fact_q8_tp[d], d_ffn_part_batch[d], HIDDEN_SIZE, 9984, batch_size);
-
-                    // AllReduce после FFN (barrier_idx = i * 2 + 1)
-                    comm.allreduce_q8_push_single(d, d_ffn_part_batch[d], batch_size * HIDDEN_SIZE, i * 2 + 1, streams[d]);
-                    comm.allreduce_q8_pull_single(d, d_ffn_part_batch[d], d_ffn_sum_batch[d], batch_size * HIDDEN_SIZE, i * 2 + 1, streams[d]);
-
-                    // Final norm для следующего слоя
-                    if (i + 1 < num_layers) {
-                        hipLaunchKernelGGL(fused_post_res_pre_norm_q8_kernel, dim3(batch_size), dim3(256), 0, streams[d],
-                                           d_ffn_sum_batch[d], shards[d].layers[i + 1].attn_norm, d_x_batch[d], shards[d].layers[i + 1].ffn_norm, d_x_q8_tp[d], HIDDEN_SIZE, RMS_EPS);
-                    }
-                }
-            };
-
-            // Захват/запуск двух независимых графов
-            for (int d = 0; d < 2; ++d) {
-                GLIM_HIP_CHECK(hipSetDevice(d));
-                if (!g_spec4_gpu_captured[d]) {
-                    hipGraph_t graph = nullptr;
-                    GLIM_HIP_CHECK(hipStreamBeginCapture(streams[d], hipStreamCaptureModeThreadLocal));
-                    run_single_gpu_layers(d);
-                    GLIM_HIP_CHECK(hipStreamEndCapture(streams[d], &graph));
-                    GLIM_HIP_CHECK(hipGraphInstantiate(&g_spec4_gpu_exec[d], graph, nullptr, nullptr, 0));
-                    GLIM_HIP_CHECK(hipGraphDestroy(graph));
-                    g_spec4_gpu_captured[d] = true;
-                }
-                GLIM_HIP_CHECK(hipGraphLaunch(g_spec4_gpu_exec[d], streams[d]));
-            }
-        } else {
-            // Fallback: прямой запуск run_layer_body для всех batch_size
-            run_layer_body(false);
-        }
+        // v1.7.1: Прямой запуск 52 слоёв без HIP Graph (Lock-Free Coherent B760 AllReduce)
+        // HIP Graph с PCIe spin-wait внутри графа ухудшает время шага с 46.0 мс до ~73 мс
+        // из-за планирования AQL-очередей при межкарточном поллинге.
+        run_layer_body(false);
 
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));

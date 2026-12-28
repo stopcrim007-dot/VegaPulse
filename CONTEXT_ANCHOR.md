@@ -105,6 +105,8 @@ Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch f
 9. **Удаление `apply_logit_scale_softcap_kernel` перед Top-16:** обрушивает acceptance DFlash-2 с 2.61–2.84 до 2.33 tok/step из-за раскалибровки порога `p_min`.
 10. **Увеличение `--max-draft` с `3` до `5` (`batch_size = 6`):** переключает GEMM с регистрового `2row_reg` на `2row_pf8` и замедляет генерацию с 48.4 до 32.97 tok/s. Оптимум: `--max-draft 3` (`batch_size = 4`).
 11. **Смешивание FP16 и Q8 KV-кэша в `bs=1` (`forward_token`):** переполняет 132-байтный слот `HybridKVCache`. Все пути должны работать через единый Q8-путь.
+12. **52-слойный HIP Graph с PCIe spin-wait внутри графа на ROCm 6.0:** ухудшает время шага с 46.0 мс до ~73 мс из-за планирования AQL-очередей при межкарточном поллинге. Прямой запуск ядер поверх Lock-Free Coherent B760 AllReduce быстрее.
+13. **`__builtin_amdgcn_update_dpp` (`row_shr`) для редукции GEMM на ROCm 6.0:** портит точность dot-product; использовать стандартный `__shfl_down(..., 64)`.
 
 ### Честное сравнение с llama-muse (llama.cpp-rocm7 + DFlash-2) на том же стенде
 
