@@ -193,11 +193,17 @@ public:
         return phys;
     }
 
-    // Освободить страницу
+    // Освободить страницу. Закэшированную страницу (с валидным hash в
+    // page_hash_of) НЕ возвращаем в общий пул free_pages — она остаётся
+    // кэшированной и вытесняемой через LRU (иначе возможен double-allocate:
+    // страница одновременно в free_pages и в page_cache).
     void free_page(int layer_idx, int phys) {
+        (void)layer_idx;
         if (ref_count[phys] > 0) ref_count[phys]--;
         if (ref_count[phys] == 0) {
-            free_pages.push_back(phys);
+            if (page_hash_of.find(phys) == page_hash_of.end()) {
+                free_pages.push_back(phys);
+            }
         }
     }
 
