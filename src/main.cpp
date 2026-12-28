@@ -295,6 +295,9 @@ int main(int argc, char** argv) {
             srv_drafter.target_feats_on_dev = true;
             srv_drafter.anchor_on_dev = true;
             engine.d_gpu0_topk_src = srv_drafter.d_block_norm + glimmer::HIDDEN_SIZE;
+            // v1.8.5: Zero-CPU Top-16 — lattice walk читает кандидатов из Coherent буфера engine
+            srv_drafter.cand_ids_hostmap = engine.h_topk_ids[0];
+            srv_drafter.cand_unary_hostmap = engine.h_topk_vals[0];
             engine.get_raw_token_embd(glimmer::DFLASH_MASK_TOKEN, srv_mask_embd);
         }
 
@@ -784,6 +787,9 @@ int main(int argc, char** argv) {
         drafter.target_feats_on_dev = true;
         engine.d_gpu0_topk_src = drafter.d_block_norm + glimmer::HIDDEN_SIZE;
         drafter.anchor_on_dev = true;
+        // v1.8.5: Zero-CPU Top-16 — lattice walk читает кандидатов из Coherent буфера engine
+        drafter.cand_ids_hostmap = engine.h_topk_ids[0];
+        drafter.cand_unary_hostmap = engine.h_topk_vals[0];
         engine.get_raw_token_embd(glimmer::DFLASH_MASK_TOKEN, mask_embd);
     }
 

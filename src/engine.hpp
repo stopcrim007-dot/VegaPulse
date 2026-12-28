@@ -96,6 +96,13 @@ public:
     __half *d_logits[2]{};
     std::vector<__half> h_logits_all;
 
+    // v1.8.5: Coherent Host-Mapped буферы Top-16 (Zero-CPU DFlash-2).
+    // compute_batch_topk16_from_hidden пишет финальные слитые top-16 кандидатов сюда;
+    // dflash_lattice_walk_kernel на GPU0 читает их zero-copy по PCIe (без hipMemcpyAsync H2D).
+    // hipHostMallocMapped | hipHostMallocCoherent — когерентно с L1/L2 обеих карт (инвариант 15).
+    int* h_topk_ids[2] = {nullptr, nullptr};      // [16 * 16] слитые ID кандидатов
+    float* h_topk_vals[2] = {nullptr, nullptr};   // [16 * 16] значения (unary scores) кандидатов
+
     // --- Speculative decoding: съём hidden_states целевых слоёв {2,14,26,38,50} ---
     static constexpr int NUM_TARGET_LAYERS = 5;
     static constexpr int TARGET_LAYERS[NUM_TARGET_LAYERS] = {2, 14, 26, 38, 50};
@@ -263,6 +270,13 @@ public:
             d_emb_full[d][1 - d] = peer_copy;
         }
         h_logits_all.resize(VOCAB_SIZE);
+
+        // v1.8.5: Coherent Host-Mapped буферы Top-16 (Zero-CPU DFlash-2).
+        // 16*16 = 256 слотов (max 5 позиций черновика * 16 кандидатов + запас).
+        for (int d = 0; d < 2; ++d) {
+            GLIM_HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&h_topk_ids[d]), 16 * 16 * sizeof(int), hipHostMallocMapped | hipHostMallocCoherent));
+            GLIM_HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&h_topk_vals[d]), 16 * 16 * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
+        }
 
         for (int d = 0; d < 2; ++d) {
             kv[d].init(d, num_layers, global_ctx);
@@ -551,6 +565,12 @@ public:
                     out_vals[b][k] = v0; out_ids[b][k] = h_ids[0][b * 16 + i0]; i0++;
                 } else {
                     out_vals[b][k] = v1; out_ids[b][k] = h_ids[1][b * 16 + i1]; i1++;
+                }
+                // v1.8.5: Zero-CPU — пишем слитый top-16 в Coherent Host-Mapped буфер,
+                // откуда dflash_lattice_walk_kernel на GPU0 читает его zero-copy (без H2D).
+                if (b < 16 && h_topk_ids[0] != nullptr && h_topk_vals[0] != nullptr) {
+                    h_topk_ids[0][b * 16 + k] = out_ids[b][k];
+                    h_topk_vals[0][b * 16 + k] = out_vals[b][k];
                 }
             }
         }
@@ -884,6 +904,11 @@ public:
             GLIM_HIP_CHECK(hipSetDevice(1));
             GLIM_HIP_CHECK(hipEventDestroy(graph_join_ev));
             graph_join_ev = nullptr;
+        }
+        // v1.8.5: освобождение Coherent Host-Mapped буферов Top-16
+        for (int d = 0; d < 2; ++d) {
+            if (h_topk_ids[d]) { GLIM_HIP_CHECK(hipHostFree(h_topk_ids[d])); h_topk_ids[d] = nullptr; }
+            if (h_topk_vals[d]) { GLIM_HIP_CHECK(hipHostFree(h_topk_vals[d])); h_topk_vals[d] = nullptr; }
         }
     }
 };

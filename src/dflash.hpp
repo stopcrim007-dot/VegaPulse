@@ -194,6 +194,12 @@ public:
     hipGraphExec_t g_draft_exec[17] = {};   // кэш графов по active_block (1..16)
     hipGraphExec_t g_enc_inject_exec = nullptr;  // v1.5.1: граф encode_inject_dev
 
+    // v1.8.5: Zero-CPU Top-16 — Coherent Host-Mapped указатели на слитые кандидаты движка.
+    // Если заданы, dflash_lattice_walk_kernel читает кандидатов zero-copy по PCIe
+    // (без hipMemcpyAsync HostToDevice в d_cand_ids/d_cand_unary). nullptr -> fallback на device-буферы.
+    const int* cand_ids_hostmap = nullptr;
+    const float* cand_unary_hostmap = nullptr;
+
     void load(const std::string& path) {
         GLIM_HIP_CHECK(hipSetDevice(gpu_id));
         std::ifstream f(path, std::ios::binary);
@@ -878,7 +884,7 @@ public:
             // 1. Async gate computation on GPU0 (no sync, no D2H copy)
             compute_gate_async(active_block);
 
-            // 2. Copy candidate IDs and unary scores to GPU0
+            // 2. Кандидаты и unary scores для ядра.
             std::vector<int> h_cand_flat((active_block - 1) * 16);
             std::vector<float> h_unary_flat((active_block - 1) * 16);
             for (int t = 1; t < active_block; ++t) {
@@ -887,12 +893,27 @@ public:
                     h_unary_flat[(t - 1) * 16 + j] = cand_unary[t][j];
                 }
             }
-            GLIM_HIP_CHECK(hipMemcpyAsync(d_cand_ids, h_cand_flat.data(), h_cand_flat.size() * sizeof(int), hipMemcpyHostToDevice, stream));
-            GLIM_HIP_CHECK(hipMemcpyAsync(d_cand_unary, h_unary_flat.data(), h_unary_flat.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+
+            // v1.8.5: Zero-CPU Top-16 — если задан Coherent Host-Mapped указатель движка,
+            // ядро читает кандидатов напрямую из host-памяти по PCIe (без hipMemcpyAsync H2D).
+            // compute_batch_topk16_from_hidden уже пишет сюда слитый top-16; перезаписываем
+            // h_cand_flat для надёжности (те же данные, независимость от пути topk).
+            const int* k_cand_ids = d_cand_ids;
+            const float* k_cand_unary = d_cand_unary;
+            if (cand_ids_hostmap != nullptr && cand_unary_hostmap != nullptr) {
+                std::memcpy(const_cast<int*>(cand_ids_hostmap), h_cand_flat.data(), h_cand_flat.size() * sizeof(int));
+                std::memcpy(const_cast<float*>(cand_unary_hostmap), h_unary_flat.data(), h_unary_flat.size() * sizeof(float));
+                k_cand_ids = cand_ids_hostmap;
+                k_cand_unary = cand_unary_hostmap;
+            } else {
+                // Fallback (test_dflash и т.п.): классический H2D в device-буферы
+                GLIM_HIP_CHECK(hipMemcpyAsync(d_cand_ids, h_cand_flat.data(), h_cand_flat.size() * sizeof(int), hipMemcpyHostToDevice, stream));
+                GLIM_HIP_CHECK(hipMemcpyAsync(d_cand_unary, h_unary_flat.data(), h_unary_flat.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+            }
 
             // 3. Launch lattice walk kernel on GPU0
             hipLaunchKernelGGL(dflash_lattice_walk_kernel, dim3(1), dim3(256), 0, stream,
-                               d_gate, selector_prev, selector_next, d_cand_ids, d_cand_unary,
+                               d_gate, selector_prev, selector_next, k_cand_ids, k_cand_unary,
                                anchor_id, active_block, p_min, d_walk_tokens, d_walk_count);
 
             // 4. Read back only token count and tokens (minimal D2H)
