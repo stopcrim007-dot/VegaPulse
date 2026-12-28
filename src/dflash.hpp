@@ -120,6 +120,20 @@ __global__ void swiglu_mul_f16_kernel(const __half*, const __half*, __half*, int
 __global__ void dflash_rope_ptr_kernel(__half*, const int*, float);
 __global__ void dflash_noncausal_attn_f16_ptr_kernel(const __half*, const __half*, const __half*, const __half*, const __half*, __half*, const int*, int, int);
 
+// v1.7.1: Selector Lattice Walk kernel (GPU0, dim3(1), dim3(256))
+__global__ void dflash_lattice_walk_kernel(
+    const __half* __restrict__ d_gate,
+    const __half* __restrict__ selector_prev,
+    const __half* __restrict__ selector_next,
+    const int* __restrict__ d_cand_ids,
+    const float* __restrict__ d_cand_unary,
+    int anchor_id,
+    int eval_block,
+    float p_min,
+    int* __restrict__ d_out_tokens,
+    int* __restrict__ d_out_count
+);
+
 class DFlashDrafter {
 public:
     // Загруженные тензоры
@@ -159,6 +173,12 @@ public:
     __half *d_conv_out = nullptr;   // [16, 6656] conv output
     __half *d_gate = nullptr;       // [16, 256] selector gate
     __half *d_logits = nullptr;     // [16, 202048] selector logits (опционально)
+
+    // v1.7.1: GPU0 buffers for Selector Lattice Walk kernel
+    int* d_cand_ids = nullptr;      // [16, 16] candidate IDs
+    float* d_cand_unary = nullptr;  // [16, 16] candidate unary scores
+    int* d_walk_tokens = nullptr;   // [16] output draft tokens
+    int* d_walk_count = nullptr;    // [1] output token count
 
     // Host buffers
     std::vector<__half> h_block_embd;
@@ -389,6 +409,12 @@ public:
         GLIM_HIP_CHECK(hipMalloc(&d_conv_out, 256 * HIDDEN_SIZE * sizeof(__half)));
         GLIM_HIP_CHECK(hipMalloc(&d_gate, DFLASH_BLOCK_SIZE * DFLASH_SELECTOR_RANK * sizeof(__half)));
 
+        // v1.7.1: GPU0 buffers for Selector Lattice Walk kernel
+        GLIM_HIP_CHECK(hipMalloc(&d_cand_ids, 16 * 16 * sizeof(int)));
+        GLIM_HIP_CHECK(hipMalloc(&d_cand_unary, 16 * 16 * sizeof(float)));
+        GLIM_HIP_CHECK(hipMalloc(&d_walk_tokens, 16 * sizeof(int)));
+        GLIM_HIP_CHECK(hipMalloc(&d_walk_count, sizeof(int)));
+
         // HIP Graph: device-буфер для pos_base/cache_len (ptr-ядра читают оттуда)
         GLIM_HIP_CHECK(hipMalloc(&d_pos_info, 2 * sizeof(int)));
 
@@ -422,6 +448,11 @@ public:
         if (d_conv_dyn) hipFree(d_conv_dyn);
         if (d_conv_out) hipFree(d_conv_out);
         if (d_gate) hipFree(d_gate);
+        // v1.7.1: free Selector Lattice Walk buffers
+        if (d_cand_ids) hipFree(d_cand_ids);
+        if (d_cand_unary) hipFree(d_cand_unary);
+        if (d_walk_tokens) hipFree(d_walk_tokens);
+        if (d_walk_count) hipFree(d_walk_count);
         if (d_pos_info) hipFree(d_pos_info);
         for (int b = 1; b <= 16; ++b) {
             if (g_draft_exec[b]) hipGraphExecDestroy(g_draft_exec[b]);
@@ -733,6 +764,23 @@ public:
         GLIM_HIP_CHECK(hipMemcpy(out_16x256, d_gate, active_block * DFLASH_SELECTOR_RANK * sizeof(__half), hipMemcpyDeviceToHost));
     }
 
+    // v1.7.1: Async gate computation WITHOUT hipStreamSynchronize and WITHOUT D2H copy
+    // Launches quantize + GEMM kernels on GPU0 stream, leaves d_gate on device for lattice walk kernel.
+    void compute_gate_async(int active_block) {
+        GLIM_HIP_CHECK(hipSetDevice(gpu_id));
+        // Q8×Q8 sdot4 GEMM for active_block 2..4 (same as compute_gate_from_dev)
+        if (active_block >= 2 && active_block <= 4 && selector_hidden_q8 != nullptr) {
+            hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, active_block), dim3(256), 0, stream,
+                               d_block_norm, d_q8_buf, HIDDEN_SIZE);
+            hipLaunchKernelGGL(gemm_q8_q8_2row_reg_kernel, dim3((DFLASH_SELECTOR_RANK + 7) / 8, (active_block + 3) / 4), dim3(256), 0, stream,
+                               selector_hidden_q8, d_q8_buf, d_gate, DFLASH_SELECTOR_RANK, HIDDEN_SIZE, active_block);
+        } else {
+            hipLaunchKernelGGL(dflash_f16_gemv_kernel, dim3((DFLASH_SELECTOR_RANK + 3) / 4), dim3(256), 0, stream,
+                               selector_hidden, d_block_norm, d_gate, DFLASH_SELECTOR_RANK, HIDDEN_SIZE, active_block);
+        }
+        // NO hipStreamSynchronize, NO hipMemcpy — d_gate stays on device
+    }
+
     // ------------------------------------------------------------------------
     // draft_block: полный цикл DFlash-2 (encoder + inject + decode + Selector Lattice Walk)
     // ------------------------------------------------------------------------
@@ -825,7 +873,40 @@ public:
         }
         active_block = eval_block;
 
-        // Проход по решётке 16x16 от позиции 1 до active_block - 1
+        // v1.7.1: GPU0 Selector Lattice Walk kernel (eliminates gate D2H sync and DDR4 walk)
+        if (topk_fn != nullptr && selector_prev != nullptr && selector_next != nullptr && active_block > 1) {
+            // 1. Async gate computation on GPU0 (no sync, no D2H copy)
+            compute_gate_async(active_block);
+
+            // 2. Copy candidate IDs and unary scores to GPU0
+            std::vector<int> h_cand_flat((active_block - 1) * 16);
+            std::vector<float> h_unary_flat((active_block - 1) * 16);
+            for (int t = 1; t < active_block; ++t) {
+                for (int j = 0; j < 16; ++j) {
+                    h_cand_flat[(t - 1) * 16 + j] = cand_ids[t][j];
+                    h_unary_flat[(t - 1) * 16 + j] = cand_unary[t][j];
+                }
+            }
+            GLIM_HIP_CHECK(hipMemcpyAsync(d_cand_ids, h_cand_flat.data(), h_cand_flat.size() * sizeof(int), hipMemcpyHostToDevice, stream));
+            GLIM_HIP_CHECK(hipMemcpyAsync(d_cand_unary, h_unary_flat.data(), h_unary_flat.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+
+            // 3. Launch lattice walk kernel on GPU0
+            hipLaunchKernelGGL(dflash_lattice_walk_kernel, dim3(1), dim3(256), 0, stream,
+                               d_gate, selector_prev, selector_next, d_cand_ids, d_cand_unary,
+                               anchor_id, active_block, p_min, d_walk_tokens, d_walk_count);
+
+            // 4. Read back only token count and tokens (minimal D2H)
+            int h_cnt = 0;
+            int h_toks[16] = {0};
+            GLIM_HIP_CHECK(hipMemcpyAsync(&h_cnt, d_walk_count, sizeof(int), hipMemcpyDeviceToHost, stream));
+            GLIM_HIP_CHECK(hipMemcpyAsync(h_toks, d_walk_tokens, 16 * sizeof(int), hipMemcpyDeviceToHost, stream));
+            GLIM_HIP_CHECK(hipStreamSynchronize(stream));
+
+            h_draft_tokens.assign(h_toks, h_toks + h_cnt);
+            return h_draft_tokens;
+        }
+
+        // Fallback: CPU lattice walk (when topk_fn or selectors not available)
         int pred_tok_id = anchor_id;
         for (int t = 1; t < active_block; ++t) {
             const __half* g_t = gate + t * DFLASH_SELECTOR_RANK;

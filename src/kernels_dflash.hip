@@ -473,4 +473,111 @@ __global__ void dflash_shard_topk16_stage2_kernel(
     }
 }
 
+// DFlash-2 Selector Lattice Walk kernel (v1.7.1)
+// Moves lattice walk from CPU (DDR4) to GPU0 to eliminate gate D2H sync.
+//
+// Invariant gfx906 (CONTEXT_ANCHOR.md items 13, 17):
+//   - Use standard __shfl_down(prod, o, 64) for wave64 reduction (NOT DPP row_shr).
+//   - NO early return before __syncthreads() — always pass all threads through barriers.
+//
+// Launch: dim3(1), dim3(256) on GPU0.
+// Thread r = threadIdx.x (0..255) holds component r of DFLASH_SELECTOR_RANK = 256.
+
+__global__ void dflash_lattice_walk_kernel(
+    const __half* __restrict__ d_gate,         // [eval_block, 256] on GPU0
+    const __half* __restrict__ selector_prev,  // [202048, 256] on GPU0
+    const __half* __restrict__ selector_next,  // [202048, 256] on GPU0
+    const int* __restrict__ d_cand_ids,        // [eval_block - 1, 16] on GPU0
+    const float* __restrict__ d_cand_unary,    // [eval_block - 1, 16] on GPU0
+    int anchor_id,
+    int eval_block,
+    float p_min,
+    int* __restrict__ d_out_tokens,            // [16] on GPU0
+    int* __restrict__ d_out_count              // [1] on GPU0
+) {
+    const int r = threadIdx.x;  // 0..255
+
+    __shared__ float s_wave[4];
+    __shared__ int s_state[2];  // [0] = stop flag, [1] = pred_tok_id
+
+    int pred_tok_id = anchor_id;
+    int out_cnt = 0;
+
+    // Loop over draft positions: t = 1 to eval_block - 1
+    for (int t = 1; t < eval_block; ++t) {
+        // Load gate and previous selector for component r
+        float g_r = __half2float(d_gate[t * 256 + r]);
+        float p_r = __half2float(selector_prev[static_cast<size_t>(pred_tok_id) * 256 + r]);
+        float cond_r = p_r * g_r;
+
+        // Local registers for 16 candidates
+        float scores[16];
+        int cids[16];
+        float max_s = -1e30f;
+        int best_k = 0;
+
+        // Inner loop: score 16 candidates
+        for (int j = 0; j < 16; ++j) {
+            int cid = d_cand_ids[(t - 1) * 16 + j];
+            float prod = __half2float(selector_next[static_cast<size_t>(cid) * 256 + r]) * cond_r;
+
+            // Wave64 reduction using standard __shfl_down (NOT DPP row_shr)
+            for (int o = 32; o > 0; o >>= 1) {
+                prod += __shfl_down(prod, o, 64);
+            }
+
+            // Cross-wave reduction via shared memory
+            if ((r & 63) == 0) {
+                s_wave[r >> 6] = prod;
+            }
+            __syncthreads();
+
+            // Thread 0 computes final dot product and updates best candidate
+            if (r == 0) {
+                float dot = s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3];
+                float sc = dot + d_cand_unary[(t - 1) * 16 + j];
+                scores[j] = sc;
+                cids[j] = cid;
+                if (sc > max_s) {
+                    max_s = sc;
+                    best_k = j;
+                }
+            }
+
+            // Barrier before next iteration (NO early return!)
+            __syncthreads();
+        }
+
+        // Thread 0 checks confidence threshold (identical to CPU version in dflash.hpp)
+        bool stop = false;
+        if (r == 0) {
+            if (p_min > 0.0f) {
+                float sum_exp = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    sum_exp += expf(scores[j] - max_s);
+                }
+                if (1.0f / sum_exp < p_min) {
+                    stop = true;
+                }
+            }
+            if (!stop) {
+                pred_tok_id = cids[best_k];
+                d_out_tokens[out_cnt++] = pred_tok_id;
+            }
+            // Broadcast stop and pred_tok_id to all threads via shared memory
+            s_state[0] = stop ? 1 : 0;
+            s_state[1] = pred_tok_id;
+        }
+        __syncthreads();
+
+        if (s_state[0]) break;
+        pred_tok_id = s_state[1];
+    }
+
+    // Write output count
+    if (r == 0) {
+        *d_out_count = out_cnt;
+    }
+}
+
 } // namespace glimmer
