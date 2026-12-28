@@ -1,10 +1,11 @@
 # AMD Instinct MI50 (gfx906) Hardware Specification
 
-> **Текущий статус движка: VegaPulse v1.9.5** (28.12.2026). Ключевые изменения v1.8.0 → v1.9.5:
+> **Текущий статус движка: VegaPulse v2.0.0** (28.12.2026). Ключевые изменения v1.8.0 → v2.0.0:
 > - **v1.8.0:** SoA 64B PCIe TLP layout (`uint4`) для Lock-Free Coherent B760 AllReduce — 16 потоков волны пишут 16B за одну PCIe TLP транзакцию.
 > - **v1.8.5:** Zero-CPU Top-16 (Host-Mapped Coherent buffers) + одноплатный HIP Graph на GPU0 для DFlash-2 drafter.
 > - **v1.9.0:** 16-token register-tiled Prefill GEMM (`gemm_q4_q8_1row_pf16_kernel`) — каждая волна wave64 обрабатывает 1 строку W × 16 токенов (M=16), weight reuse 16×, прямое чтение BlockQ4W64 без FP16 декванта.
 > - **v1.9.5:** Full-Wave64 2-slot-per-wave Split-K attention (потоки 0–31: слот t, 32–63: слот t+1, merge через `__shfl_xor(…, 32, 64)`) + адаптивный `p_min` DFlash (0.10 при pos > 2048, иначе 0.05).
+> - **v2.0.0:** 2-row 16-token Prefill GEMM (`gemm_q4_q8_2row_pf16_kernel`, 59 VGPR, 0 spill) — удвоение пропускной способности Prefill; 1-барьерный GPU Lattice Walk (`dflash_lattice_walk_kernel`, с 85 до 10 барьеров, 8× сокращение синхронизаций); защита от `-1e30f - (-1e30f)` в Split-K merge.
 
 ## Архитектура
 

@@ -253,11 +253,6 @@ __global__ void fused_pcie_allreduce_post_norm_kernel(
 }
 
 
-// ============================================================================
-// v1.6.0: Fused PCIe AllReduce (Q8 pull) + 2-Stage RMSNorm + Q8 Quantize
-// Убирает 103 запуска ядер и 103 прохода чтения/записи d_attn_sum_batch / d_ffn_sum_batch
-// за каждый спекулятивный шаг TP=2 (при batch_size = 2..4), снизив время шага на ~4–6 мс.
-
 class CommBackend {
 public:
     // v1.7.2: default constructor (нужен для GlimmerEngine)

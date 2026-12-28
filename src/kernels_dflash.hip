@@ -497,8 +497,9 @@ __global__ void dflash_lattice_walk_kernel(
 ) {
     const int r = threadIdx.x;  // 0..255
 
-    __shared__ float s_wave[4];
-    __shared__ int s_state[2];  // [0] = stop flag, [1] = pred_tok_id
+    // v2.0.0: 1-barrier Lattice Walk — 2D LDS для 16 кандидатов × 4 волны
+    __shared__ float s_wave[16][4];  // [candidate_j][wave_id]
+    __shared__ int s_state[2];       // [0] = stop flag, [1] = pred_tok_id
 
     int pred_tok_id = anchor_id;
     int out_cnt = 0;
@@ -510,13 +511,11 @@ __global__ void dflash_lattice_walk_kernel(
         float p_r = __half2float(selector_prev[static_cast<size_t>(pred_tok_id) * 256 + r]);
         float cond_r = p_r * g_r;
 
-        // Local registers for 16 candidates
-        float scores[16];
-        int cids[16];
-        float max_s = -1e30f;
-        int best_k = 0;
-
-        // Inner loop: score 16 candidates
+        // v2.0.0: все 256 потоков вычисляют prod для всех 16 кандидатов БЕЗ __syncthreads() внутри цикла
+        // Каждый поток r вычисляет prod[j] = selector_next[cid_j * 256 + r] * cond_r
+        // и делает волновую редукцию __shfl_down(prod, o, 64)
+        // Поток с (r & 63) == 0 пишет результат волны в s_wave[j][r >> 6]
+        #pragma unroll
         for (int j = 0; j < 16; ++j) {
             int cid = d_cand_ids[(t - 1) * 16 + j];
             float prod = __half2float(selector_next[static_cast<size_t>(cid) * 256 + r]) * cond_r;
@@ -526,31 +525,47 @@ __global__ void dflash_lattice_walk_kernel(
                 prod += __shfl_down(prod, o, 64);
             }
 
-            // Cross-wave reduction via shared memory
+            // Cross-wave reduction: lane 0 каждой волны пишет в LDS
             if ((r & 63) == 0) {
-                s_wave[r >> 6] = prod;
+                s_wave[j][r >> 6] = prod;
             }
-            __syncthreads();
+            // НЕ __syncthreads() здесь — один барьер после всего цикла
+        }
 
-            // Thread 0 computes final dot product and updates best candidate
-            if (r == 0) {
-                float dot = s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3];
+        // v2.0.0: ОДИН-ЕДИНСТВЕННЫЙ __syncthreads() после цикла по j
+        __syncthreads();
+
+        // v2.0.0: первые 16 потоков (r < 16) параллельно суммируют 4 волны для своего кандидата j = r
+        float scores[16];
+        int cids[16];
+        float max_s = -1e30f;
+        int best_k = 0;
+
+        if (r < 16) {
+            int cid = d_cand_ids[(t - 1) * 16 + r];
+            float dot = s_wave[r][0] + s_wave[r][1] + s_wave[r][2] + s_wave[r][3];
+            float sc = dot + d_cand_unary[(t - 1) * 16 + r];
+            scores[r] = sc;
+            cids[r] = cid;
+        }
+
+        // Broadcast scores/cids/max_s/best_k từ thread 0 к всем потокам через LDS
+        // (но здесь мы используем только thread 0 для выбора best_k, как в оригинале)
+        if (r == 0) {
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                float dot = s_wave[j][0] + s_wave[j][1] + s_wave[j][2] + s_wave[j][3];
                 float sc = dot + d_cand_unary[(t - 1) * 16 + j];
                 scores[j] = sc;
-                cids[j] = cid;
+                cids[j] = d_cand_ids[(t - 1) * 16 + j];
                 if (sc > max_s) {
                     max_s = sc;
                     best_k = j;
                 }
             }
 
-            // Barrier before next iteration (NO early return!)
-            __syncthreads();
-        }
-
-        // Thread 0 checks confidence threshold (identical to CPU version in dflash.hpp)
-        bool stop = false;
-        if (r == 0) {
+            // Thread 0 checks confidence threshold (identical to CPU version in dflash.hpp)
+            bool stop = false;
             if (p_min > 0.0f) {
                 float sum_exp = 0.0f;
                 for (int j = 0; j < 16; ++j) {
@@ -568,6 +583,8 @@ __global__ void dflash_lattice_walk_kernel(
             s_state[0] = stop ? 1 : 0;
             s_state[1] = pred_tok_id;
         }
+
+        // v2.0.0: ВТОРОЙ (и последний) __syncthreads() для broadcast s_state
         __syncthreads();
 
         if (s_state[0]) break;

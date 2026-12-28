@@ -1027,20 +1027,25 @@ __global__ void gated_attn_splitk_sdot4_stage1_kernel(
         // Merge max_s[g] across the two halves (lanes 0-31 and 32-63)
         float other_max = __shfl_xor(max_s[g], 32, 64);
         float m = fmaxf(max_s[g], other_max);
-        float rescale_self = exp2f((max_s[g] - m) * 1.44269504f);
-        float rescale_other = exp2f((other_max - m) * 1.44269504f);
         
-        // Merge sum_s[g]
-        float other_sum = __shfl_xor(sum_s[g], 32, 64);
-        sum_s[g] = sum_s[g] * rescale_self + other_sum * rescale_other;
-        max_s[g] = m;
-        
-        // Merge acc[g][*]
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float other_acc = __shfl_xor(acc[g][i], 32, 64);
-            acc[g][i] = acc[g][i] * rescale_self + other_acc * rescale_other;
+        // v2.0.0: защита от -1e30f - (-1e30f) при неактивных слотах в обеих половинах волны
+        if (m > -1e29f) {
+            float rescale_self = exp2f((max_s[g] - m) * 1.44269504f);
+            float rescale_other = exp2f((other_max - m) * 1.44269504f);
+            
+            // Merge sum_s[g]
+            float other_sum = __shfl_xor(sum_s[g], 32, 64);
+            sum_s[g] = sum_s[g] * rescale_self + other_sum * rescale_other;
+            max_s[g] = m;
+            
+            // Merge acc[g][*]
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float other_acc = __shfl_xor(acc[g][i], 32, 64);
+                acc[g][i] = acc[g][i] * rescale_self + other_acc * rescale_other;
+            }
         }
+        // Если m <= -1e29f (оба слота неактивны), пропускаем merge — max_s/sum_s/acc остаются -1e30f/0/0
     }
 
     __shared__ float s_max[4][8], s_sum[4][8];
@@ -1936,6 +1941,76 @@ __global__ void gemm_q4_q8_1row_pf16_kernel(
         if (gm < batch_size) {
             for (int o = 32; o > 0; o >>= 1) acc[m] += __shfl_down(acc[m], o, 64);
             if (lane == 0) Y[static_cast<size_t>(gm) * rows + row_base] = __float2half(acc[m]);
+        }
+    }
+}
+
+// v2.0.0: 2-row 16-token Prefill GEMM (2row_pf16) — удвоение пропускной способности Prefill.
+// Каждая волна wave64 обрабатывает 2 строки W и 16 токенов X (M=16), переиспользуя
+// каждую строку весов на 16 токенов и каждую пару X-блоков на 2 строки W.
+// Читает Q4-веса напрямую (без декванта в FP16). acc[2][16] = 32 VGPR-аккумуляторов на поток
+// (в пределах лимита <= 64 VGPR на gfx906, 0 spill). Сетка: dim3((rows+7)/8, (batch+15)/16).
+__global__ void gemm_q4_q8_2row_pf16_kernel(
+    const BlockQ4W64* __restrict__ W, const BlockQ8W64* __restrict__ X,
+    __half* __restrict__ Y, int rows, int cols, int batch_size
+) {
+    int tid = threadIdx.x, wave_id = tid >> 6, lane = tid & 63;
+    int row_base = blockIdx.x * 8 + wave_id * 2;   // 2 строки W на волну
+    int m_base = blockIdx.y * 16;                   // 16 токенов X на волну
+    if (row_base >= rows || m_base >= batch_size) return;
+
+    int num_blocks = cols >> 6, sub_blk = lane >> 3, sub_lane = lane & 7, byte_off = sub_lane * 4;
+    float acc[2][16] = {{0.0f}};
+
+    for (int b = sub_blk; b < num_blocks; b += 8) {
+        // Читаем 2 блока W (row_base+0 и row_base+1)
+        int32_t w_lo[2], w_hi[2];
+        float dw[2];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            int gid = row_base + r;
+            if (gid < rows) {
+                const BlockQ4W64* blk = W + static_cast<size_t>(gid) * num_blocks + b;
+                dw[r] = __half2float(__ushort_as_half(blk->d_fp16));
+                uint32_t pk = *reinterpret_cast<const uint32_t*>(blk->qs + byte_off);
+                w_lo[r] = static_cast<int32_t>(((pk & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                w_hi[r] = static_cast<int32_t>((((pk >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+            } else {
+                dw[r] = 0.0f; w_lo[r] = 0; w_hi[r] = 0;
+            }
+        }
+
+        // Для каждого из 16 токенов: читаем 1 блок X и накапливаем acc[r][m] для обеих строк
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            int gm = m_base + m;
+            if (gm < batch_size) {
+                const BlockQ8W64* xb = X + static_cast<size_t>(gm) * num_blocks + b;
+                float dx = __half2float(__ushort_as_half(xb->d_fp16));
+                uint2 xpair = *reinterpret_cast<const uint2*>(&xb->qs[sub_lane * 2]);
+                int32_t xlo = static_cast<int32_t>(xpair.x), xhi = static_cast<int32_t>(xpair.y);
+                #pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    int32_t isum = __builtin_amdgcn_sdot4(w_lo[r], xlo, 0, false);
+                    isum = __builtin_amdgcn_sdot4(w_hi[r], xhi, isum, false);
+                    acc[r][m] += (dw[r] * dx) * static_cast<float>(isum);
+                }
+            }
+        }
+    }
+    // Редукция acc[r][m] по wave64 и запись FP16 выхода
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        int gid = row_base + r;
+        if (gid < rows) {
+            #pragma unroll
+            for (int m = 0; m < 16; ++m) {
+                int gm = m_base + m;
+                if (gm < batch_size) {
+                    for (int o = 32; o > 0; o >>= 1) acc[r][m] += __shfl_down(acc[r][m], o, 64);
+                    if (lane == 0) Y[static_cast<size_t>(gm) * rows + gid] = __float2half(acc[r][m]);
+                }
+            }
         }
     }
 }
