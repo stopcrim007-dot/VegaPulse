@@ -1846,6 +1846,57 @@ __global__ void gemm_q4_q8_2row_pf8_kernel(
     }
 }
 
+// v1.9.0: 16-строчное Prefill GEMM (1row_pf16) — удвоение скорости Prefill.
+// Каждая волна wave64 обрабатывает 1 строку W и 16 токенов X (M=16), переиспользуя
+// каждую строку весов на 16 токенов. Читает Q4-веса напрямую (без декванта в FP16,
+// как в rocBLAS-пути gemm_prefill_rocblas). acc[16] = 16 VGPR-аккумуляторов на поток
+// (в пределах лимита <= 64 VGPR на gfx906, 0 spill). Сетка: dim3((rows+3)/4, (batch+15)/16).
+__global__ void gemm_q4_q8_1row_pf16_kernel(
+    const BlockQ4W64* __restrict__ W, const BlockQ8W64* __restrict__ X,
+    __half* __restrict__ Y, int rows, int cols, int batch_size
+) {
+    int tid = threadIdx.x, wave_id = tid >> 6, lane = tid & 63;
+    int row_base = blockIdx.x * 4 + wave_id;   // 1 строка W на волну
+    int m_base = blockIdx.y * 16;              // 16 токенов X на волну
+    if (row_base >= rows || m_base >= batch_size) return;
+
+    int num_blocks = cols >> 6, sub_blk = lane >> 3, sub_lane = lane & 7, byte_off = sub_lane * 4;
+    float acc[16] = {0.0f};
+
+    for (int b = sub_blk; b < num_blocks; b += 8) {
+        // 1 раз читаем блок W (переиспользуется на все 16 токенов)
+        const BlockQ4W64* blk = W + static_cast<size_t>(row_base) * num_blocks + b;
+        float dw = __half2float(__ushort_as_half(blk->d_fp16));
+        uint32_t pk = *reinterpret_cast<const uint32_t*>(blk->qs + byte_off);
+        int32_t w_lo = static_cast<int32_t>(((pk & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+        int32_t w_hi = static_cast<int32_t>((((pk >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+
+        // Для каждого из 16 токенов: читаем BlockQ8W64 и накапливаем acc[m]
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            int gm = m_base + m;
+            if (gm < batch_size) {
+                const BlockQ8W64* xb = X + static_cast<size_t>(gm) * num_blocks + b;
+                float dx = __half2float(__ushort_as_half(xb->d_fp16));
+                uint2 xpair = *reinterpret_cast<const uint2*>(&xb->qs[sub_lane * 2]);
+                int32_t xlo = static_cast<int32_t>(xpair.x), xhi = static_cast<int32_t>(xpair.y);
+                int32_t isum = __builtin_amdgcn_sdot4(w_lo, xlo, 0, false);
+                isum = __builtin_amdgcn_sdot4(w_hi, xhi, isum, false);
+                acc[m] += (dw * dx) * static_cast<float>(isum);
+            }
+        }
+    }
+    // Редукция acc[m] по wave64 и запись FP16 выхода
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        int gm = m_base + m;
+        if (gm < batch_size) {
+            for (int o = 32; o > 0; o >>= 1) acc[m] += __shfl_down(acc[m], o, 64);
+            if (lane == 0) Y[static_cast<size_t>(gm) * rows + row_base] = __float2half(acc[m]);
+        }
+    }
+}
+
 __global__ void fused_qkvg_2row_pf8_kernel(
     const BlockQ4W64* __restrict__ wq, const BlockQ4W64* __restrict__ wk,
     const BlockQ4W64* __restrict__ wv, const BlockQ4W64* __restrict__ wg,

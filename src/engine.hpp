@@ -63,6 +63,7 @@ __global__ void fused_rmsnorm_quantize_q8_kernel(const __half*, const float*, Bl
 __global__ void fused_post_res_pre_norm_q8_kernel(const __half*, const float*, __half*, const float*, BlockQ8W64*, int, float);
 __global__ void embed_lookup_rmsnorm_kernel(const __half*, const __half*, const int*, __half*, int, int, float);
 __global__ void gemm_q4_q8_2row_pf8_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
+__global__ void gemm_q4_q8_1row_pf16_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
 __global__ void fused_qkvg_2row_pf8_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ8W64*, __half*, __half*, __half*, __half*, int, int, int, int, int);
 __global__ void fused_swiglu_quantize_q8_kernel(const __half*, const __half*, BlockQ8W64*, int);
 __global__ void gemm_q4_q8_2row_reg_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
@@ -630,10 +631,12 @@ public:
                 const auto& L = shards[d].layers[i];
                 hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(count), dim3(256), 0, streams[d], d_x_batch[d], L.attn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
                 if (count >= 32) {
-                    gemm_prefill_rocblas(d, L.attn_q, d_h_batch[d], d_q_batch[d], 2048, HIDDEN_SIZE, count);
-                    gemm_prefill_rocblas(d, L.attn_k, d_h_batch[d], d_k_batch[d], 128, HIDDEN_SIZE, count);
-                    gemm_prefill_rocblas(d, L.attn_v, d_h_batch[d], d_v_batch[d], 128, HIDDEN_SIZE, count);
-                    gemm_prefill_rocblas(d, L.attn_gate, d_h_batch[d], d_gate_batch[d], 2048, HIDDEN_SIZE, count);
+                    // v1.9.0: Q4×Q8 16-token GEMM вместо rocBLAS (убирает деквант весов в FP16 при каждом вызове)
+                    hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, count), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
+                    hipLaunchKernelGGL(gemm_q4_q8_1row_pf16_kernel, dim3((2048 + 3) / 4, (count + 15) / 16), dim3(256), 0, streams[d], L.attn_q, d_x_q8_tp[d], d_q_batch[d], 2048, HIDDEN_SIZE, count);
+                    hipLaunchKernelGGL(gemm_q4_q8_1row_pf16_kernel, dim3((128 + 3) / 4, (count + 15) / 16), dim3(256), 0, streams[d], L.attn_k, d_x_q8_tp[d], d_k_batch[d], 128, HIDDEN_SIZE, count);
+                    hipLaunchKernelGGL(gemm_q4_q8_1row_pf16_kernel, dim3((128 + 3) / 4, (count + 15) / 16), dim3(256), 0, streams[d], L.attn_v, d_x_q8_tp[d], d_v_batch[d], 128, HIDDEN_SIZE, count);
+                    hipLaunchKernelGGL(gemm_q4_q8_1row_pf16_kernel, dim3((2048 + 3) / 4, (count + 15) / 16), dim3(256), 0, streams[d], L.attn_gate, d_x_q8_tp[d], d_gate_batch[d], 2048, HIDDEN_SIZE, count);
                 } else if (count >= 2) {
                     hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, count), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
                     hipLaunchKernelGGL(fused_qkvg_2row_pf8_kernel, dim3((4352 + 7) / 8, (count + 7) / 8), dim3(256), 0, streams[d], L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8_tp[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, count);
@@ -647,7 +650,9 @@ public:
                     d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d],
                     d_attn_split_max[d], d_attn_split_sum[d], d_attn_split_acc[d], streams[d]);
                 if (count >= 32) {
-                    gemm_prefill_rocblas(d, L.attn_out, d_attn_act_batch[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, count);
+                    // v1.9.0: Q4×Q8 16-token GEMM вместо rocBLAS
+                    hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((2048 / 64 + 3) / 4, count), dim3(256), 0, streams[d], d_attn_act_batch[d], d_attn_q8_tp[d], 2048);
+                    hipLaunchKernelGGL(gemm_q4_q8_1row_pf16_kernel, dim3((HIDDEN_SIZE + 3) / 4, (count + 15) / 16), dim3(256), 0, streams[d], L.attn_out, d_attn_q8_tp[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, count);
                 } else if (count >= 2) {
                     hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((2048 / 64 + 3) / 4, count), dim3(256), 0, streams[d], d_attn_act_batch[d], d_attn_q8_tp[d], 2048);
                     hipLaunchKernelGGL(gemm_q4_q8_2row_pf8_kernel, dim3((HIDDEN_SIZE + 7) / 8, (count + 7) / 8), dim3(256), 0, streams[d], L.attn_out, d_attn_q8_tp[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, count);
@@ -661,10 +666,12 @@ public:
                 const auto& L = shards[d].layers[i];
                 hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(count), dim3(256), 0, streams[d], d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
                 if (count >= 32) {
-                    gemm_prefill_rocblas(d, L.ffn_gate, d_h_batch[d], d_fact_batch[d], 9984, HIDDEN_SIZE, count);
-                    gemm_prefill_rocblas(d, L.ffn_up, d_h_batch[d], d_up_batch[d], 9984, HIDDEN_SIZE, count);
-                    hipLaunchKernelGGL(swiglu_mul_f16_kernel, dim3((count * 9984 + 255) / 256), dim3(256), 0, streams[d], d_fact_batch[d], d_up_batch[d], d_fact_batch[d], count * 9984);
-                    gemm_prefill_rocblas(d, L.ffn_down, d_fact_batch[d], d_ffn_part_batch[d], HIDDEN_SIZE, 9984, count);
+                    // v1.9.0: Q4×Q8 16-token GEMM вместо rocBLAS
+                    hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, count), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
+                    hipLaunchKernelGGL(gemm_q4_q8_1row_pf16_kernel, dim3((9984 + 3) / 4, (count + 15) / 16), dim3(256), 0, streams[d], L.ffn_gate, d_x_q8_tp[d], d_fact_batch[d], 9984, HIDDEN_SIZE, count);
+                    hipLaunchKernelGGL(gemm_q4_q8_1row_pf16_kernel, dim3((9984 + 3) / 4, (count + 15) / 16), dim3(256), 0, streams[d], L.ffn_up, d_x_q8_tp[d], d_up_batch[d], 9984, HIDDEN_SIZE, count);
+                    hipLaunchKernelGGL(fused_swiglu_quantize_q8_kernel, dim3((9984 / 64 + 3) / 4, count), dim3(256), 0, streams[d], d_fact_batch[d], d_up_batch[d], d_fact_q8_tp[d], 9984);
+                    hipLaunchKernelGGL(gemm_q4_q8_1row_pf16_kernel, dim3((HIDDEN_SIZE + 3) / 4, (count + 15) / 16), dim3(256), 0, streams[d], L.ffn_down, d_fact_q8_tp[d], d_ffn_part_batch[d], HIDDEN_SIZE, 9984, count);
                 } else if (count >= 2) {
                     hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, count), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
                     hipLaunchKernelGGL(gemm_q4_q8_2row_pf8_kernel, dim3((9984 + 7) / 8, (count + 7) / 8), dim3(256), 0, streams[d], L.ffn_gate, d_x_q8_tp[d], d_fact_batch[d], 9984, HIDDEN_SIZE, count);
