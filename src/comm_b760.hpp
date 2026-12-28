@@ -140,6 +140,8 @@ __global__ void comm_push_q8_to_host_kernel(
     // v1.7.0: lock-free синхронизация — последний блок сигналит peer
     // v1.7.1: FIXED — все блоки (даже с blk >= num_blocks) доходят сюда
     __syncthreads();  // Все потоки блока завершили запись
+    // v1.7.5: Сброс L1-кэша перед сигнализацией peer (чтобы данные ушли в Host-Mapped RAM)
+    __builtin_amdgcn_buffer_wbinvl1_vol();
     __threadfence_system();  // Гарантируем видимость записи для peer GPU
     
     if (tid == 0) {
@@ -195,6 +197,8 @@ __global__ void comm_pull_q8_and_reduce_kernel(
             }
         }
         __syncthreads();  // Все потоки блока ждут, пока tid == 0 не увидит flag
+        // v1.7.5: Сброс L1-кэша после получения сигнала готовности данных
+        __builtin_amdgcn_buffer_wbinvl1_vol();
 
         // Поток lane == 0 читает масштаб и раздаёт всей волне
         float d = 0.0f;
@@ -300,8 +304,8 @@ public:
 
         if (!can_peer) {
             // Режим для десdesktopных плат (B760 x16+x4): Zero-Copy через системную RAM
-            GLIM_HIP_CHECK(hipHostMalloc(&h_buf[0], max_bytes, hipHostMallocMapped | hipHostMallocNonCoherent));
-            GLIM_HIP_CHECK(hipHostMalloc(&h_buf[1], max_bytes, hipHostMallocMapped | hipHostMallocNonCoherent));
+            GLIM_HIP_CHECK(hipHostMalloc(&h_buf[0], max_bytes, hipHostMallocMapped | hipHostMallocCoherent));
+            GLIM_HIP_CHECK(hipHostMalloc(&h_buf[1], max_bytes, hipHostMallocMapped | hipHostMallocCoherent));
             
             // v1.7.0: Lock-free atomic PCIe AllReduce — sync-флаги (104 слота, stride=16 uint32_t = 64 байта)
             int num_sync_slots = 104;  // HIDDEN_SIZE / 64 = 6656 / 64 = 104
