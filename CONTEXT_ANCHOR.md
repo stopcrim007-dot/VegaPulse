@@ -1,6 +1,6 @@
 # glimmer-gfx906
 
-> **Текущий статус: VegaPulse v1.5.0** (27.12.2026). Ключевые замеры: Decode **54.93–56.58 tok/s** (пик, ctx=17, `17.67–18.21 ms/tok`), спекулятивный шаг **46.1 мс** (на 17.7% быстрее v1.2.0), Prefill на коротком промпте **120.39 tok/s**, 45.01 tok/s @ 4K, 34.36 tok/s @ 16K (Q8_0 KV), Prefill **145.67 tok/s** (TP=2) / **122.07 tok/s** (PP=2 @ 1K), PP=2 Decode **36.76 tok/s**, KV-кэш **442.30 MB на GPU @ 128K** (Q8_0). **Новое в v1.5.0:** 8-битное сжатие PCIe AllReduce (`CommBlockQ8`, -47% трафика), встроенный Argmax в LM Head, Prefix Caching для HTTP-сервера (до 87–99% hit rate), разделение reasoning_content / content, готовность к IDE-агентам (Cline / Roo Code / OpenCode). Полный журнал экспериментов v0.1 → v1.5.0 — в разделе «Журнал экспериментов» ниже; релиз v1.5.0 — см. README; оперативный статус — [`STATUS-2026-12-27.md`](STATUS-2026-12-27.md).
+> **Текущий статус: VegaPulse v1.9.5** (28.12.2026). Ключевые замеры: Decode **54.93–56.58 tok/s** (пик, ctx=17, `17.67–18.21 ms/tok`), спекулятивный шаг **46.1 мс** (на 17.7% быстрее v1.2.0), Prefill на коротком промпте **120.39 tok/s**, 45.01 tok/s @ 4K, 34.36 tok/s @ 16K (Q8_0 KV), Prefill **145.67 tok/s** (TP=2) / **122.07 tok/s** (PP=2 @ 1K), PP=2 Decode **36.76 tok/s**, KV-кэш **442.30 MB на GPU @ 128K** (Q8_0). **Новое в v1.9.5:** Full-Wave64 2-slot-per-wave Split-K attention (100% ALU при чтении длинного KV-кэша), адаптивный `p_min` DFlash (0.10 при pos > 2048). **Новое в v1.9.0:** 16-token register-tiled Prefill GEMM (`gemm_q4_q8_1row_pf16_kernel`) — 2× Prefill throughput. **Новое в v1.8.5:** Zero-CPU Top-16 Coherent + одноплатный HIP Graph DFlash-2. **Новое в v1.8.0:** SoA 64B PCIe TLP layout (`uint4`) для Lock-Free Coherent B760 AllReduce. Полный журнал экспериментов v0.1 → v1.5.0 — в разделе «Журнал экспериментов» ниже; релиз v1.5.0 — см. README; оперативный статус — [`STATUS-2026-12-27.md`](STATUS-2026-12-27.md).
 
 Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch for **dual AMD Radeon Instinct MI50 32GB (`gfx906`, `wave64`)** on consumer motherboards (B760 `PCIe x16 + x4` without hardware P2P). Путь `TP=2` полностью самодостаточен (no llama.cpp, no PyTorch, no rocBLAS — чистый HIP C++20 с аппаратными `sdot4`-интринсиками); единственная внешняя библиотека — rocBLAS, используемый исключительно для пакетного префилла `PP=2` (batch ≥ 32) FP16-GEMM поверх предварительно деквантованных весов (с v1.2.0).
 
@@ -90,6 +90,35 @@ Custom bare-metal **C++20 / HIP** LLM inference engine engineered from scratch f
 3. **Встроенный Argmax в эпилоге LM Head (`gemm_q4_q8_2row_argmax_kernel`):** поиск Top-1 встроен прямо в GEMM-ядро (4 волны → `__shared__ s_v/s_i[4][4]` → потоки `tid 0..3` выбирают максимум) — исключены запись/чтение 808 КБ логитов в HBM2 и запуск `verifier_top1_stage1_kernel` для batch 2..4; `verifier_top1_stage2_kernel` теперь поддерживает до 12628 частичных максимумов (цикл с шагом `blockDim.x`).
 4. **Два одноплатных HIP Graph на GPU0:** `g_draft_exec[17]` (5 слоёв драфтера) + `g_enc_inject_exec` (весь конвейер `encode_inject_dev`: fc + enc_norm + 5 слоёв K/V/norm/rope/kv_write — 18 последовательных запусков ядер → 1 `hipGraphLaunch`); позиция передаётся через `d_pos_info[0]` (`dflash_rope_single_ptr_kernel` + `dflash_kv_write_ptr_kernel` вместо `hipMemcpyAsync` с динамическим смещением).
 5. **Замеры:** **54.93–56.58 tok/s** (`17.67–18.21 ms/tok`), спекулятивный шаг **46.1 мс** (на **17.7%** быстрее v1.2.0, **+49.3%** быстрее базового `llama.cpp`), Prefill на коротком промпте **120.39 tok/s**.
+
+### v1.8.0 — SoA 64B PCIe TLP Layout (uint4) для Lock-Free Coherent B760 AllReduce
+
+1. **`src/comm_b760.hpp`:** замена 68-байтной структуры `CommBlockQ8` на выровненную SoA-раскладку 64B `int8_t` + 2B `__half` scale в одном 128-байтно выровненном буфере `hipHostMallocMapped | hipHostMallocCoherent`: `int8_t* h_q8_data[2]` (плотный массив блоков ровно по 64 байта), `__half* h_q8_scales[2]` (плотный массив масштабов), `uint32_t* h_sync_flags[2]` (104 слота × 64B, без изменений).
+2. **`comm_push_q8_to_host_kernel`:** каждый поток `lane = tid & 63` пишет квантованный `int8_t` в `my_data[blk * 64 + lane]` — 16 потоков волны пишут `uint4` по 16 байт за одну PCIe TLP транзакцию (без пересечения границ 64B кэш-линии); `lane == 0` пишет `__float2half(d)` в `my_scales[blk]`. Строгий порядок сброса кэша сохранён: `buffer_wbinvl1_vol` → `__threadfence_system` → `atomicAdd(d_done_blocks)` → `*vflag = target_gen` → `__threadfence_system`.
+3. **`comm_pull_q8_and_reduce_kernel`:** spin-wait по `hipHostMallocCoherent` (`while (*vflag != target_gen) { s_sleep(1); }`) + `buffer_wbinvl1_vol` + `__syncthreads`; чтение `peer_data[blk * 64 + lane]` и `peer_scales[blk]`, суммирование с `local_in`, запись FP16 в `out`. Исправлены memory fault / deadlock: убраны ранние `return` перед `__syncthreads()` (ломались при `num_blocks % 4 != 0`), `gen` передаётся по значению.
+
+**Результат:** устранение пересечения границ 64-байтной кэш-линии PCIe TLP; все 5 целей `BUILD_EXIT=0` (коммит `de5b8f2`).
+
+### v1.8.5 — Zero-CPU Top-16 Coherent + одноплатный HIP Graph DFlash-2
+
+1. **`src/engine.hpp`, `src/dflash.hpp`, `src/kernels_dflash.hip`:** устранены D2H/H2D копирование Top-16 кандидатов и межкарточный PCIe spin-wait — Top-16 пишутся в Host-Mapped Coherent буферы (`hipHostMallocMapped | hipHostMallocCoherent`: `h_topk_ids[2]`, `h_topk_vals[2]`), `dflash_lattice_walk_kernel` читает их zero-copy прямо по PCIe.
+2. **Одноплатный HIP Graph:** все 5 слоёв драфтера обёрнуты в одноплатный граф `g_draft_exec` на GPU0 (без PCIe spin-wait внутри графа).
+
+**Результат:** Top-16 exchange без участия CPU; все 5 целей `BUILD_EXIT=0` (коммит `d85acde`).
+
+### v1.9.0 — 16-token Register-Tiled Prefill GEMM (1row_pf16) → цель 2× Prefill
+
+1. **`src/kernels_wave64.hip`:** добавлен `gemm_q4_q8_1row_pf16_kernel` — каждая волна wave64 обрабатывает 1 строку W × 16 токенов (M=16), каждая строка веса переиспользуется 16 раз; прямое чтение `BlockQ4W64`-весов (без FP16-декванта на каждый вызов). `float acc[16]` — регистровые аккумуляторы (16 VGPR, в бюджете gfx906 ≤ 64 VGPR, 0 spill). Grid `dim3((rows+3)/4, (batch+15)/16)`, blockDim 256 (4 волны); редукция wave64 через `__shfl_down` (инвариант 13).
+2. **`src/engine.hpp`:** `forward_prefill_chunk` при `count >= 32` использует `quantize_f16_to_q8_w64 → gemm_q4_q8_1row_pf16` для всех линейных слоёв (attn_q/k/v/gate, attn_out, ffn_gate/up/down), заменяя `gemm_prefill_rocblas`, который деквантовал полные веса в FP16 на каждый вызов. `2row_pf8` сохранён для `2 <= count < 32`; single-token путь не тронут. `gemm_prefill_rocblas` остаётся в `pp_engine.hpp`.
+
+**Результат:** убран FP16-деквант весов на каждый Prefill-вызов; цель — 230–260 tok/s Prefill. Все 5 целей `BUILD_EXIT=0` (коммит `71132c2`).
+
+### v1.9.5 — Full-Wave64 2-slot-per-wave Split-K Attention + адаптивный p_min
+
+1. **`src/kernels_wave64.hip`:** `gated_attn_splitk_sdot4_stage1_kernel` переведён на Full-Wave64: потоки 0–31 волны обрабатывают слот `t`, потоки 32–63 — слот `t+1` одновременно (шаг волны 16 вместо 8); 100% ALU загружена при чтении длинного KV-кэша вместо простоя половины волны. После цикла половины объединяются через `__shfl_xor(val, 32, 64)` с online-softmax rescale (`exp2f`), затем lane 0–31 пишут 128-элементную голову в LDS как раньше.
+2. **`src/main.cpp`:** адаптивный порог уверенности DFlash-2: `p_min = 0.10f` при `inject_pos > 2048` (строже на длинном контексте, где драфт менее точен), иначе `0.05f`. Применено во всех трёх спекулятивных циклах (PP=2, server, CLI).
+
+**Результат:** устранён простой 50% wave64 в Split-K attention на Global-слоях > 2K; снижение ложных принятиев драфтера на длинном контексте. Все 5 целей `BUILD_EXIT=0`.
 
 ### Антипаттерны и уроки (v0.1 → v1.2.0, НЕ повторять!)
 

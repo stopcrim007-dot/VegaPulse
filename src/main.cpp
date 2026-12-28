@@ -227,8 +227,10 @@ int main(int argc, char** argv) {
                 int inject_pos = pp_engine.kv[0].cur_seq_len;
                 pp_engine.get_raw_token_embd(cur_tok, anchor_embd);
                 // Full DFlash-2 window: block_size = 16 (1 anchor + up to 15 draft)
+                // v1.9.5: адаптивный p_min — строже на длинном контексте (> 2K)
                 auto draft = drafter.draft_block(pp_engine.h_hidden_snap.data(), anchor_embd.data(),
-                                                 mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, max_draft);
+                                                 mask_embd.data(), inject_pos, cur_tok, lm_cb,
+                                                 inject_pos > 2048 ? 0.10f : 0.05f, max_draft);
                 int n_acc = pp_engine.forward_speculative(cur_tok, draft, accepted);
 
                 // EMA-трекинг эффективности драфтера (n_acc >= 1 всегда: верифицированный токен)
@@ -640,8 +642,10 @@ int main(int argc, char** argv) {
 
                     int inject_pos = engine.kv[0].cur_seq_len;
                     const __half* anchor_dev = engine.get_raw_token_embd_dev0_ptr(cur_tok);
+                    // v1.9.5: адаптивный p_min — строже на длинном контексте (> 2K)
                     auto draft = srv_drafter.draft_block(engine.d_hidden_snap[0], anchor_dev,
-                                                         srv_mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, max_draft);
+                                                         srv_mask_embd.data(), inject_pos, cur_tok, lm_cb,
+                                                         inject_pos > 2048 ? 0.10f : 0.05f, max_draft);
                     int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
 
                     // EMA-трекинг эффективности драфтера (n_acc >= 1 всегда: верифицированный токен)
@@ -868,8 +872,10 @@ int main(int argc, char** argv) {
             int inject_pos = engine.kv[0].cur_seq_len;
             const __half* anchor_dev = engine.get_raw_token_embd_dev0_ptr(cur_tok);
 
+            // v1.9.5: адаптивный p_min — строже на длинном контексте (> 2K)
             auto draft = drafter.draft_block(engine.d_hidden_snap[0], anchor_dev,
-                                             mask_embd.data(), inject_pos, cur_tok, lm_cb, 0.05f, max_draft);
+                                             mask_embd.data(), inject_pos, cur_tok, lm_cb,
+                                             inject_pos > 2048 ? 0.10f : 0.05f, max_draft);
             int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
 
             // EMA-трекинг эффективности драфтера (n_acc >= 1 всегда: верифицированный токен)

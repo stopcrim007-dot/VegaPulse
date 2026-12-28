@@ -909,11 +909,15 @@ __global__ void gated_attn_splitk_sdot4_stage1_kernel(
     float q_scale[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float max_s[4], sum_s[4], acc[4][4];
 
-    if (lane < 32) {
+    // v1.9.5: Full-Wave64 — 2 слота на волну (потоки 0-31: слот t, потоки 32-63: слот t+1)
+    int half_lane = lane & 31;   // 0..31 — позиция int32 внутри 128-элементной головы
+    int slot_sub = lane >> 5;    // 0 для потоков 0..31, 1 для потоков 32..63
+
+    if (half_lane < 32) {
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
             int q_h = q_h_base + g;
-            size_t q_off = (static_cast<size_t>(b) * n_q_heads + q_h) * 128 + lane * 4;
+            size_t q_off = (static_cast<size_t>(b) * n_q_heads + q_h) * 128 + half_lane * 4;
             float qv[4];
             float amax = 0.0f;
             #pragma unroll
@@ -950,21 +954,26 @@ __global__ void gated_attn_splitk_sdot4_stage1_kernel(
         reinterpret_cast<const int8_t*>(k_cache) + th * 128
     );
 
-    for (int t = t_start + wave_id; t < t_end; t += 8) {
+    // v1.9.5: Full-Wave64 2-slot-per-wave — 100% ALU загружена при чтении длинного KV-кэша
+    for (int t_base = t_start + wave_id * 2; t_base < t_end; t_base += 16) {
+        // Поток 0..31: слот t_base, поток 32..63: слот t_base + 1
+        int t = t_base + slot_sub;
+        bool active = (t < t_end);
+
         size_t hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kv_h;
         float2 s2 = __half22float2(sc[hidx]);
         float k_scale = s2.x * inv_sqrt_d;
         float v_scale = s2.y;
 
         int32_t k_pack = 0;
-        if (lane < 32) {
-            k_pack = kb[hidx * 32 + lane];
+        if (active) {
+            k_pack = kb[hidx * 32 + half_lane];
         }
 
         float w[4];
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            if (lane < 32) {
+            if (active) {
                 int32_t idot = __builtin_amdgcn_sdot4(q_pack[g], k_pack, 0, false);
                 for (int o = 16; o > 0; o >>= 1) {
                     idot += __shfl_xor(idot, o, 32);
@@ -984,8 +993,8 @@ __global__ void gated_attn_splitk_sdot4_stage1_kernel(
             }
         }
 
-        if (lane < 32) {
-            int32_t v_pack = vb[hidx * 32 + lane];
+        if (active) {
+            int32_t v_pack = vb[hidx * 32 + half_lane];
             int8_t v0 = static_cast<int8_t>(v_pack & 0xFF);
             int8_t v1 = static_cast<int8_t>((v_pack >> 8) & 0xFF);
             int8_t v2 = static_cast<int8_t>((v_pack >> 16) & 0xFF);
@@ -1002,9 +1011,33 @@ __global__ void gated_attn_splitk_sdot4_stage1_kernel(
         }
     }
 
+    // v1.9.5: объединение двух половин волны (slot_sub=0 и slot_sub=1) через __shfl_xor
+    // Каждая волна теперь имеет 2 независимых потока слотов; редукция по wave64 через LDS
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        // Merge max_s[g] across the two halves (lanes 0-31 and 32-63)
+        float other_max = __shfl_xor(max_s[g], 32, 64);
+        float m = fmaxf(max_s[g], other_max);
+        float rescale_self = exp2f((max_s[g] - m) * 1.44269504f);
+        float rescale_other = exp2f((other_max - m) * 1.44269504f);
+        
+        // Merge sum_s[g]
+        float other_sum = __shfl_xor(sum_s[g], 32, 64);
+        sum_s[g] = sum_s[g] * rescale_self + other_sum * rescale_other;
+        max_s[g] = m;
+        
+        // Merge acc[g][*]
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float other_acc = __shfl_xor(acc[g][i], 32, 64);
+            acc[g][i] = acc[g][i] * rescale_self + other_acc * rescale_other;
+        }
+    }
+
     __shared__ float s_max[4][8], s_sum[4][8];
     __shared__ float s_acc[4][8][128];
 
+    // Записываем в LDS: lane 0-31 пишут свои 4 элемента головы (после merge lane 32-63 имеют те же значения)
     if (lane < 32) {
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
