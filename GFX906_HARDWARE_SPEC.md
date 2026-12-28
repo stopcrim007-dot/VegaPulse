@@ -36,6 +36,59 @@
 4. **HIP Graph cross-device replay:** нерабочий на ROCm 6.0 (Memory Fault)
 5. **D2D hipMemcpyAsync внутри graph capture:** возвращает `invalid argument` → использовать kernel-копии
 
+## Редукции на gfx906 (ROCm 6.0)
+
+### Стандартная редукция wave64
+На ROCm 6.0 / gfx906 для редукции по wave64 использовать **стандартный `__shfl_down(..., 64)`**:
+```cpp
+__device__ __forceinline__ float wave64_sum(float val) {
+    for (int o = 32; o > 0; o >>= 1) val += __shfl_down(val, o, 64);
+    return val;
+}
+```
+
+### Запрещено: DPP row_shr для GEMM
+**`__builtin_amdgcn_update_dpp` с `row_shr` (0x111, 0x112, 0x114, 0x118) для редукции GEMM на ROCm 6.0 искажает dot-product** — модель выдаёт повторяющиеся токены из-за потери точности. Использовать только стандартный `__shfl_down(..., 64)`.
+
+Подтверждено: коммит `b3ee951` (возврат к `__shfl_down` после деградации точности в `13b5d64`).
+
+## Шина PCIe B760 и HIP Graphs
+
+### Lock-Free Coherent AllReduce (проверенная схема)
+Для lock-free AllReduce на чипсете Intel B760 использовать:
+
+1. **Выделение памяти:**
+   ```cpp
+   hipHostMalloc(&buf, size, hipHostMallocMapped | hipHostMallocCoherent);
+   ```
+   **НЕ использовать `hipHostMallocNonCoherent`** — без драйверных событий ROCm 6.0 не инвалидирует L2/L1-кэш читающей карты, второй GPU читает старые данные (мусорные токены).
+
+2. **Синхронизация через Posted MWr:**
+   ```cpp
+   // Писатель (после __threadfence_system()):
+   *reinterpret_cast<volatile uint32_t*>(flag) = target_gen;
+   __threadfence_system();
+   
+   // Чисыватель (volatile чтение coherent-памяти):
+   const volatile uint32_t* vflag = reinterpret_cast<const volatile uint32_t*>(flag);
+   while (*vflag != target_gen) { __builtin_amdgcn_s_sleep(1); }
+   ```
+   **НЕ использовать `atomicAdd` / `atomicExch` по системной RAM** — Root Complex B760 не поддерживает `PCIe AtomicOp` транзакции в системную RAM, вызывает мгновенный аппаратный `GPU hang`.
+
+3. **Инвалидация L1-кэша:**
+   ```cpp
+   __builtin_amdgcn_buffer_wbinvl1_vol();  // перед/после поллинга
+   ```
+
+Подтверждено: `55.62 tok/s`, 100% точность (коммит `c12a51b`).
+
+### HIP Graphs на ROCm 6.0
+- **52-слойные HIP Graphs с PCIe spin-wait внутри графа замедляют шаг** с 46.0 мс до ~73 мс из-за планирования AQL-очередей при межкарточном поллинге.
+- **Одноплатные HIP Graphs** использовать только для одиночного `GPU0` драфтера `DFlash-2` (без межкарточной синхронизации).
+- **Cross-device graph replay** нерабочий на ROCm 6.0 (Memory Fault при `hipGraphLaunch`).
+
+Подтверждено: коммит `b3ee951` (отключение 52-слойных графов, возврат к прямому запуску ядер).
+
 ## Подтверждённые скорости (v1.6.0, 2× MI50 TP=2)
 
 - **Короткий промпт (17 tok):** 56.5 tok/s (2.84 tok/step)
