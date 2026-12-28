@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v2.2.0](https://img.shields.io/badge/Release-v2.2.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.2.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v2.3.0](https://img.shields.io/badge/Release-v2.3.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.3.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -28,6 +28,18 @@
 * **36-байтное выравнивание `BlockQ4W64` в VRAM** при загрузке `.glim`: дисковый формат остаётся 34 байта (`BlockQ4W64Disk`), но веса распаковываются в 36-байтный `BlockQ4W64` с `uint16_t pad` для одиночных 32-битных `global_load_dword` вместо парных 16-битных `global_load_ushort` — лучший коалесинг HBM2 на `gfx906`.
 * **Сквозное слияние нормализаций и квантования (`fused_post_res_pre_norm_q8_kernel`):** объединение `post_attn_norm + ffn_norm + Q8` внутри слоя и `post_ffw_norm(i) + attn_norm(i+1) + Q8` между слоями `0..50` — экономия **154 запусков ядер** и **154 проходов по HBM2** на каждый спекулятивный шаг.
 * **Ускорение драфтера `DFlash-2` на `GPU0`:** офлайн-квантование матриц свёртки (`attn_conv_proj`, `ffn_conv_proj`) и `selector_hidden` в `Q8_W64` (`sdot4`), плюс одноплатный `HIP Graph` для 5 слоёв драфтера (кэш `g_draft_exec[17]`, `d_pos_info` на GPU0).
+
+---
+
+### 🆕 v2.3.0 — Сквозной `INT8` Norm+Q8 в `PP=2`, встроенный Argmax в LM Head, Split-K >2K, сплит слоёв 23/29
+
+* **Возврат `before_correction` (`dflash_softcap_post = false`, `src/engine.hpp`, `src/pp_engine.hpp`, `src/kernels_dflash.hip`, `src/dflash.hpp`):** полный `LOGIT_SCALE` + tanh-softcap снова применяются к логитам **до** Top-16 — конфигурация, давшая **2.61–2.84 tok/step и 56+ tok/s** на Muse-Glimmer-1.5-30B. Ядро решётки и `DFlashDrafter::draft_block` получают явный параметр `bool softcap_post = false`; удалён мёртвый блок `if (r < 16)` в `dflash_lattice_walk_kernel` (thread-локальные массивы невидимы для других лейнов).
+* **Сквозной `INT8` на всех 52 слоях `PP=2` (`src/pp_engine.hpp`):** при `batch_size` 2..4 цепочка `fused_post_res_pre_norm_q8_kernel` (post-norm + residual + следующий attn-norm + Q8 одним ядром) заменяет раздельные запуски `rmsnorm` + `quantize` на каждой границе слоёв — **убирает +104 запуска ядер на шаг спекуляции**. `d_x_q8` квантуется один раз на блок слоёв и переносится через fused-ядра между слоями.
+* **Встроенный Argmax в LM Head (`gemm_q4_q8_2row_argmax_kernel` + `verifier_top1_stage2_kernel`, `batch_size <= 4`):** verify-голова считает частичный argmax по блокам словаря в 202 048 токенов (`grid_lm = 25256`) и редуцирует его в `batch_size` готовых `int` ID — без записи `202048 × batch` логитов, без прохода softcap и стадии Top-16 (Top-1 инвариантен к монотонным преобразованиям логитов).
+* **Диспетчеризация `sdot4 Split-K` attention на длинном контексте в `PP=2` (`launch_pp_gated_attn`):** Global-слои переключаются на Full-Wave64 `sdot4 Split-K` Flash-Decoding при `seq_max > 2048` (та же геометрия `NUM_HEADS = 32` / `NUM_KV_HEADS = 2`, что и в пути TP), поэтому контексты 4K–128K в конвейерном режиме получают то же ускорение attention.
+* **Динамический сплит слоёв (`split_layer` из заголовка `pp_shard0.glim`):** `PPEngine` читает точку сплита из заголовка шарда вместо хардкода 26/26 — перепаковка с `--split-at 23` даёт GPU0 23 слоя + драфтер, GPU1 29 слоёв + LM-голову (аналог `--tensor-split 44,56` в llama-muse).
+* **Детерминированная инициализация `d_pos_pp`:** `hipMemset` в `init()` плюс копия позиции, перенесённая **до** `capture_spec4_graphs()` — ptr-ядра всегда читают корректную позицию при первом воспроизведении графа.
+* **Корректность `gguf2glim` (`tools/gguf2glim.cpp`):** новый helper `ggml_tensor_bytes(ggml_type, num_elements)` вычисляет точный размер на диске для тензоров F32/F16/BF16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K вместо предположения `num_elements * 4`.
 
 ---
 

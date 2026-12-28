@@ -539,14 +539,13 @@ public:
                 hipLaunchKernelGGL(gemm_q4_w64_kernel, dim3((vocab_per_shard + 3) / 4), dim3(256), 0, streams[d],
                                    shards[d].output_head, d_x_batch[d], d_logits_batch[d], vocab_per_shard, HIDDEN_SIZE, count);
             }
-            // v2.1.5: dflash_softcap_post = after_correction — до Top-16 применяется
-            // только масштабирование raw_logit * LOGIT_SCALE (без tanh-softcap);
-            // softcap LOGIT_SOFTCAP*tanh(x/LOGIT_SOFTCAP) применяется ПОСЛЕ
-            // прибавления dot(prev, next) внутри решётки (dflash_lattice_walk_kernel
-            // и CPU fallback в DFlashDrafter::draft_block).
-            hipLaunchKernelGGL(apply_logit_scale_kernel,
+            // v2.3.0: возврат dflash_softcap_post = before_correction (softcap_post = false) —
+            // apply_logit_scale_softcap_kernel (LOGIT_SCALE + tanh) применяется к логитам
+            // ДО Top-16. Замер llama-muse-совместимого after_correction (2.61–2.84 tok/step,
+            // 56+ tok/s) подтвердил преимущество before_correction на Muse-Glimmer-1.5-30B.
+            hipLaunchKernelGGL(apply_logit_scale_softcap_kernel,
                                dim3((count * vocab_per_shard + 255) / 256), dim3(256), 0, streams[d],
-                               d_logits_batch[d], count * vocab_per_shard, LOGIT_SCALE);
+                               d_logits_batch[d], count * vocab_per_shard, LOGIT_SCALE, LOGIT_SOFTCAP);
             hipLaunchKernelGGL(dflash_shard_topk16_stage1_kernel, dim3(32, count), dim3(256), 0, streams[d],
                                d_logits_batch[d], d_topk_pvals[d], d_topk_pids[d], vocab_per_shard, d * vocab_per_shard);
             hipLaunchKernelGGL(dflash_shard_topk16_stage2_kernel, dim3(1, count), dim3(256), 0, streams[d],

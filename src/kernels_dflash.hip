@@ -493,7 +493,10 @@ __global__ void dflash_lattice_walk_kernel(
     int eval_block,
     float p_min,
     int* __restrict__ d_out_tokens,            // [16] on GPU0
-    int* __restrict__ d_out_count              // [1] on GPU0
+    int* __restrict__ d_out_count,             // [1] on GPU0
+    bool softcap_post                          // v2.3.0: true = softcap ПОСЛЕ dot(prev,next)
+                                               // (after_correction); false = before_correction,
+                                               // unary-логиты уже содержат LOGIT_SCALE+tanh
 ) {
     const int r = threadIdx.x;  // 0..255
 
@@ -535,32 +538,26 @@ __global__ void dflash_lattice_walk_kernel(
         // v2.0.0: ОДИН-ЕДИНСТВЕННЫЙ __syncthreads() после цикла по j
         __syncthreads();
 
-        // v2.0.0: первые 16 потоков (r < 16) параллельно суммируют 4 волны для своего кандидата j = r
+        // v2.3.0: удалён мёртвый блок if (r < 16) — scores/cids являются
+        // thread-локальными массивами, их запись потоками r < 16 невидима
+        // для thread 0, который пересчитывает все 16 кандидатов ниже.
         float scores[16];
         int cids[16];
         float max_s = -1e30f;
         int best_k = 0;
 
-        if (r < 16) {
-            int cid = d_cand_ids[(t - 1) * 16 + r];
-            float dot = s_wave[r][0] + s_wave[r][1] + s_wave[r][2] + s_wave[r][3];
-            float sc = dot + d_cand_unary[(t - 1) * 16 + r];
-            // v2.1.5: dflash_softcap_post = after_correction — softcap применяется
-            // ПОСЛЕ прибавления dot(prev, next) (unary уже содержит только LOGIT_SCALE).
-            sc = LOGIT_SOFTCAP * tanhf(sc / LOGIT_SOFTCAP);
-            scores[r] = sc;
-            cids[r] = cid;
-        }
-
-        // Broadcast scores/cids/max_s/best_k từ thread 0 к всем потокам через LDS
-        // (но здесь мы используем только thread 0 для выбора best_k, как в оригинале)
+        // Broadcast scores/cids/max_s/best_k от thread 0 к всем потокам через LDS
         if (r == 0) {
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
                 float dot = s_wave[j][0] + s_wave[j][1] + s_wave[j][2] + s_wave[j][3];
                 float sc = dot + d_cand_unary[(t - 1) * 16 + j];
-                // v2.1.5: after_correction softcap (см. выше)
-                sc = LOGIT_SOFTCAP * tanhf(sc / LOGIT_SOFTCAP);
+                // v2.3.0: softcap_post = after_correction — softcap применяется
+                // ПОСЛЕ прибавления dot(prev, next); при false (before_correction)
+                // unary-логиты уже содержат LOGIT_SCALE + tanh-softcap.
+                if (softcap_post) {
+                    sc = LOGIT_SOFTCAP * tanhf(sc / LOGIT_SOFTCAP);
+                }
                 scores[j] = sc;
                 cids[j] = d_cand_ids[(t - 1) * 16 + j];
                 if (sc > max_s) {

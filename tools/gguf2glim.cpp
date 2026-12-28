@@ -46,6 +46,26 @@ enum GGMLTypeIDs {
     GGML_TYPE_BF16 = 29,
 };
 
+// v2.3.0: точный размер tensor-блока в GGUF по типу квантования.
+// Раньше raw_data читался как num_elements * 4 (предполагая F32), что для
+// квантованных типов читало лишние байты и ломало dequantize_row.
+static size_t ggml_tensor_bytes(uint32_t ggml_type, size_t n) {
+    switch (ggml_type) {
+        case GGML_TYPE_F32:  return n * 4;
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16: return n * 2;
+        case GGML_TYPE_Q8_0: return (n / 32) * 34;   // 32 эл: fp16 scale + 32 int8
+        case GGML_TYPE_Q4_0: return (n / 32) * 18;   // 32 эл: fp16 scale + 16 байт nibbles
+        case GGML_TYPE_Q4_1: return (n / 32) * 20;   // 32 эл: fp16 scale + fp16 min + 16 байт
+        case GGML_TYPE_Q5_0: return (n / 32) * 22;   // 32 эл: fp16 scale + 16 байт + 6 байт extra
+        case GGML_TYPE_Q5_1: return (n / 32) * 24;   // 32 эл: fp16 scale + fp16 min + 16 + 6
+        case GGML_TYPE_Q4_K: return (n / 256) * 144; // superblock 256: 12 scales*2B + 256*4bit + ...
+        case GGML_TYPE_Q5_K: return (n / 256) * 176;
+        case GGML_TYPE_Q6_K: return (n / 256) * 210;
+        default:             return n * 4;           // F32 fallback
+    }
+}
+
 struct GGMLTensorInfo {
     std::string name;
     uint32_t n_dims;
@@ -794,7 +814,7 @@ int main(int argc, char** argv) {
             num_elements *= tensor_info.shape[d];
         }
         
-        std::vector<uint8_t> raw_data(num_elements * 4);
+        std::vector<uint8_t> raw_data(ggml_tensor_bytes(tensor_info.ggml_type, num_elements));
         gguf_file.read(reinterpret_cast<char*>(raw_data.data()), raw_data.size());
         
         // Dequantize to float32
@@ -1008,7 +1028,7 @@ int main(int argc, char** argv) {
                 num_elements *= tensor_info.shape[d];
             }
             
-            std::vector<uint8_t> raw_data(num_elements * 4);
+            std::vector<uint8_t> raw_data(ggml_tensor_bytes(tensor_info.ggml_type, num_elements));
             draft_file.read(reinterpret_cast<char*>(raw_data.data()), raw_data.size());
             
             std::vector<float> float_data(num_elements);

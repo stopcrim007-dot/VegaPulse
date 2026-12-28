@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v2.2.0](https://img.shields.io/badge/Release-v2.2.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.2.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v2.3.0](https://img.shields.io/badge/Release-v2.3.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.3.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -31,6 +31,18 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 * **36-byte aligned `BlockQ4W64` in VRAM** during `.glim` load: disk format stays 34 bytes (`BlockQ4W64Disk`), but weights are unpacked to 36-byte `BlockQ4W64` with `uint16_t pad` for single `global_load_dword` (32-bit) reads instead of paired 16-bit `global_load_ushort` — better HBM2 coalescing on `gfx906`.
 * **Fused inter-layer Norm+Q8 (`fused_post_res_pre_norm_q8_kernel`):** merges `post_attn_norm + ffn_norm + Q8` within a layer and `post_ffw_norm(i) + attn_norm(i+1) + Q8` across layers `0..50` — saves **154 kernel launches** and **154 HBM2 passes** per speculative step.
 * **Accelerated `DFlash-2` drafter on `GPU0`:** offline quantization of conv matrices (`attn_conv_proj`, `ffn_conv_proj`) and `selector_hidden` to `Q8_W64` (`sdot4`), plus single-GPU `HIP Graph` capture for 5 drafter layers (`g_draft_exec[17]` cache, `d_pos_info` on GPU0).
+
+---
+
+### 🆕 v2.3.0 — Fused INT8 Norm+Q8 in `PP=2`, Built-in LM Head Argmax, Split-K >2K, 23/29 Layer Split
+
+* **`before_correction` restored (`dflash_softcap_post = false`, `src/engine.hpp`, `src/pp_engine.hpp`, `src/kernels_dflash.hip`, `src/dflash.hpp`):** full `LOGIT_SCALE` + tanh-softcap are applied to logits **before** Top-16 again — the configuration that measured **2.61–2.84 tok/step and 56+ tok/s** on Muse-Glimmer-1.5-30B. The lattice walk kernel and `DFlashDrafter::draft_block` take an explicit `bool softcap_post = false` parameter; the dead `if (r < 16)` block in `dflash_lattice_walk_kernel` (thread-local arrays invisible to other lanes) is removed.
+* **End-to-end `INT8` across all 52 `PP=2` layers (`src/pp_engine.hpp`):** for `batch_size` 2..4 the `fused_post_res_pre_norm_q8_kernel` chain (post-norm + residual + next attn-norm + Q8 in one kernel) replaces the separate `rmsnorm` + `quantize` launches at every layer boundary — **removing +104 kernel launches per speculative step**. `d_x_q8` is quantized once per layer block and carried through fused kernels across layers.
+* **Built-in LM Head Argmax (`gemm_q4_q8_2row_argmax_kernel` + `verifier_top1_stage2_kernel`, `batch_size <= 4`):** the verify head computes per-block partial argmax over the 202,048-token vocabulary (`grid_lm = 25256`) and reduces to `batch_size` ready `int` IDs — no `202048 × batch` logits write, no softcap pass, no Top-16 stage (Top-1 is invariant to monotonic logit transforms).
+* **`sdot4 Split-K` attention dispatch for long context in `PP=2` (`launch_pp_gated_attn`):** Global layers switch to Full-Wave64 `sdot4 Split-K` Flash-Decoding when `seq_max > 2048` (same `NUM_HEADS = 32` / `NUM_KV_HEADS = 2` geometry as the TP path), so 4K–128K contexts in pipeline mode get the same attention speedup.
+* **Dynamic layer split (`split_layer` from the `pp_shard0.glim` header):** `PPEngine` reads the split point from the shard header instead of hardcoding 26/26 — repacking with `--split-at 23` gives GPU0 23 layers + drafter and GPU1 29 layers + LM head (mirroring llama-muse's `--tensor-split 44,56`).
+* **Deterministic `d_pos_pp` initialization:** `hipMemset` in `init()` plus the position copy moved **before** `capture_spec4_graphs()`, so pointer kernels always read a well-defined position on the first graph replay.
+* **`gguf2glim` correctness (`tools/gguf2glim.cpp`):** new `ggml_tensor_bytes(ggml_type, num_elements)` helper computes the exact on-disk size for F32/F16/BF16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K tensors instead of assuming `num_elements * 4`.
 
 ---
 

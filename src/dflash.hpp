@@ -121,6 +121,8 @@ __global__ void dflash_rope_ptr_kernel(__half*, const int*, float);
 __global__ void dflash_noncausal_attn_f16_ptr_kernel(const __half*, const __half*, const __half*, const __half*, const __half*, __half*, const int*, int, int);
 
 // v1.7.1: Selector Lattice Walk kernel (GPU0, dim3(1), dim3(256))
+// v2.3.0: параметр softcap_post — true = softcap после dot(prev,next) (after_correction),
+// false = before_correction (unary-логиты уже содержат LOGIT_SCALE + tanh-softcap).
 __global__ void dflash_lattice_walk_kernel(
     const __half* __restrict__ d_gate,
     const __half* __restrict__ selector_prev,
@@ -131,7 +133,8 @@ __global__ void dflash_lattice_walk_kernel(
     int eval_block,
     float p_min,
     int* __restrict__ d_out_tokens,
-    int* __restrict__ d_out_count
+    int* __restrict__ d_out_count,
+    bool softcap_post
 );
 
 class DFlashDrafter {
@@ -799,7 +802,8 @@ public:
     BlockQ8W64* d_q8_buf = nullptr;
     std::vector<int> draft_block(const __half* target_feats_5x6656, const __half* anchor_embd_6656,
                                  const __half* mask_embd_6656, int pos, int anchor_id = 0,
-                                 TopK16Fn topk_fn = nullptr, float p_min = 0.01f, int max_draft = 3) {
+                                 TopK16Fn topk_fn = nullptr, float p_min = 0.01f, int max_draft = 3,
+                                 bool softcap_post = false) {
         int active_block = std::min(DFLASH_BLOCK_SIZE, max_draft + 1); // 1 anchor + max_draft draft (max_draft=3 → 4 токена, batch 4 в 2row_reg без VGPR spill)
 
         // 1. Encoder + 2. Inject
@@ -872,9 +876,12 @@ public:
             for (int t = 1; t < eval_block; ++t) {
                 cand_ids[t] = std::move(sub_ids[t - 1]);
                 cand_unary[t] = std::move(sub_vals[t - 1]);
-                // v2.1.5: dflash_softcap_post = after_correction — cand_unary содержит
-                // только LOGIT_SCALE (без tanh); softcap применяется ПОСЛЕ прибавления
-                // dot(prev, next) в решётке (GPU kernel и CPU fallback ниже).
+                // v2.3.0: dflash_softcap_post = false (before_correction) по умолчанию —
+                // compute_batch_topk16_from_hidden* уже применили LOGIT_SCALE + tanh-softcap
+                // к логитам ДО Top-16, поэтому cand_unary содержит готовый масштаб и
+                // решётка лишь прибавляет dot(prev, next) без повторного softcap.
+                // (При softcap_post = true cand_unary содержит только LOGIT_SCALE, и
+                // tanh-softcap применяется ПОСЛЕ dot в решётке — GPU kernel и CPU fallback.)
             }
         }
         active_block = eval_block;
@@ -914,7 +921,8 @@ public:
             // 3. Launch lattice walk kernel on GPU0
             hipLaunchKernelGGL(dflash_lattice_walk_kernel, dim3(1), dim3(256), 0, stream,
                                d_gate, selector_prev, selector_next, k_cand_ids, k_cand_unary,
-                               anchor_id, active_block, p_min, d_walk_tokens, d_walk_count);
+                               anchor_id, active_block, p_min, d_walk_tokens, d_walk_count,
+                               softcap_post);
 
             // 4. Read back only token count and tokens (minimal D2H)
             int h_cnt = 0;
@@ -949,9 +957,12 @@ public:
                     dot += __half2float(next_vec[r]) * cond[r];
                 }
                 scores[j] = dot + cand_unary[t][j];
-                // v2.1.5: dflash_softcap_post = after_correction — softcap применяется
-                // ПОСЛЕ прибавления dot(prev, next) (cand_unary содержит только LOGIT_SCALE).
-                scores[j] = LOGIT_SOFTCAP * std::tanh(scores[j] / LOGIT_SOFTCAP);
+                // v2.3.0: softcap_post = after_correction — softcap применяется
+                // ПОСЛЕ прибавления dot(prev, next); при false (before_correction)
+                // cand_unary уже содержит LOGIT_SCALE + tanh-softcap.
+                if (softcap_post) {
+                    scores[j] = LOGIT_SOFTCAP * std::tanh(scores[j] / LOGIT_SOFTCAP);
+                }
                 if (scores[j] > max_s) { max_s = scores[j]; best_k = j; }
             }
 
