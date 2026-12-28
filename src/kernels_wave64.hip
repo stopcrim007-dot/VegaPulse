@@ -973,11 +973,17 @@ __global__ void gated_attn_splitk_sdot4_stage1_kernel(
         float w[4];
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
+            // v1.9.5-fix: неактивные потоки (!active) задают idot = 0 — определённое значение для shuffle
+            int32_t idot = 0;
             if (active) {
-                int32_t idot = __builtin_amdgcn_sdot4(q_pack[g], k_pack, 0, false);
-                for (int o = 16; o > 0; o >>= 1) {
-                    idot += __shfl_xor(idot, o, 32);
-                }
+                idot = __builtin_amdgcn_sdot4(q_pack[g], k_pack, 0, false);
+            }
+            // v1.9.5-fix: редукция выполняется БЕЗУСЛОВНО всеми 64 потоками волны —
+            // нет дивергенции EXEC-маски внутри wave64 на граничном слоте (t_base+1 == t_end)
+            for (int o = 16; o > 0; o >>= 1) {
+                idot += __shfl_xor(idot, o, 32);
+            }
+            if (active) {
                 float score = static_cast<float>(idot) * (q_scale[g] * k_scale);
 
                 float new_max = fmaxf(max_s[g], score);
@@ -990,6 +996,9 @@ __global__ void gated_attn_splitk_sdot4_stage1_kernel(
                 acc[g][1] *= rescale;
                 acc[g][2] *= rescale;
                 acc[g][3] *= rescale;
+            } else {
+                // v1.9.5-fix: неактивный поток не обновляет max_s/sum_s/acc, но задаёт w = 0
+                w[g] = 0.0f;
             }
         }
 
@@ -1071,7 +1080,8 @@ __global__ void gated_attn_splitk_sdot4_stage1_kernel(
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
             if (s_sum[g][w] > 0.0f) {
-                float c = expf(s_max[g][w] - m_all);
+                // v1.9.5-fix: exp2f вместо expf — полное единообразие с stage2
+                float c = exp2f((s_max[g][w] - m_all) * 1.44269504f);
                 ts += s_sum[g][w] * c;
                 f[0] += s_acc[g][w][lane * 4 + 0] * c;
                 f[1] += s_acc[g][w][lane * 4 + 1] * c;
