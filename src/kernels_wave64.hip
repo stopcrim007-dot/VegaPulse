@@ -1119,6 +1119,227 @@ __global__ void gated_attn_splitk_sdot4_stage1_kernel(
 }
 
 // ============================================================================
+// v3.0.0 (Задача A): Full-Wave64 FP32 Q × uint2 Q8_0 K/V Split-K Attention
+// Архитектура из ik_llama.cpp (fattn-vec.cuh): Q не квантуется в int8 — хранится
+// в FP32 регистрах. Каждая волна wave64 делится на 4 подгруппы по 16 потоков
+// (sub_lane = lane & 15, slot_sub = lane >> 4 -> 0..3): 16 потоков × 8 байт
+// (uint2 = 8 элементов int8) = 128 элементов HEAD_DIM. Одна волна читает и
+// обрабатывает сразу 4 слота KV-кэша (t_base + 0..3) за одну итерацию
+// 64-битными транзакциями global_load_dwordx2 (uint2). 8 волн в блоке
+// (blockDim.x = 512) обрабатывают 32 слота KV-кэша за один шаг цикла (t_base += 32).
+// Сетка: dim3(n_q_heads, batch_size, num_splits); блок: dim3(512).
+// ============================================================================
+__global__ void gated_attn_splitk_uint2_stage1_kernel(
+    const __half* __restrict__ q,
+    const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache,
+    float* __restrict__ partial_max,   // [batch, n_q_heads, num_splits]
+    float* __restrict__ partial_sum,   // [batch, n_q_heads, num_splits]
+    float* __restrict__ partial_acc,   // [batch, n_q_heads, num_splits, 128]
+    int n_q_heads,
+    int n_kv_heads,
+    int attn_len_base,
+    int max_slots,
+    int num_splits
+) {
+    int gqa = n_q_heads / n_kv_heads;
+    int q_h = blockIdx.x;              // 0..n_q_heads-1 (один q-head на блок)
+    int kv_h = q_h / gqa;              // GQA-маппинг
+    int b = blockIdx.y;
+    int split_id = blockIdx.z;
+    int tid = threadIdx.x;
+    int wave_id = tid >> 6;            // 0..7
+    int lane = tid & 63;               // 0..63
+    int sub_lane = lane & 15;          // 0..15 — позиция внутри 128-элементной головы
+    int slot_sub = lane >> 4;          // 0..3 — слот KV внутри волны
+
+    int seq_len = attn_len_base + b + 1;
+    int chunk_size = (seq_len + num_splits - 1) / num_splits;
+    int t_start = split_id * chunk_size;
+    int t_end = min(seq_len, t_start + chunk_size);
+
+    // Пустой сплит: записать нейтральные partial и выйти (до __syncthreads — безопасно)
+    if (t_start >= t_end) {
+        if (wave_id == 0) {
+            size_t meta_off = (static_cast<size_t>(b) * n_q_heads + q_h) * num_splits + split_id;
+            if (lane == 0) {
+                partial_max[meta_off] = -1e30f;
+                partial_sum[meta_off] = 0.0f;
+            }
+            size_t acc_off = meta_off * 128 + sub_lane * 8;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) partial_acc[acc_off + i] = 0.0f;
+        }
+        return;
+    }
+
+    // Загрузка Q в FP32 регистры: 8 элементов на поток (sub_lane * 8)
+    float q_reg[8];
+    {
+        size_t q_off = (static_cast<size_t>(b) * n_q_heads + q_h) * 128 + sub_lane * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            q_reg[i] = __half2float(q[q_off + i]);
+        }
+    }
+
+    float max_s = -1e30f, sum_s = 0.0f;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    float inv_sqrt_d = rsqrtf(128.0f);
+    size_t th = static_cast<size_t>(max_slots) * n_kv_heads;
+    const uint2* kb_u2 = reinterpret_cast<const uint2*>(k_cache);
+    const uint2* vb_u2 = reinterpret_cast<const uint2*>(v_cache);
+    const __half2* sc = reinterpret_cast<const __half2*>(
+        reinterpret_cast<const int8_t*>(k_cache) + th * 128
+    );
+
+    // Цикл по слотам [t_start, t_end) с шагом 32 (8 волн × 4 слота)
+    for (int t_base = t_start + wave_id * 4; t_base < t_end; t_base += 32) {
+        int t = t_base + slot_sub;
+        bool active = (t < t_end);
+
+        size_t hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kv_h;
+        float2 s2 = __half22float2(sc[hidx]);
+        float k_scale = s2.x * inv_sqrt_d;
+        float v_scale = s2.y;
+
+        // Чтение 8 байт (uint2 = 8 элементов int8) за одну 64-битную транзакцию
+        uint2 k_u2, v_u2;
+        if (active) {
+            k_u2 = kb_u2[hidx * 16 + sub_lane];
+        } else {
+            k_u2 = make_uint2(0, 0);  // определённое значение для shuffle
+        }
+
+        // Распаковка 8 байт int8 в float и накопление dot (без ветвлений внутри dot)
+        float dot = 0.0f;
+        {
+            const int8_t* k_bytes = reinterpret_cast<const int8_t*>(&k_u2);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                dot += q_reg[i] * static_cast<float>(k_bytes[i]);
+            }
+        }
+
+        // Безусловная редукция dot по 16 потокам подгруппы (width=16 через ds_bpermute_b32)
+        for (int o = 8; o > 0; o >>= 1) {
+            dot += __shfl_xor(dot, o, 16);
+        }
+
+        float score = dot * k_scale;
+
+        // Онлайн-softmax: обновление max_s, sum_s при active
+        if (active) {
+            float new_max = fmaxf(max_s, score);
+            float rescale = exp2f((max_s - new_max) * 1.44269504f);
+            float w = exp2f((score - new_max) * 1.44269504f);
+
+            sum_s = sum_s * rescale + w;
+            max_s = new_max;
+
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] *= rescale;
+
+            // Чтение V и накопление acc
+            if (active) {
+                v_u2 = vb_u2[hidx * 16 + sub_lane];
+                const int8_t* v_bytes = reinterpret_cast<const int8_t*>(&v_u2);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    acc[i] += w * v_scale * static_cast<float>(v_bytes[i]);
+                }
+            }
+        }
+    }
+
+    // Объединение 4 слотов внутри волны (slot_sub = 0..3):
+    // 2 шага __shfl_xor(..., 16, 64) и __shfl_xor(..., 32, 64) с защитой от -1e30f - (-1e30f)
+    #pragma unroll
+    for (int shift = 16; shift <= 32; shift <<= 1) {
+        float other_max = __shfl_xor(max_s, shift, 64);
+        float m = fmaxf(max_s, other_max);
+
+        if (m > -1e29f) {
+            float rescale_self = exp2f((max_s - m) * 1.44269504f);
+            float rescale_other = exp2f((other_max - m) * 1.44269504f);
+
+            float other_sum = __shfl_xor(sum_s, shift, 64);
+            sum_s = sum_s * rescale_self + other_sum * rescale_other;
+            max_s = m;
+
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float other_acc = __shfl_xor(acc[i], shift, 64);
+                acc[i] = acc[i] * rescale_self + other_acc * rescale_other;
+            }
+        }
+        // Если m <= -1e29f (оба слота неактивны), пропускаем merge
+    }
+
+    // Cross-wave редукция 8 волн в LDS (всего 4.1 КБ LDS)
+    __shared__ float s_max[8], s_sum[8];
+    __shared__ float s_acc[8][128];
+
+    // Записываем в LDS: wave_id == 0, sub_lane = 0..15 (по 8 элементов на поток)
+    if (wave_id == 0) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            s_acc[0][sub_lane * 8 + i] = acc[i];
+        }
+        if (lane == 0) {
+            s_max[0] = max_s;
+            s_sum[0] = sum_s;
+        }
+    } else {
+        // Остальные волны пишут свои состояния
+        if (sub_lane == 0) {
+            s_max[wave_id] = max_s;
+            s_sum[wave_id] = sum_s;
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            s_acc[wave_id][sub_lane * 8 + i] = acc[i];
+        }
+    }
+    __syncthreads();
+
+    // Запись волной wave_id == 0 в partial_max, partial_sum, partial_acc
+    if (wave_id == 0) {
+        float m_all = -1e30f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            m_all = fmaxf(m_all, s_max[w]);
+        }
+
+        float ts = 0.0f;
+        float f[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (s_sum[w] > 0.0f) {
+                float c = exp2f((s_max[w] - m_all) * 1.44269504f);
+                ts += s_sum[w] * c;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    f[i] += s_acc[w][sub_lane * 8 + i] * c;
+                }
+            }
+        }
+
+        size_t meta_off = (static_cast<size_t>(b) * n_q_heads + q_h) * num_splits + split_id;
+        if (lane == 0) {
+            partial_max[meta_off] = m_all;
+            partial_sum[meta_off] = ts;
+        }
+        size_t acc_off = meta_off * 128 + sub_lane * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            partial_acc[acc_off + i] = f[i];
+        }
+    }
+}
+
+// ============================================================================
 // Этап 2: Финальная редукция сплитов + Swish/Sigmoid Gating
 // Grid:  dim3(n_q_heads, batch_size) -> dim3(16, batch)
 // Block: dim3(128) -> по 1 потоку на каждый элемент HEAD_DIM = 128
@@ -1900,6 +2121,159 @@ __global__ void gemm_q4_q8_2row_pf8_kernel(
                 for (int o = 32; o > 0; o >>= 1) acc[r][m] += __shfl_down(acc[r][m], o, 64);
                 if (lane == 0) Y[static_cast<size_t>(gm) * rows + row_base + r] = __float2half(acc[r][m]);
             }
+        }
+    }
+}
+
+// ============================================================================
+// v3.0.0 (Задача Б): Bank-Conflict-Free 32×32 LDS-тайловый MMQ (sdot4) GEMM
+// Архитектура из ik_llama.cpp (mmq.cu): TILE_M = 32 (токенов X), TILE_N = 32
+// (строк W), TILE_K = 256 (4 блока по 64 элемента). LDS с +1 словом паддинга
+// на строку (s_w_qs[32][33], s_x_qs[32][65]) полностью устраняет bank conflicts
+// за счёт сдвига банков на каждой строке. Вычислительный микротайл 2×2
+// (4 аккумулятора float acc[2][2] -> < 48 VGPR, 0 spill).
+// Сетка: dim3((rows + 31) / 32, (batch_size + 31) / 32); блок: dim3(256) — 4 волны.
+// ============================================================================
+__global__ void gemm_q4_q8_mmq_32x32_kernel(
+    const BlockQ4W64* __restrict__ W, const BlockQ8W64* __restrict__ X,
+    __half* __restrict__ Y, int rows, int cols, int batch_size
+) {
+    int tid = threadIdx.x;  // 0..255
+
+    int row_base = blockIdx.x * 32;   // базовая строка W
+    int m_base = blockIdx.y * 32;     // базовый токен X
+
+    int num_blocks = cols >> 6;       // количество 64-элементных блоков по K
+
+    // LDS с padding от bank conflicts (~14 КБ на блок -> 4 блока на 64 КБ CU)
+    __shared__ uint32_t s_w_qs[32][33]; // +1 padding против bank conflicts
+    __shared__ float    s_w_d[32][4];
+    __shared__ int32_t  s_x_qs[32][65]; // +1 padding против bank conflicts
+    __shared__ float    s_x_d[32][4];
+
+    // Кооперативная загрузка в LDS (256 потоков)
+    // W: 32 × 32 = 1024 слова uint32_t -> по 4 слова на поток tid = 0..255
+    // X_q8: 32 × 64 = 2048 слов int32_t -> по 8 слов на поток tid = 0..255
+    for (int bb = 0; bb < num_blocks; bb += 4) {
+        // Загрузка W: каждый поток грузит 4 слова (по одному на каждый bk)
+        #pragma unroll
+        for (int bk = 0; bk < 4; ++bk) {
+            int wr = tid >> 3;        // 0..31 — строка W
+            int wg = tid & 7;         // 0..7 — группа слов внутри блока
+            int global_row = row_base + wr;
+            int global_blk = bb + bk;
+
+            if (global_row < rows && global_blk < num_blocks) {
+                const BlockQ4W64* blk = W + static_cast<size_t>(global_row) * num_blocks + global_blk;
+                // Читаем 4 слова (по 8 нибблов в каждом) из 32-байтногоqs массива
+                int word_idx = wg;  // 0..7
+                uint32_t packed = *reinterpret_cast<const uint32_t*>(blk->qs + word_idx * 4);
+                s_w_qs[wr][bk * 8 + word_idx] = packed;
+                if (wg == 0) {
+                    s_w_d[wr][bk] = __half2float(__ushort_as_half(blk->d_fp16));
+                }
+            } else {
+                // За пределами границ: писать 0x88888888u (нейтральное значение для sdot4)
+                s_w_qs[wr][bk * 8 + wg] = 0x88888888u;
+                if (wg == 0) s_w_d[wr][bk] = 0.0f;
+            }
+        }
+
+        // Загрузка X_q8: каждый поток грузит 8 слов (по 2 на каждый bk)
+        #pragma unroll
+        for (int bk = 0; bk < 4; ++bk) {
+            int xm = tid >> 3;        // 0..31 — токен X
+            int xg = tid & 7;         // 0..7 — группа слов внутри блока
+            int global_token = m_base + xm;
+            int global_blk = bb + bk;
+
+            if (global_token < batch_size && global_blk < num_blocks) {
+                const BlockQ8W64* xblk = X + static_cast<size_t>(global_token) * num_blocks + global_blk;
+                // Читаем 2 слова (qs[xg] и qs[xg+8]) из 16-словего массива
+                int32_t xlo = xblk->qs[xg];
+                int32_t xhi = xblk->qs[xg + 8];
+                s_x_qs[xm][bk * 16 + xg] = xlo;
+                s_x_qs[xm][bk * 16 + xg + 8] = xhi;
+                if (xg == 0) {
+                    s_x_d[xm][bk] = __half2float(__ushort_as_half(xblk->d_fp16));
+                }
+            } else {
+                // За пределами границ: писать 0 и d = 0.0f
+                s_x_qs[xm][bk * 16 + xg] = 0;
+                s_x_qs[xm][bk * 16 + xg + 8] = 0;
+                if (xg == 0) s_x_d[xm][bk] = 0.0f;
+            }
+        }
+
+        __syncthreads();
+
+        // Вычислительный микротайл 2×2 (4 аккумулятора float acc[2][2])
+        // Поток tid (0..255) вычисляет строки wr0 = (tid >> 4) * 2, wr1 = wr0 + 1
+        // и токены xm0 = (tid & 15) * 2, xm1 = xm0 + 1.
+        int wr0 = (tid >> 4) * 2;  // 0, 2, 4, ..., 30
+        int wr1 = wr0 + 1;
+        int xm0 = (tid & 15) * 2;  // 0, 2, 4, ..., 30
+        int xm1 = xm0 + 1;
+
+        float acc[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+
+        // Цикл по K-tile (НЕ ставь #pragma unroll на внешний цикл bk,
+        // чтобы компилятор не раздул VGPR выше 64!)
+        for (int bk = 0; bk < 4; ++bk) {
+            // Внутренний цикл по 8 словам (unroll 2 — полный unroll даёт spill 14 VGPR)
+            #pragma unroll 2
+            for (int k = 0; k < 8; ++k) {
+                // Беззаёмная распаковка s_w_qs[wr][bk * 8 + k] в w_lo/w_hi
+                uint32_t w_pk0 = s_w_qs[wr0][bk * 8 + k];
+                uint32_t w_pk1 = s_w_qs[wr1][bk * 8 + k];
+                int32_t w_lo0 = static_cast<int32_t>(((w_pk0 & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                int32_t w_hi0 = static_cast<int32_t>((((w_pk0 >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                int32_t w_lo1 = static_cast<int32_t>(((w_pk1 & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                int32_t w_hi1 = static_cast<int32_t>((((w_pk1 >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+
+                // Чтение X из LDS: s_x_qs[xm][bk * 16 + k] и s_x_qs[xm][bk * 16 + k + 8]
+                int32_t x_lo0 = s_x_qs[xm0][bk * 16 + k];
+                int32_t x_hi0 = s_x_qs[xm0][bk * 16 + k + 8];
+                int32_t x_lo1 = s_x_qs[xm1][bk * 16 + k];
+                int32_t x_hi1 = s_x_qs[xm1][bk * 16 + k + 8];
+
+                // sdot4: 4×int8 → int32 dot-product за 1 цикл
+                float dw0 = s_w_d[wr0][bk], dx0 = s_x_d[xm0][bk];
+                float dw1 = s_w_d[wr1][bk], dx1 = s_x_d[xm1][bk];
+
+                int32_t isum00 = __builtin_amdgcn_sdot4(w_lo0, x_lo0, 0, false);
+                isum00 = __builtin_amdgcn_sdot4(w_hi0, x_hi0, isum00, false);
+                int32_t isum01 = __builtin_amdgcn_sdot4(w_lo0, x_lo1, 0, false);
+                isum01 = __builtin_amdgcn_sdot4(w_hi0, x_hi1, isum01, false);
+                int32_t isum10 = __builtin_amdgcn_sdot4(w_lo1, x_lo0, 0, false);
+                isum10 = __builtin_amdgcn_sdot4(w_hi1, x_hi0, isum10, false);
+                int32_t isum11 = __builtin_amdgcn_sdot4(w_lo1, x_lo1, 0, false);
+                isum11 = __builtin_amdgcn_sdot4(w_hi1, x_hi1, isum11, false);
+
+                acc[0][0] += (dw0 * dx0) * static_cast<float>(isum00);
+                acc[0][1] += (dw0 * dx1) * static_cast<float>(isum01);
+                acc[1][0] += (dw1 * dx0) * static_cast<float>(isum10);
+                acc[1][1] += (dw1 * dx1) * static_cast<float>(isum11);
+            }
+        }
+
+        __syncthreads();
+
+        // Эпилог: запись 4 элементов FP16 в Y[(m_base + xm) * rows + row_base + wr]
+        int global_wr0 = row_base + wr0, global_wr1 = row_base + wr1;
+        int global_xm0 = m_base + xm0, global_xm1 = m_base + xm1;
+
+        if (global_wr0 < rows && global_xm0 < batch_size) {
+            Y[static_cast<size_t>(global_xm0) * rows + global_wr0] = __float2half(acc[0][0]);
+        }
+        if (global_wr0 < rows && global_xm1 < batch_size) {
+            Y[static_cast<size_t>(global_xm1) * rows + global_wr0] = __float2half(acc[0][1]);
+        }
+        if (global_wr1 < rows && global_xm0 < batch_size) {
+            Y[static_cast<size_t>(global_xm0) * rows + global_wr1] = __float2half(acc[1][0]);
+        }
+        if (global_wr1 < rows && global_xm1 < batch_size) {
+            Y[static_cast<size_t>(global_xm1) * rows + global_wr1] = __float2half(acc[1][1]);
         }
     }
 }

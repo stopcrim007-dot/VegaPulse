@@ -64,6 +64,7 @@ __global__ void fused_rmsnorm_quantize_q8_kernel(const __half*, const float*, Bl
 __global__ void fused_post_res_pre_norm_q8_kernel(const __half*, const float*, __half*, const float*, BlockQ8W64*, int, float);
 __global__ void embed_lookup_rmsnorm_kernel(const __half*, const __half*, const int*, __half*, int, int, float);
 __global__ void gemm_q4_q8_2row_pf8_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
+__global__ void gemm_q4_q8_mmq_32x32_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
 __global__ void gemm_q4_q8_1row_pf16_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
 __global__ void gemm_q4_q8_2row_pf16_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
 __global__ void fused_qkvg_2row_pf8_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ8W64*, __half*, __half*, __half*, __half*, int, int, int, int, int);
@@ -76,6 +77,7 @@ __global__ void gated_attn_batch_f16_kernel(const __half*, const __half*, const 
 __global__ void qk_norm_rope_kv_batch_ptr_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, const int*, int, int, int, float, float);
 __global__ void gated_attn_batch_f16_ptr_kernel(const __half*, const __half*, const __half*, const __half*, __half*, const int*, int, int, int);
 __global__ void gated_attn_splitk_sdot4_stage1_kernel(const __half*, const __half*, const __half*, float*, float*, float*, int, int, int, int, int);
+__global__ void gated_attn_splitk_uint2_stage1_kernel(const __half*, const __half*, const __half*, float*, float*, float*, int, int, int, int, int);
 __global__ void gated_attn_splitk_stage2_kernel(const float*, const float*, const float*, const __half*, __half*, int, int);
 
 class GlimmerEngine {
@@ -161,9 +163,12 @@ public:
             return;
         }
         // Split-K только для 13 Global-слоёв на длинном контексте (> 2K), batch_size < 32.
-        int num_splits = std::min(16, (seq_max + 255) / 256);
-        hipLaunchKernelGGL(gated_attn_splitk_sdot4_stage1_kernel,
-            dim3(4, batch_size, num_splits), dim3(512), 0, stream,
+        // v3.0.0 (Задача A): num_splits = clamp((128 + 16*batch - 1) / (16*batch), 2, 16)
+        // и <= (seq_max + 255) / 256. Full-Wave64 FP32 Q × uint2 Q8_0 K/V Split-K.
+        int num_splits = std::min(std::max((128 + 16 * batch_size - 1) / (16 * batch_size), 2), 16);
+        num_splits = std::min(num_splits, (seq_max + 255) / 256);
+        hipLaunchKernelGGL(gated_attn_splitk_uint2_stage1_kernel,
+            dim3(16, batch_size, num_splits), dim3(512), 0, stream,
             q, k_cache, v_cache, split_max, split_sum, split_acc, 16, 1, attn_len_base, max_slots, num_splits);
         hipLaunchKernelGGL(gated_attn_splitk_stage2_kernel,
             dim3(16, batch_size), dim3(128), 0, stream,
@@ -638,7 +643,15 @@ public:
                     // v2.0.2: A/B тест на 5146 токенах — 2row_pf8 (127.8 tok/s)优于 rocBLAS FP16 в TP=2 без P2P
                     // многократный деквант Q4 -> FP16 для rocBLAS даёт те же ~127 tok/s при большем расходе памяти
                     hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, count), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
-                    hipLaunchKernelGGL(fused_qkvg_2row_pf8_kernel, dim3((4352 + 7) / 8, (count + 7) / 8), dim3(256), 0, streams[d], L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8_tp[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, count);
+                    // v3.0.0 (Задача Б): MMQ 32×32 LDS sdot4 GEMM для count >= 32, 2row_pf8 для 2 <= count < 32
+                    if (count >= 32) {
+                        hipLaunchKernelGGL(gemm_q4_q8_mmq_32x32_kernel, dim3((2048 + 31) / 32, (count + 31) / 32), dim3(256), 0, streams[d], L.attn_q, d_x_q8_tp[d], d_q_batch[d], 2048, HIDDEN_SIZE, count);
+                        hipLaunchKernelGGL(gemm_q4_q8_mmq_32x32_kernel, dim3((128 + 31) / 32, (count + 31) / 32), dim3(256), 0, streams[d], L.attn_k, d_x_q8_tp[d], d_k_batch[d], 128, HIDDEN_SIZE, count);
+                        hipLaunchKernelGGL(gemm_q4_q8_mmq_32x32_kernel, dim3((128 + 31) / 32, (count + 31) / 32), dim3(256), 0, streams[d], L.attn_v, d_x_q8_tp[d], d_v_batch[d], 128, HIDDEN_SIZE, count);
+                        hipLaunchKernelGGL(gemm_q4_q8_mmq_32x32_kernel, dim3((2048 + 31) / 32, (count + 31) / 32), dim3(256), 0, streams[d], L.attn_gate, d_x_q8_tp[d], d_gate_batch[d], 2048, HIDDEN_SIZE, count);
+                    } else {
+                        hipLaunchKernelGGL(fused_qkvg_2row_pf8_kernel, dim3((4352 + 7) / 8, (count + 7) / 8), dim3(256), 0, streams[d], L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8_tp[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, count);
+                    }
                 } else {
                     hipLaunchKernelGGL(fused_qkvg_q4_w64_kernel, dim3((4352 + 3) / 4), dim3(256), 0, streams[d], L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_h_batch[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, 1);
                 }

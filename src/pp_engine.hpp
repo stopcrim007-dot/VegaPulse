@@ -33,6 +33,7 @@ __global__ void fused_qkvg_2row_reg_kernel(const BlockQ4W64*, const BlockQ4W64*,
 __global__ void fused_swiglu_quantize_q8_kernel(const __half*, const __half*, BlockQ8W64*, int);
 
 __global__ void gemm_q4_q8_sdot4_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
+__global__ void gemm_q4_q8_mmq_32x32_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
 __global__ void fused_qkvg_tiled32x8_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ8W64*, __half*, __half*, __half*, __half*, int, int, int, int, int);
 __global__ void gemm_q4_q8_tiled32x8_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
 __global__ void fused_gate_up_swiglu_tiled32x8_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
@@ -415,11 +416,12 @@ public:
                 q, k_cache, v_cache, gate, out, NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots);
             return;
         }
-        int num_splits = std::min(16, (seq_max + 255) / 256);
-        // stage1: gridDim.x = n_kv_heads * (gqa/4) = 2 * 4 = 8; blockDim.x = 512
-        // (8 волн wave64, active lanes 0..31; 32 * 4 = 128 = HEAD_DIM)
-        hipLaunchKernelGGL(gated_attn_splitk_sdot4_stage1_kernel,
-            dim3(NUM_KV_HEADS * (NUM_HEADS / NUM_KV_HEADS / 4), batch_size, num_splits), dim3(512), 0, stream,
+        int num_splits = std::min(std::max((128 + 16 * batch_size - 1) / (16 * batch_size), 2), 16);
+        num_splits = std::min(num_splits, (seq_max + 255) / 256);
+        // stage1: gridDim.x = n_q_heads = 16 (один q-head на блок); blockDim.x = 512
+        // (8 волн wave64, 4 подгруппы по 16 потоков, 4 слота KV на волну)
+        hipLaunchKernelGGL(gated_attn_splitk_uint2_stage1_kernel,
+            dim3(NUM_HEADS, batch_size, num_splits), dim3(512), 0, stream,
             q, k_cache, v_cache, split_max, split_sum, split_acc,
             NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots, num_splits);
         // stage2: gridDim.x = n_q_heads = 32; blockDim.x = 128 (редукция сплитов + gating)

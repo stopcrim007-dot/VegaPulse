@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v2.4.0](https://img.shields.io/badge/Release-v2.4.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.4.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v3.0.0](https://img.shields.io/badge/Release-v3.0.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.0.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -28,6 +28,15 @@
 * **36-байтное выравнивание `BlockQ4W64` в VRAM** при загрузке `.glim`: дисковый формат остаётся 34 байта (`BlockQ4W64Disk`), но веса распаковываются в 36-байтный `BlockQ4W64` с `uint16_t pad` для одиночных 32-битных `global_load_dword` вместо парных 16-битных `global_load_ushort` — лучший коалесинг HBM2 на `gfx906`.
 * **Сквозное слияние нормализаций и квантования (`fused_post_res_pre_norm_q8_kernel`):** объединение `post_attn_norm + ffn_norm + Q8` внутри слоя и `post_ffw_norm(i) + attn_norm(i+1) + Q8` между слоями `0..50` — экономия **154 запусков ядер** и **154 проходов по HBM2** на каждый спекулятивный шаг.
 * **Ускорение драфтера `DFlash-2` на `GPU0`:** офлайн-квантование матриц свёртки (`attn_conv_proj`, `ffn_conv_proj`) и `selector_hidden` в `Q8_W64` (`sdot4`), плюс одноплатный `HIP Graph` для 5 слоёв драфтера (кэш `g_draft_exec[17]`, `d_pos_info` на GPU0).
+
+---
+
+### 🆕 v3.0.0 — `uint2` FP32-Q Split-K attention в стиле ik_llama.cpp (>2K) + bank-conflict-free 32×32 LDS `MMQ` `sdot4` GEMM
+
+* **Full-Wave64 FP32 Q × `uint2` Q8_0 K/V Split-K attention (`gated_attn_splitk_uint2_stage1_kernel`, 50 VGPR, 0 spill):** при `seq_max > 2048` матрица Q больше не квантуется в `int8` — она хранится в FP32-регистрах (8 элементов на lane, нет потери точности на выбросах Q — первопричина сбоя на 8K). Каждая волна `wave64` делится на 4 подгруппы по 16 lane (16 lane × 8-байтный `uint2` = 128 = `HEAD_DIM`), поэтому одна волна читает и обрабатывает **4 KV-слота за итерацию** 64-битными транзакциями `global_load_dwordx2`; 8 волн блока делают шаг `t_base += 32`. Cross-slot merge через `__shfl_xor(…, 16/32, 64)` с guard `-1e29f` и rescale на `exp2f`; `num_splits = clamp((128 + 16·batch − 1) / (16·batch), 2, 16)`. Путь короткого контекста (`seq_max <= 2048`: `char2` Flash-Decoding, `before_correction`, 104-блочный Coherent 64B SoA AllReduce, GPU Lattice Walk) не тронут.
+* **Bank-conflict-free 32×32 LDS-тайловый `MMQ` `sdot4` GEMM (`gemm_q4_q8_mmq_32x32_kernel`, 56 VGPR, 0 spill):** крупные чанки Prefill (`count >= 32`) переключаются с `fused_qkvg_2row_pf8_kernel` на 32×32 LDS-тайловый GEMM (архитектура ik_llama.cpp `mmq.cu`): padding +1 слово на строку (`s_w_qs[32][33]`, `s_x_qs[32][65]`) устраняет bank conflicts, регистровый микротайл 2×2 (`acc[2][2]`) и `#pragma unroll 2` во внутреннем цикле по словам (полный unroll давал spill 14 VGPR). Переиспользование весов из LDS растёт в 32 раза.
+* **Проверено на 2× MI50 (прогон владельца, 100% точность):** короткий промпт (17 tok) **55.61 tok/s** (17.98 ms/tok, 2.56 tok/step); 4K — Prefill **132.43 tok/s** (рост со 127.84), Decode **27.61 tok/s** (36.22 ms/tok, 2.10 tok/step); 8K — Prefill **114.29 tok/s** (рост со 109.77), Decode **25.02 tok/s** (39.97 ms/tok, 2.03 tok/step) — сбой на 8K полностью устранён.
+* **`PP=2` hidden taps:** требование `merge_hidden_snaps_dev0` уже было выполнено в v2.4.0 — проверено, правки не потребовались.
 
 ---
 

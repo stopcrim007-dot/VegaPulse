@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v2.4.0](https://img.shields.io/badge/Release-v2.4.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v2.4.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v3.0.0](https://img.shields.io/badge/Release-v3.0.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.0.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -31,6 +31,15 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 * **36-byte aligned `BlockQ4W64` in VRAM** during `.glim` load: disk format stays 34 bytes (`BlockQ4W64Disk`), but weights are unpacked to 36-byte `BlockQ4W64` with `uint16_t pad` for single `global_load_dword` (32-bit) reads instead of paired 16-bit `global_load_ushort` — better HBM2 coalescing on `gfx906`.
 * **Fused inter-layer Norm+Q8 (`fused_post_res_pre_norm_q8_kernel`):** merges `post_attn_norm + ffn_norm + Q8` within a layer and `post_ffw_norm(i) + attn_norm(i+1) + Q8` across layers `0..50` — saves **154 kernel launches** and **154 HBM2 passes** per speculative step.
 * **Accelerated `DFlash-2` drafter on `GPU0`:** offline quantization of conv matrices (`attn_conv_proj`, `ffn_conv_proj`) and `selector_hidden` to `Q8_W64` (`sdot4`), plus single-GPU `HIP Graph` capture for 5 drafter layers (`g_draft_exec[17]` cache, `d_pos_info` on GPU0).
+
+---
+
+### 🆕 v3.0.0 — ik_llama-style `uint2` FP32-Q Split-K Attention (>2K) + Bank-Conflict-Free 32×32 LDS `MMQ` `sdot4` GEMM
+
+* **Full-Wave64 FP32 Q × `uint2` Q8_0 K/V Split-K attention (`gated_attn_splitk_uint2_stage1_kernel`, 50 VGPR, 0 spill):** for `seq_max > 2048` the Q matrix is no longer quantized to `int8` — it lives in FP32 registers (8 elements per lane, no precision loss on Q outliers — the root cause of the 8K crash). Each `wave64` splits into 4 subgroups of 16 lanes (16 lanes × 8-byte `uint2` = 128 = `HEAD_DIM`), so one wave reads and processes **4 KV slots per iteration** with 64-bit `global_load_dwordx2` transactions; 8 waves per block step `t_base += 32`. Cross-slot merge via `__shfl_xor(…, 16/32, 64)` with a `-1e29f` guard and `exp2f` rescale; `num_splits = clamp((128 + 16·batch − 1) / (16·batch), 2, 16)`. The short-context path (`seq_max <= 2048`: `char2` Flash-Decoding, `before_correction`, 104-block Coherent 64B SoA AllReduce, GPU Lattice Walk) is untouched.
+* **Bank-conflict-free 32×32 LDS-tiled `MMQ` `sdot4` GEMM (`gemm_q4_q8_mmq_32x32_kernel`, 56 VGPR, 0 spill):** large Prefill chunks (`count >= 32`) switch from `fused_qkvg_2row_pf8_kernel` to a 32×32 LDS-tiled GEMM (ik_llama.cpp `mmq.cu` architecture): +1-word row padding (`s_w_qs[32][33]`, `s_x_qs[32][65]`) eliminates bank conflicts, a 2×2 register microtile (`acc[2][2]`), and `#pragma unroll 2` on the inner word loop (full unroll spilled 14 VGPR). Weight reuse from LDS grows 32×.
+* **Verified on 2× MI50 (owner run, 100% accuracy):** short prompt (17 tok) **55.61 tok/s** (17.98 ms/tok, 2.56 tok/step); 4K — Prefill **132.43 tok/s** (up from 127.84), Decode **27.61 tok/s** (36.22 ms/tok, 2.10 tok/step); 8K — Prefill **114.29 tok/s** (up from 109.77), Decode **25.02 tok/s** (39.97 ms/tok, 2.03 tok/step) — the 8K failure is fully eliminated.
+* **`PP=2` hidden taps:** the `merge_hidden_snaps_dev0` requirement was already satisfied in v2.4.0 — verified intact, no changes needed.
 
 ---
 
