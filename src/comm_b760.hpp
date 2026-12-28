@@ -143,7 +143,7 @@ __global__ void comm_push_q8_to_host_kernel(
     __threadfence_system();  // Гарантируем видимость записи для peer GPU
     
     if (tid == 0) {
-        // Атомарно увеличиваем счётчик завершённых блоков
+        // Атомарно увеличиваем счётчик завершённых блоков (локальный atomicAdd по VRAM HBM2 — работает штатно)
         uint32_t done_count = atomicAdd(d_done_blocks, 1);
         
         // Если это последний блок (done_count == gridDim.x - 1), сбрасываем счётчик и сигналит peer
@@ -153,8 +153,10 @@ __global__ void comm_push_q8_to_host_kernel(
             
             // v1.7.2: вычисляем target_gen из d_step_gen + barrier_idx + 1
             uint32_t target_gen = (*d_step_gen) + barrier_idx + 1;
-            // Сигналим peer: записываем target_gen в sync-флаг
-            atomicExch(my_flag_base, target_gen);
+            // v1.7.4: B760 совместимость — обычная 32-битная запись (Posted MWr) вместо atomicExch
+            // B760 Root Complex не поддерживает PCIe AtomicOps в системную RAM, но Posted Write работает на 100%
+            *reinterpret_cast<volatile uint32_t*>(my_flag_base) = target_gen;
+            __threadfence_system();  // Гарантируем видимость записи для peer GPU
         }
     }
 }
@@ -179,15 +181,16 @@ __global__ void comm_pull_q8_and_reduce_kernel(
     
     // v1.7.1: FIXED — guard вместо раннего return
     if (blk < num_blocks) {
-        // v1.7.3: spin-wait на peer flag (tid == 0 спинит, остальные ждут __syncthreads)
-        // FIXED: L1-bypass atomicAdd(0) для обхода локального L1-кэша CU на gfx906
+        // v1.7.4: spin-wait на peer flag (tid == 0 спинит, остальные ждут __syncthreads)
+        // FIXED: volatile чтение coherent-памяти (hipHostMallocCoherent автоматически ставит бит glc)
         if (tid == 0) {
             // v1.7.2: вычисляем target_gen из d_step_gen + barrier_idx + 1
             uint32_t target_gen = (*d_step_gen) + barrier_idx + 1;
             
-            // v1.7.3: L1-bypass — atomicAdd(ptr, 0) обходит локальный L1-кэш и читает актуальное значение по PCIe
-            // (volatile чтение *vflag попадает в L1 и читает старое закэшированное значение на Vega 20)
-            while (atomicAdd(const_cast<uint32_t*>(peer_flag_base), 0) != target_gen) {
+            // v1.7.4: B760 совместимость — обычное volatile чтение coherent-памяти вместо atomicAdd(0)
+            // hipHostMallocCoherent гарантирует, что компилятор поставит бит glc для обхода L1-кэша
+            const volatile uint32_t* vflag = reinterpret_cast<const volatile uint32_t*>(peer_flag_base);
+            while (*vflag != target_gen) {
                 __builtin_amdgcn_s_sleep(1);  // Пауза 1 цикл, чтобы не перегружать шину
             }
         }
@@ -305,7 +308,9 @@ public:
             size_t sync_stride = 16 * sizeof(uint32_t);  // 64 байта на слот
             for (int d = 0; d < 2; ++d) {
                 GLIM_HIP_CHECK(hipSetDevice(d));
-                GLIM_HIP_CHECK(hipHostMalloc(&h_sync_flags[d], num_sync_slots * sync_stride, hipHostMallocMapped | hipHostMallocNonCoherent));
+                // v1.7.4: Coherent memory для флагов — B760 Root Complex не поддерживает PCIe AtomicOps
+                // hipHostMallocCoherent: компилятор HIP автоматически ставит бит glc для обхода L1-кэша при чтении
+                GLIM_HIP_CHECK(hipHostMalloc(&h_sync_flags[d], num_sync_slots * sync_stride, hipHostMallocMapped | hipHostMallocCoherent));
                 // Инициализируем флаги нулями
                 GLIM_HIP_CHECK(hipMemset(h_sync_flags[d], 0, num_sync_slots * sync_stride));
                 
