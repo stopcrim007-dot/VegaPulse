@@ -439,6 +439,32 @@ public:
         }
     }
 
+    // v1.7.0: Single-GPU push helper for HIP Graph capture (no streams[1-d] access)
+    void allreduce_q8_push_single(int d, const __half* d_in_d, int num_elems, int barrier_idx, hipStream_t stream_d) {
+        if (num_gpus < 2 || can_peer) return;
+        int num_blocks = num_elems >> 6;
+        int grid_q8 = (num_blocks + 3) / 4;
+        GLIM_HIP_CHECK(hipSetDevice(d));
+        hipLaunchKernelGGL(
+            comm_push_q8_to_host_kernel, dim3(grid_q8), dim3(256), 0, stream_d,
+            d_in_d, reinterpret_cast<CommBlockQ8*>(h_buf[d]), num_blocks,
+            h_sync_flags[d] + barrier_idx * 16, d_done_blocks[d], d_step_gen[d], barrier_idx
+        );
+    }
+
+    // v1.7.0: Single-GPU pull helper for HIP Graph capture (no streams[1-d] access)
+    void allreduce_q8_pull_single(int d, const __half* d_in_d, __half* d_out_d, int num_elems, int barrier_idx, hipStream_t stream_d) {
+        if (num_gpus < 2 || can_peer) return;
+        int num_blocks = num_elems >> 6;
+        int grid_q8 = (num_blocks + 3) / 4;
+        GLIM_HIP_CHECK(hipSetDevice(d));
+        hipLaunchKernelGGL(
+            comm_pull_q8_and_reduce_kernel, dim3(grid_q8), dim3(256), 0, stream_d,
+            d_in_d, reinterpret_cast<const CommBlockQ8*>(h_buf[1 - d]), d_out_d, num_blocks,
+            h_sync_flags[1 - d] + barrier_idx * 16, d_step_gen[d], barrier_idx
+        );
+    }
+
     void destroy() {
         if (num_gpus < 2) return;
         for (int d = 0; d < 2; ++d) {

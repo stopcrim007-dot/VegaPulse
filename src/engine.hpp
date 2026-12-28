@@ -235,9 +235,9 @@ public:
     hipGraphExec_t g_ffn_exec[8][52][2] = {{{nullptr}}};
     hipGraphExec_t g_head_exec[8][2] = {{nullptr}};
     // HIP Graph для 52-слойного цикла forward_speculative при batch_size == 4.
-    // Позиции (verify_pos) читаются ядрами из d_cur_pos, поэтому граф валиден на всех шагах.
-    hipGraphExec_t g_spec4_exec = nullptr;
-    bool g_spec4_captured = false;
+    // v1.7.0: два независимых одноплатных графа (один на каждый GPU) для захвата без hipEventRecord.
+    hipGraphExec_t g_spec4_gpu_exec[2] = {nullptr, nullptr};
+    bool g_spec4_gpu_captured[2] = {false, false};
     // HIP Graph для 52-слойного цикла forward_speculative при batch_size == 8
     // (7 draft + 1 anchor = 8 токенов за один проход pf8-ядер по весам).
     hipGraphExec_t g_spec8_exec = nullptr;
@@ -822,44 +822,86 @@ public:
             }
         };
 
-        // Захват/запуск HIP Graph: позиции (verify_pos) копируются в d_cur_pos перед
-        // каждым запуском, ptr-ядра читают их из device-памяти — граф валиден на всех шагах.
-        auto run_graph_body = [&](hipGraphExec_t& exec, bool& captured) {
+        // v1.7.0: два независимых одноплатных HIP Graph для batch_size == 4 && can_peer == 0
+        // Каждый граф захватывается на своём GPU без hipEventRecord/hipStreamWaitEvent.
+        if (batch_size == 4 && comm.can_peer == 0) {
+            comm.begin_step(streams);
             for (int d = 0; d < 2; ++d) {
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 GLIM_HIP_CHECK(hipMemcpyAsync(d_cur_pos[d], &verify_pos, sizeof(int), hipMemcpyHostToDevice, streams[d]));
             }
-            if (!captured) {
-                // Захват: BeginCapture ТОЛЬКО для корневого streams[0]. streams[1] автоматически
-                // вовлекается в граф через первый hipEventRecord/hipStreamWaitEvent в comm.allreduce_fp16.
-                GLIM_HIP_CHECK(hipSetDevice(0));
-                GLIM_HIP_CHECK(hipStreamBeginCapture(streams[0], hipStreamCaptureModeGlobal));
-                run_layer_body(true);
-                // Присоединяем хвостовую работу streams[1] обратно к streams[0] ПЕРЕД EndCapture,
-                // иначе hipStreamEndCapture возвращает "capturing stream has unjoined work".
-                GLIM_HIP_CHECK(hipSetDevice(1));
-                GLIM_HIP_CHECK(hipEventRecord(graph_join_ev, streams[1]));
-                GLIM_HIP_CHECK(hipSetDevice(0));
-                GLIM_HIP_CHECK(hipStreamWaitEvent(streams[0], graph_join_ev, 0));
-                hipGraph_t graph = nullptr;
-                GLIM_HIP_CHECK(hipSetDevice(0));
-                GLIM_HIP_CHECK(hipStreamEndCapture(streams[0], &graph));
-                GLIM_HIP_CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
-                GLIM_HIP_CHECK(hipGraphDestroy(graph));
-                captured = true;
-            }
-            GLIM_HIP_CHECK(hipSetDevice(0));
-            GLIM_HIP_CHECK(hipGraphLaunch(exec, streams[0]));
-        };
 
-        // ROCm 6.0: единый hipGraphExec_t привязывается к одному устройству (GPU0) —
-        // при hipGraphLaunch пакеты GPU1 исполняются на GPU0 с её VRAM-указателями
-        // -> Memory Fault в comm_pull_and_reduce_kernel. Межкартный захват отключён:
-        // прямой запуск run_layer_body для всех batch_size. Оптимизации сохранены
-        // внутри run_layer_body: pf8 sdot4-путь (batch 8 / max_draft 7) и
-        // copy_batch_rows_kernel для снапшотов hidden_states.
-        (void)run_graph_body;  // захват отключён (ROCm 6.0 cross-device replay)
-        run_layer_body(false);
+            // Lambda-тело 52 слоёв для одного GPU d
+            auto run_single_gpu_layers = [&](int d) {
+                for (int i = 0; i < num_layers; ++i) {
+                    // D2D снапшоты целевых слоёв только на GPU0
+                    if (d == 0) {
+                        for (int t = 0; t < NUM_TARGET_LAYERS; ++t) {
+                            if (TARGET_LAYERS[t] == i) {
+                                hipLaunchKernelGGL(copy_batch_rows_kernel, dim3(1, batch_size), dim3(256), 0, streams[0],
+                                                   d_x_batch[0], d_hidden_snap[0], batch_size, HIDDEN_SIZE,
+                                                   NUM_TARGET_LAYERS * HIDDEN_SIZE, t * HIDDEN_SIZE, HIDDEN_SIZE);
+                            }
+                        }
+                    }
+                    int attn_len_base = kv[0].get_attn_len(i);
+                    int write_slot_base = kv[0].get_write_slot(i, verify_pos);
+                    int max_slots = kv[0].layers[i].max_slots;
+
+                    GLIM_HIP_CHECK(hipSetDevice(d));
+                    const auto& L = shards[d].layers[i];
+                    if (i == 0) {
+                        hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d], d_x_batch[d], L.attn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
+                        hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
+                    }
+                    hipLaunchKernelGGL(fused_qkvg_2row_reg_kernel, dim3((4352 + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[d], L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8_tp[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, batch_size);
+                    // ptr-ядра: позиции читаются из d_cur_pos[d]
+                    hipLaunchKernelGGL(qk_norm_rope_kv_batch_ptr_kernel, dim3(17, batch_size), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_cur_pos[d], 16, 1, max_slots, ROPE_THETA, RMS_EPS);
+                    hipLaunchKernelGGL(gated_attn_batch_f16_ptr_kernel, dim3(16, batch_size), dim3(512), 0, streams[d], d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d], d_cur_pos[d], 16, 1, max_slots);
+                    hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((2048 / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_attn_act_batch[d], d_attn_q8_tp[d], 2048);
+                    hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[d], L.attn_out, d_attn_q8_tp[d], d_attn_part_batch[d], HIDDEN_SIZE, 2048, batch_size);
+
+                    // AllReduce после Attention (barrier_idx = i * 2)
+                    comm.allreduce_q8_push_single(d, d_attn_part_batch[d], batch_size * HIDDEN_SIZE, i * 2, streams[d]);
+                    comm.allreduce_q8_pull_single(d, d_attn_part_batch[d], d_attn_sum_batch[d], batch_size * HIDDEN_SIZE, i * 2, streams[d]);
+
+                    // Post-Attention norm + FFN
+                    hipLaunchKernelGGL(fused_post_res_pre_norm_q8_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                                       d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_x_q8_tp[d], HIDDEN_SIZE, RMS_EPS);
+                    hipLaunchKernelGGL(fused_gate_up_swiglu_q4_w64_kernel, dim3((9984 + 3) / 4), dim3(256), 0, streams[d], L.ffn_gate, L.ffn_up, d_h_batch[d], d_fact_batch[d], 9984, HIDDEN_SIZE, batch_size);
+                    hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[d], L.ffn_down, d_fact_q8_tp[d], d_ffn_part_batch[d], HIDDEN_SIZE, 9984, batch_size);
+
+                    // AllReduce после FFN (barrier_idx = i * 2 + 1)
+                    comm.allreduce_q8_push_single(d, d_ffn_part_batch[d], batch_size * HIDDEN_SIZE, i * 2 + 1, streams[d]);
+                    comm.allreduce_q8_pull_single(d, d_ffn_part_batch[d], d_ffn_sum_batch[d], batch_size * HIDDEN_SIZE, i * 2 + 1, streams[d]);
+
+                    // Final norm для следующего слоя
+                    if (i + 1 < num_layers) {
+                        hipLaunchKernelGGL(fused_post_res_pre_norm_q8_kernel, dim3(batch_size), dim3(256), 0, streams[d],
+                                           d_ffn_sum_batch[d], shards[d].layers[i + 1].attn_norm, d_x_batch[d], shards[d].layers[i + 1].ffn_norm, d_x_q8_tp[d], HIDDEN_SIZE, RMS_EPS);
+                    }
+                }
+            };
+
+            // Захват/запуск двух независимых графов
+            for (int d = 0; d < 2; ++d) {
+                GLIM_HIP_CHECK(hipSetDevice(d));
+                if (!g_spec4_gpu_captured[d]) {
+                    hipGraph_t graph = nullptr;
+                    GLIM_HIP_CHECK(hipStreamBeginCapture(streams[d], hipStreamCaptureModeThreadLocal));
+                    run_single_gpu_layers(d);
+                    GLIM_HIP_CHECK(hipStreamEndCapture(streams[d], &graph));
+                    GLIM_HIP_CHECK(hipGraphInstantiate(&g_spec4_gpu_exec[d], graph, nullptr, nullptr, 0));
+                    GLIM_HIP_CHECK(hipGraphDestroy(graph));
+                    g_spec4_gpu_captured[d] = true;
+                }
+                GLIM_HIP_CHECK(hipGraphLaunch(g_spec4_gpu_exec[d], streams[d]));
+            }
+        } else {
+            // Fallback: прямой запуск run_layer_body для всех batch_size
+            run_layer_body(false);
+        }
+
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));
             hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d], d_x_batch[d], shards[d].output_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
@@ -900,10 +942,13 @@ public:
     }
 
     ~GlimmerEngine() {
-        if (g_spec4_exec) {
-            GLIM_HIP_CHECK(hipSetDevice(0));
-            GLIM_HIP_CHECK(hipGraphExecDestroy(g_spec4_exec));
-            g_spec4_exec = nullptr;
+        // v1.7.0: освобождение двух независимых графов на каждом GPU
+        for (int d = 0; d < 2; ++d) {
+            if (g_spec4_gpu_exec[d]) {
+                GLIM_HIP_CHECK(hipSetDevice(d));
+                GLIM_HIP_CHECK(hipGraphExecDestroy(g_spec4_gpu_exec[d]));
+                g_spec4_gpu_exec[d] = nullptr;
+            }
         }
         if (g_spec8_exec) {
             GLIM_HIP_CHECK(hipSetDevice(0));

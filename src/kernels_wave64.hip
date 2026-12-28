@@ -5,6 +5,20 @@
 
 namespace glimmer {
 
+// v1.7.0: DPP (Data Parallel Primitives) редукция для wave64
+// row_shr с bound_ctrl=true подставляет 0.0f и накапливает сумму 16-поточной группы в lane%16 == 15;
+// после __shfl_down(16) и __shfl_down(32) полная сумма всех 64 потоков волны находится в lane == 15,
+// а __shfl(val, 15, 64) раздаёт её во все 64 потока.
+__device__ __forceinline__ float wave64_sum_dpp(float val) {
+    val += __builtin_amdgcn_update_dpp(val, val, 0x111, 0xf, 0xf, true); // row_shr:1
+    val += __builtin_amdgcn_update_dpp(val, val, 0x112, 0xf, 0xf, true); // row_shr:2
+    val += __builtin_amdgcn_update_dpp(val, val, 0x114, 0xf, 0xf, true); // row_shr:4
+    val += __builtin_amdgcn_update_dpp(val, val, 0x118, 0xf, 0xf, true); // row_shr:8
+    val += __shfl_down(val, 16, 64);
+    val += __shfl_down(val, 32, 64);
+    return __shfl(val, 15, 64);
+}
+
 __global__ void gemv_q4_w64_kernel(
     const BlockQ4W64* __restrict__ weights,
     const __half* __restrict__ x,
@@ -269,7 +283,7 @@ __global__ void gated_attn_decode_f16_kernel(
         float score = __shfl(dot, 0, 64);
 
         float new_max = fmaxf(max_score, score);
-        float exp_diff = expf(max_score - new_max), p = expf(score - new_max);
+        float exp_diff = exp2f((max_score - new_max) * 1.44269504f), p = exp2f((score - new_max) * 1.44269504f);
         sum_exp = sum_exp * exp_diff + p;
         acc0 = acc0 * exp_diff + p * __half2float(v_cache[kv_off + lane]);
         acc1 = acc1 * exp_diff + p * __half2float(v_cache[kv_off + lane + 64]);
@@ -827,7 +841,7 @@ __global__ void gated_attn_batch_f16_kernel(
         char2 kc = kb[hidx * 64 + lane], vc = vb[hidx * 64 + lane];
         float dot = (qf.x * kc.x + qf.y * kc.y) * (s2.x * scale);
         for (int o = 32; o > 0; o >>= 1) dot += __shfl_down(dot, o, 64);
-        float s = __shfl(dot, 0, 64), nm = fmaxf(max_s, s), ed = expf(max_s - nm), p = expf(s - nm);
+        float s = __shfl(dot, 0, 64), nm = fmaxf(max_s, s), ed = exp2f((max_s - nm) * 1.44269504f), p = exp2f((s - nm) * 1.44269504f);
         sum_e = sum_e * ed + p; a0 = a0 * ed + p * (vc.x * s2.y); a1 = a1 * ed + p * (vc.y * s2.y); max_s = nm;
     }
     __shared__ float s_max[8], s_sum[8]; __shared__ float2 s_out[8][64];
@@ -839,7 +853,7 @@ __global__ void gated_attn_batch_f16_kernel(
         for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, s_max[w]);
         float ts = 0.0f, f0 = 0.0f, f1 = 0.0f;
         #pragma unroll
-        for (int w = 0; w < 8; ++w) if (s_sum[w] > 0.0f) { float c = expf(s_max[w] - m_all); ts += s_sum[w] * c; f0 += s_out[w][lane].x * c; f1 += s_out[w][lane].y * c; }
+        for (int w = 0; w < 8; ++w) if (s_sum[w] > 0.0f) { float c = exp2f((s_max[w] - m_all) * 1.44269504f); ts += s_sum[w] * c; f0 += s_out[w][lane].x * c; f1 += s_out[w][lane].y * c; }
         float inv = (ts > 0.0f) ? (1.0f / ts) : 0.0f;
         float2 gf = __half22float2(reinterpret_cast<const __half2*>(gate)[q_off2 + lane]);
         reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn((f0 * inv) / (1.0f + expf(-gf.x)), (f1 * inv) / (1.0f + expf(-gf.y)));
@@ -965,8 +979,8 @@ __global__ void gated_attn_splitk_sdot4_stage1_kernel(
                 float score = static_cast<float>(idot) * (q_scale[g] * k_scale);
 
                 float new_max = fmaxf(max_s[g], score);
-                float rescale = expf(max_s[g] - new_max);
-                w[g] = expf(score - new_max);
+                float rescale = exp2f((max_s[g] - new_max) * 1.44269504f);
+                w[g] = exp2f((score - new_max) * 1.44269504f);
 
                 sum_s[g] = sum_s[g] * rescale + w[g];
                 max_s[g] = new_max;
@@ -1086,7 +1100,7 @@ __global__ void gated_attn_splitk_stage2_kernel(
     for (int s = 0; s < num_splits; ++s) {
         float ps = partial_sum[base_meta + s];
         if (ps > 0.0f) {
-            float scale = expf(partial_max[base_meta + s] - m_global);
+            float scale = exp2f((partial_max[base_meta + s] - m_global) * 1.44269504f);
             total_sum += ps * scale;
             acc_val += partial_acc[(base_meta + s) * 128 + d] * scale;
         }
@@ -1172,7 +1186,7 @@ __global__ void gated_attn_batch_f16_ptr_kernel(
         char2 kc = kb[hidx * 64 + lane], vc = vb[hidx * 64 + lane];
         float dot = (qf.x * kc.x + qf.y * kc.y) * (s2.x * scale);
         for (int o = 32; o > 0; o >>= 1) dot += __shfl_down(dot, o, 64);
-        float s = __shfl(dot, 0, 64), nm = fmaxf(max_s, s), ed = expf(max_s - nm), p = expf(s - nm);
+        float s = __shfl(dot, 0, 64), nm = fmaxf(max_s, s), ed = exp2f((max_s - nm) * 1.44269504f), p = exp2f((s - nm) * 1.44269504f);
         sum_e = sum_e * ed + p; a0 = a0 * ed + p * (vc.x * s2.y); a1 = a1 * ed + p * (vc.y * s2.y); max_s = nm;
     }
     __shared__ float s_max[8], s_sum[8]; __shared__ float2 s_out[8][64];
@@ -1184,7 +1198,7 @@ __global__ void gated_attn_batch_f16_ptr_kernel(
         for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, s_max[w]);
         float ts = 0.0f, f0 = 0.0f, f1 = 0.0f;
         #pragma unroll
-        for (int w = 0; w < 8; ++w) if (s_sum[w] > 0.0f) { float c = expf(s_max[w] - m_all); ts += s_sum[w] * c; f0 += s_out[w][lane].x * c; f1 += s_out[w][lane].y * c; }
+        for (int w = 0; w < 8; ++w) if (s_sum[w] > 0.0f) { float c = exp2f((s_max[w] - m_all) * 1.44269504f); ts += s_sum[w] * c; f0 += s_out[w][lane].x * c; f1 += s_out[w][lane].y * c; }
         float inv = (ts > 0.0f) ? (1.0f / ts) : 0.0f;
         float2 gf = __half22float2(reinterpret_cast<const __half2*>(gate)[q_off2 + lane]);
         reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn((f0 * inv) / (1.0f + expf(-gf.x)), (f1 * inv) / (1.0f + expf(-gf.y)));
