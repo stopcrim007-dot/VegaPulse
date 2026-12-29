@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v3.1.3](https://img.shields.io/badge/Release-v3.1.3-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.1.3) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v3.2.0](https://img.shields.io/badge/Release-v3.2.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.2.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -34,7 +34,15 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 
 ---
 
-### 🆕 v3.1.3 — Register-Cached `phys_page` in Paged Attention Loops, Correct `rollback` for `mapped_pages`
+### 🆕 v3.2.0 — Dynamic Verify Batch (No `bs=1` Fallback Stall) + Scales-in-Page TLB Locality
+
+* **Soft dynamic verification batch (`Dynamic Verify Batch`, `src/main.cpp`):** the hard `fallback_rem = 16` branch (full drafter disable for 16 steps of `bs=1` + a separate `encode_inject_dev`, which sharply dropped `tok/step` on long contexts) is removed from the `TP=2` speculative loops (server and CLI). Instead, the adaptive draft depth `cur_max_draft` is computed every step from the EMA efficiency `acc_ema`: `< 1.35f → 1` (`batch = 2`), `< 1.75f → min(max_draft, 2)` (`batch = 3`), otherwise `max_draft` (`batch = 4`); `acc_ema = 0.85f·acc_ema + 0.15f·n_acc` is updated continuously with no reset to `bs=1`. On `gfx906`, `batch = 2, 3, 4` use the same 1-tile `2row_reg` kernel, but under low predictability compute is spent only on the first draft token while still allowing 2 tokens to be accepted per step.
+* **`Scales-in-Page` — scales locality at the 4 KB page boundary (`src/kv_cache.hpp`, `src/kernels_wave64.hip`):** in `PagedKVCache`, K and the scales of each physical page are merged into one contiguous record — per-(page, head) stride = `16·128 B (K int8) + 16·sizeof(__half2) (scales) = 2048 + 64 = 2112 bytes`. The kernels `qk_norm_rope_kv_batch_kernel`, `gated_attn_batch_f16_kernel`, and `gated_attn_splitk_uint2_stage1_kernel` read K at `k_cache + (phys_page·n_kv_heads + kv_h)·2112 + slot·128` and the scale (`__half2`) at `... + 2048 + slot·4` when `block_table != nullptr`; the legacy `PP=2` path (`block_table == nullptr`) keeps the old formula (`k_cache + th·128`). The `d_v_pool` layout is unchanged. K and scales of one page now sit in a contiguous ~2 KB record (two adjacent pages ≈ 4 KB TLB) instead of scales living at the very end of the whole pool (tens of MB from `d_k_pool`) — eliminating TLB misses on KV reads at 8K–128K contexts.
+* **All 5 targets: BUILD_EXIT=0**, kernels **VGPR ≤ 52, ScratchSize = 0, 0 spill** (`qk_norm_rope_kv_batch` — 33 VGPR, `gated_attn_batch_f16` — 35 VGPR, `gated_attn_splitk_uint2_stage1` — 51 VGPR; the splitk kernel uses 32-bit paged offsets to stay within the register budget). Decode/Prefill measurements at 8K–128K are the next step — owner run on hardware.
+
+---
+
+### v3.1.3 — Register-Cached `phys_page` in Paged Attention Loops, Correct `rollback` for `mapped_pages`
 
 * **Register cache for `phys_page` in paged attention:** `gated_attn_batch_f16_kernel` (step `t += 8` with 16-token pages → `logical_page` changes only every 2 iterations) and `gated_attn_splitk_uint2_stage1_kernel` (4 consecutive wave slots share page `t_base >> 4` in 75% of cases) now cache `block_table[logical_page]` in two registers (`cached_lp`/`cached_phys`) — repeated global-memory reads in the inner KV loop are replaced by register hits.
 * **Correct `PagedKVCache::rollback` for the multi-request HTTP server:** rolling back to `accepted_seq_len` now removes all `mapped_pages` entries for logical pages `>= accepted_seq_len / 16` (the boundary partial page is re-mapped by the next `ensure_pages_for_range` without overwriting pages registered in `page_cache`), and decrements `ref_count` of temporary sentinel pages (decode/spec-generated) beyond the rollback boundary, returning them to `free_pages` — eliminating page leaks during multi-hour server operation (previously `ref_count` only grew, making LRU eviction dead).

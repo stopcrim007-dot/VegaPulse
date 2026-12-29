@@ -782,6 +782,15 @@ __global__ void swiglu_mul_f16_kernel(const __half* __restrict__ g, const __half
     }
 }
 
+// v3.2.0: Scales-in-Page — stride одной физической страницы в объединённом
+// буфере [K | scales]: на каждую KV-голову 16 слотов * 128 B (K int8) +
+// 16 слотов * sizeof(__half2) (scales) = 2048 + 64 = 2112 байт. K и scales
+// одной страницы лежат в смежной 2112-байтной записи (две соседние страницы
+// ~ 4 КБ TLB) вместо scales в конце всего пула (десятки МБ от d_k_pool).
+// Адрес K:    k_cache + (phys_page * n_kv_heads + kv_h) * 2112 + slot * 128
+// Адрес scale: k_cache + (phys_page * n_kv_heads + kv_h) * 2112 + 2048 + slot * 4
+constexpr size_t PAGE_HEAD_STRIDE = 16 * 128 + 16 * sizeof(__half2);  // 2112
+
 __global__ void qk_norm_rope_kv_batch_kernel(
     __half* __restrict__ q, __half* __restrict__ k, const __half* __restrict__ v,
     const float* __restrict__ q_norm, const float* __restrict__ k_norm,
@@ -805,30 +814,38 @@ __global__ void qk_norm_rope_kv_batch_kernel(
     float r0 = v0 * cs - v1 * sn, r1 = v0 * sn + v1 * cs;
     vec[lane * 2] = __float2half(r0); vec[lane * 2 + 1] = __float2half(r1);
     if (!is_q) {
-        // v3.1.1: PagedKV — ring-safe индекс логической страницы с учётом max_slots.
-        // Global (max_slots = global_ctx): t >> 4. SWA (max_slots = 2048): (t >> 4) & 127.
-        size_t hidx;
+        // v3.2.0: Scales-in-Page — K и scales смежны на (страница, голова).
+        // Paged-путь: k_off = (phys*n_kv_heads + h_local)*2112 + slot*128,
+        //             sc_off = то же + 2048 + slot*4 (scales внутри страницы).
+        // Legacy-путь (block_table == nullptr): K по hidx*128, scales в конце K-пула.
+        size_t k_off, sc_off, v_off;
         if (block_table) {
             int pos = base_pos + b;
             int logical_page = page_mask ? ((pos >> 4) & page_mask) : (pos >> 4);
             int phys_page = block_table[logical_page];
-            hidx = (static_cast<size_t>(phys_page) * n_kv_heads + h_local) * 16 + (pos & 15);
+            size_t hp = static_cast<size_t>(phys_page) * n_kv_heads + h_local;
+            size_t slot = pos & 15;
+            k_off = hp * PAGE_HEAD_STRIDE + slot * 128;
+            sc_off = hp * PAGE_HEAD_STRIDE + 16 * 128 + slot * sizeof(__half2);
+            v_off = hp * 16 * 128 + slot * 128;  // раскладка V-пула не изменена
         } else {
             int slot = (write_slot_base + b) % max_slots;
-            hidx = static_cast<size_t>(slot) * n_kv_heads + h_local;
+            size_t hidx = static_cast<size_t>(slot) * n_kv_heads + h_local;
+            k_off = hidx * 128;
+            sc_off = static_cast<size_t>(max_slots) * n_kv_heads * 128 + hidx * sizeof(__half2);
+            v_off = hidx * 128;
         }
-        size_t th = static_cast<size_t>(max_slots) * n_kv_heads;
         const __half* vb = v + (static_cast<size_t>(b) * n_kv_heads + h_local) * 128;
         float vv0 = __half2float(vb[lane * 2]), vv1 = __half2float(vb[lane * 2 + 1]);
         float mk = fmaxf(fabsf(r0), fabsf(r1)), mv = fmaxf(fabsf(vv0), fabsf(vv1));
         for (int o = 32; o > 0; o >>= 1) { mk = fmaxf(mk, __shfl_down(mk, o, 64)); mv = fmaxf(mv, __shfl_down(mv, o, 64)); }
         float skv = __shfl(mk, 0, 64) / 127.0f, svv = __shfl(mv, 0, 64) / 127.0f;
         float isk = (skv > 0.0f) ? (1.0f / skv) : 0.0f, isv = (svv > 0.0f) ? (1.0f / svv) : 0.0f;
-        char2* kc2 = reinterpret_cast<char2*>(k_cache + hidx * 128);
-        char2* vc2 = reinterpret_cast<char2*>(v_cache + hidx * 128);
+        char2* kc2 = reinterpret_cast<char2*>(k_cache + k_off);
+        char2* vc2 = reinterpret_cast<char2*>(v_cache + v_off);
         kc2[lane] = make_char2(static_cast<int8_t>(rintf(r0 * isk)), static_cast<int8_t>(rintf(r1 * isk)));
         vc2[lane] = make_char2(static_cast<int8_t>(rintf(vv0 * isv)), static_cast<int8_t>(rintf(vv1 * isv)));
-        if (lane == 0) reinterpret_cast<__half2*>(k_cache + th * 128)[hidx] = __floats2half2_rn(skv, svv);
+        if (lane == 0) reinterpret_cast<__half2*>(k_cache + sc_off)[0] = __floats2half2_rn(skv, svv);
     }
 }
 // ============================================================================
@@ -849,31 +866,41 @@ __global__ void gated_attn_batch_f16_kernel(
     float2 qf = __half22float2(reinterpret_cast<const __half2*>(q)[q_off2 + lane]);
     float scale = rsqrtf(128.0f), max_s = -1e30f, sum_e = 0.0f, a0 = 0.0f, a1 = 0.0f;
     int seq_len = attn_len_base + b + 1;
-    size_t th = static_cast<size_t>(max_slots) * n_kv_heads;
     const char2* kb = reinterpret_cast<const char2*>(k_cache);
     const char2* vb = reinterpret_cast<const char2*>(v_cache);
-    const __half2* sc = reinterpret_cast<const __half2*>(reinterpret_cast<const int8_t*>(k_cache) + th * 128);
-    // v3.1.3: регистровый кэш phys_page — шаг t += 8 при странице 16 токенов,
-    // т.е. logical_page меняется только каждые 2 итерации: половина чтений
-    // block_table[logical_page] из global памяти заменяется регистровым хитом.
+    // v3.2.0: указатель scales нужен только legacy-пути (block_table == nullptr);
+    // в paged-пути scales читаются вплотную внутри страницы (Scales-in-Page).
+    const __half2* sc = block_table ? nullptr
+        : reinterpret_cast<const __half2*>(reinterpret_cast<const int8_t*>(k_cache)
+              + static_cast<size_t>(max_slots) * n_kv_heads * 128);
+    // v3.1.3: регистровый кэш phys_page — при шаге t += 8 и размере страницы 16
+    // токенов logical_page меняется лишь каждые 2 итерации, т.е. половина чтений
+    // block_table[logical_page] из глобальной памяти заменяется регистровым хитом.
     int cached_lp = -1;
     int cached_phys = 0;
     for (int t = wave_id; t < seq_len; t += 8) {
-        // v3.1.1: PagedKV — ring-safe индекс логической страницы с учётом max_slots.
-        // Global (max_slots = global_ctx): t >> 4. SWA (max_slots = 2048): (t >> 4) & 127.
-        size_t hidx;
+        // v3.2.0: Scales-in-Page — paged-путь читает K и scales из смежной
+        // 2112-байтной записи на (страница, голова); раскладка V-пула не изменена.
+        float2 s2;
+        char2 kc, vc;
         if (block_table) {
             int logical_page = page_mask ? ((t >> 4) & page_mask) : (t >> 4);
             if (logical_page != cached_lp) {
                 cached_lp = logical_page;
                 cached_phys = block_table[logical_page];
             }
-            hidx = (static_cast<size_t>(cached_phys) * n_kv_heads + kvh) * 16 + (t & 15);
+            size_t hp = static_cast<size_t>(cached_phys) * n_kv_heads + kvh;
+            size_t slot = t & 15;
+            const int8_t* kp = reinterpret_cast<const int8_t*>(k_cache) + hp * PAGE_HEAD_STRIDE;
+            s2 = __half22float2(*reinterpret_cast<const __half2*>(kp + 16 * 128 + slot * sizeof(__half2)));
+            kc = *reinterpret_cast<const char2*>(kp + slot * 128 + lane * 2);
+            vc = vb[(hp * 16 + slot) * 64 + lane];
         } else {
-            hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kvh;
+            size_t hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kvh;
+            s2 = __half22float2(sc[hidx]);
+            kc = kb[hidx * 64 + lane];
+            vc = vb[hidx * 64 + lane];
         }
-        float2 s2 = __half22float2(sc[hidx]);
-        char2 kc = kb[hidx * 64 + lane], vc = vb[hidx * 64 + lane];
         float dot = (qf.x * kc.x + qf.y * kc.y) * (s2.x * scale);
         for (int o = 32; o > 0; o >>= 1) dot += __shfl_down(dot, o, 64);
         float s = __shfl(dot, 0, 64), nm = fmaxf(max_s, s), ed = exp2f((max_s - nm) * 1.44269504f), p = exp2f((s - nm) * 1.44269504f);
@@ -1221,12 +1248,12 @@ __global__ void gated_attn_splitk_uint2_stage1_kernel(
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     float inv_sqrt_d = rsqrtf(128.0f);
-    size_t th = static_cast<size_t>(max_slots) * n_kv_heads;
-    const uint2* kb_u2 = reinterpret_cast<const uint2*>(k_cache);
     const uint2* vb_u2 = reinterpret_cast<const uint2*>(v_cache);
-    const __half2* sc = reinterpret_cast<const __half2*>(
-        reinterpret_cast<const int8_t*>(k_cache) + th * 128
-    );
+    // v3.2.0: указатель scales нужен только legacy-пути (block_table == nullptr);
+    // в paged-пути scales читаются вплотную внутри страницы (Scales-in-Page).
+    const __half2* sc = block_table ? nullptr
+        : reinterpret_cast<const __half2*>(reinterpret_cast<const int8_t*>(k_cache)
+              + static_cast<size_t>(max_slots) * n_kv_heads * 128);
 
     // Цикл по слотам [t_start, t_end) с шагом 32 (8 волн × 4 слота)
     // v3.1.3: регистровый кэш phys_page — 4 последовательных слота t_base+0..3
@@ -1239,27 +1266,39 @@ __global__ void gated_attn_splitk_uint2_stage1_kernel(
         int t = t_base + slot_sub;
         bool active = (t < t_end);
 
-        // v3.1.1: PagedKV — ring-safe индекс логической страницы с учётом max_slots.
-        // Global (max_slots = global_ctx): t >> 4. SWA (max_slots = 2048): (t >> 4) & 127.
-        size_t hidx;
+        // v3.2.0: Scales-in-Page — paged-путь читает K и scales из смежной
+        // 2112-байтной записи на (страница, голова); раскладка V-пула не изменена.
+        // 32-битные смещения: paged-буфер < 2^31 байт (8192 стр. * 2112 B = 17.3 МБ),
+        // экономия VGPR против size_t (бюджет gfx906 <= 52 для этого ядра).
+        const uint2* kb_u2;
+        uint32_t vidx;
+        float2 s2;
         if (block_table) {
             int logical_page = page_mask ? ((t >> 4) & page_mask) : (t >> 4);
             if (logical_page != cached_lp) {
                 cached_lp = logical_page;
                 cached_phys = block_table[logical_page];
             }
-            hidx = (static_cast<size_t>(cached_phys) * n_kv_heads + kv_h) * 16 + (t & 15);
+            uint32_t hp = static_cast<uint32_t>(cached_phys) * static_cast<uint32_t>(n_kv_heads) + kv_h;
+            uint32_t slot = static_cast<uint32_t>(t & 15);
+            const int8_t* kp = reinterpret_cast<const int8_t*>(k_cache)
+                + static_cast<size_t>(hp) * PAGE_HEAD_STRIDE;
+            s2 = __half22float2(*reinterpret_cast<const __half2*>(kp + 16 * 128 + slot * sizeof(__half2)));
+            kb_u2 = reinterpret_cast<const uint2*>(kp + slot * 128);
+            vidx = (hp * 16 + slot) * 16;
         } else {
-            hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kv_h;
+            size_t hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kv_h;
+            s2 = __half22float2(sc[hidx]);
+            kb_u2 = reinterpret_cast<const uint2*>(k_cache) + hidx * 16;
+            vidx = static_cast<uint32_t>(hidx * 16);
         }
-        float2 s2 = __half22float2(sc[hidx]);
         float k_scale = s2.x * inv_sqrt_d;
         float v_scale = s2.y;
 
         // Чтение 8 байт (uint2 = 8 элементов int8) за одну 64-битную транзакцию
         uint2 k_u2, v_u2;
         if (active) {
-            k_u2 = kb_u2[hidx * 16 + sub_lane];
+            k_u2 = kb_u2[sub_lane];
         } else {
             k_u2 = make_uint2(0, 0);  // определённое значение для shuffle
         }
@@ -1295,7 +1334,7 @@ __global__ void gated_attn_splitk_uint2_stage1_kernel(
 
             // Чтение V и накопление acc
             if (active) {
-                v_u2 = vb_u2[hidx * 16 + sub_lane];
+                v_u2 = vb_u2[vidx + sub_lane];
                 const int8_t* v_bytes = reinterpret_cast<const int8_t*>(&v_u2);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {

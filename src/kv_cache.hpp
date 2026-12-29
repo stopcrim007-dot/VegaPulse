@@ -19,8 +19,9 @@ namespace glimmer {
 //
 // Архитектура:
 //   - Физический пул страниц: KV_PAGE_SIZE = 16 токенов на страницу
-//   - d_k_pool / d_v_pool: [num_pages, kv_heads, 16, 128] int8
-//   - d_scales: [num_pages, kv_heads, 16] half2 (scale для K и V)
+//   - d_k_pool: v3.2.0 [num_pages, kv_heads, 2112] — K (16*128 int8) + scales
+//     (16*half2) вплотную на каждую (страницу, голову): Scales-in-Page
+//   - d_v_pool: [num_pages, kv_heads, 16, 128] int8 (раскладка не изменена)
 //   - d_block_table: [max_pages_per_seq] int (logical -> physical page mapping)
 //   - Менеджер свободных страниц с ref_count и LRU вытеснением
 //   - Prefix Cache: FNV-1a хеш 16-токенных страниц для переиспользования
@@ -30,9 +31,9 @@ namespace glimmer {
 constexpr int KV_PAGE_SIZE = 16;  // токенов на страницу
 
 struct PagedKVLayer {
-    int8_t* d_k_pool = nullptr;      // [num_pages, kv_heads, 16, 128]
-    int8_t* d_v_pool = nullptr;      // [num_pages, kv_heads, 16, 128]
-    __half2* d_scales = nullptr;     // [num_pages, kv_heads, 16]
+    int8_t* d_k_pool = nullptr;   // v3.2.0: [num_pages, kv_heads, 2112] — K (2048 B) + scales (64 B) вплотную на (страница, голову)
+    int8_t* d_v_pool = nullptr;   // [num_pages, kv_heads, 16, 128] int8 (раскладка не изменена)
+    __half2* d_scales = nullptr;  // v3.2.0: не используется — scales вплотную внутри страницы (Scales-in-Page)
     int* d_block_table = nullptr;    // [max_pages_per_seq] logical -> physical
     std::vector<int> h_block_table;  // v3.1.1: host-копия block table (для upload_block_table)
     int num_pages = 0;
@@ -173,20 +174,20 @@ public:
                 layers[i].lru_pos[p] = std::prev(layers[i].lru_order.end());
             }
 
-            // Размер одной страницы: kv_heads * 16 * 128 int8
-            size_t page_size = static_cast<size_t>(kv_heads_per_shard) * KV_PAGE_SIZE * HEAD_DIM;
-            size_t bytes_k = static_cast<size_t>(layers[i].num_pages) * page_size;
-            size_t bytes_v = bytes_k;
-
-            // v3.1.1: Единый буфер [K-пул | scales] — ядра читают scales по адресу
-            // k_cache + max_slots * n_kv_heads * 128 (сразу за концом K-пула).
-            // Отдельный hipMalloc для d_scales не гарантирует смежность → OOB.
-            size_t bytes_scales = static_cast<size_t>(layers[i].num_pages) * kv_heads_per_shard * KV_PAGE_SIZE * sizeof(__half2);
-            size_t bytes_kv_combined = bytes_k + bytes_scales;
+            // v3.2.0: Scales-in-Page — K и scales каждой физической страницы —
+            // одна смежная запись. Stride на (страницу, голову):
+            //   16 слотов * 128 B (K int8) + 16 слотов * sizeof(__half2) (scales)
+            //   = 2048 + 64 = 2112 байт.
+            // K и scales одной страницы лежат в смежной 2112-байтной записи
+            // (~4 КБ TLB на две соседние страницы) вместо scales в конце всего
+            // пула (десятки МБ от d_k_pool → TLB-промахи при чтении KV на 8K-128K).
+            constexpr size_t PAGE_HEAD_STRIDE = 16 * HEAD_DIM + 16 * sizeof(__half2);  // 2112
+            size_t bytes_kv_combined = static_cast<size_t>(layers[i].num_pages) * kv_heads_per_shard * PAGE_HEAD_STRIDE;
             int8_t* kv_combined = nullptr;
             GLIM_HIP_CHECK(hipMalloc(&kv_combined, bytes_kv_combined));
             layers[i].d_k_pool = kv_combined;
-            layers[i].d_scales = reinterpret_cast<__half2*>(kv_combined + bytes_k);
+            layers[i].d_scales = nullptr;  // v3.2.0: scales вплотную внутри страницы, отдельный указатель не нужен
+            size_t bytes_v = static_cast<size_t>(layers[i].num_pages) * kv_heads_per_shard * KV_PAGE_SIZE * HEAD_DIM;
             GLIM_HIP_CHECK(hipMalloc(&layers[i].d_v_pool, bytes_v));
             GLIM_HIP_CHECK(hipMalloc(&layers[i].d_block_table, layers[i].max_pages_per_seq * sizeof(int)));
 
