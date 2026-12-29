@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v3.1.1](https://img.shields.io/badge/Release-v3.1.1-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.1.1) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v3.1.3](https://img.shields.io/badge/Release-v3.1.3-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.1.3) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -34,7 +34,15 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 
 ---
 
-### 🆕 v3.1.1 — PagedKVCache Integrated in TP=2 Main Path, Ring-Safe SWA Protection, Block Prefix Cache
+### 🆕 v3.1.3 — Register-Cached `phys_page` in Paged Attention Loops, Correct `rollback` for `mapped_pages`
+
+* **Register cache for `phys_page` in paged attention:** `gated_attn_batch_f16_kernel` (step `t += 8` with 16-token pages → `logical_page` changes only every 2 iterations) and `gated_attn_splitk_uint2_stage1_kernel` (4 consecutive wave slots share page `t_base >> 4` in 75% of cases) now cache `block_table[logical_page]` in two registers (`cached_lp`/`cached_phys`) — repeated global-memory reads in the inner KV loop are replaced by register hits.
+* **Correct `PagedKVCache::rollback` for the multi-request HTTP server:** rolling back to `accepted_seq_len` now removes all `mapped_pages` entries for logical pages `>= accepted_seq_len / 16` (the boundary partial page is re-mapped by the next `ensure_pages_for_range` without overwriting pages registered in `page_cache`), and decrements `ref_count` of temporary sentinel pages (decode/spec-generated) beyond the rollback boundary, returning them to `free_pages` — eliminating page leaks during multi-hour server operation (previously `ref_count` only grew, making LRU eviction dead).
+* **Includes the v3.1.2 hotfix:** five interconnected PagedKVCache addressing bugs that caused word repetition (`likely likely...`) with `block_table != nullptr` — per-layer page pools (SWA OOB), unique sentinel hashes (hash-0 collapse), per-instance `mapped_pages`, `ensure` on both GPUs, chunk-hash indexing from `base_pos`.
+* **All 5 targets: BUILD_EXIT=0**, kernels **VGPR ≤ 50, ScratchSize = 0, 0 spill** (`gated_attn_batch_f16` — 32 VGPR, `gated_attn_splitk_uint2_stage1` — 50 VGPR).
+* **Hardware-confirmed numbers (2× MI50, owner run):** Decode pure generation — **53.69 tok/s**, Prefill @ 4K — **205.58 tok/s**, block HTTP Prefix Cache — **96.7%** hit rate.
+
+### v3.1.1 — PagedKVCache Integrated in TP=2 Main Path, Ring-Safe SWA Protection, Block Prefix Cache
 
 * **PagedKVCache in GlimmerEngine (`src/engine.hpp`):** `GlimmerEngine` migrated from `HybridKVCache` to `PagedKVCache kv[2]` — paged KV-cache `KV_PAGE_SIZE=16` with combined `[K-pool | scales]` buffer (kernels read scales at `k_cache + max_slots*n_kv_heads*128`), shared page pool across all layers (`max_pages_pool = max(max_pages_global, max_pages_swa)`) and device block table `d_block_table`.
 * **Ring-safe SWA protection (`SWA_WINDOW=2048` = 128 pages):** in `qk_norm_rope_kv_batch_kernel`, `gated_attn_batch_f16_kernel` and `gated_attn_splitk_uint2_stage1_kernel` with non-null `block_table`, logical page index uses `page_mask`: Global — `t >> 4`, SWA — `(t >> 4) & page_mask` (100% protection against exceeding the 128-page SWA table on 4K–128K contexts).

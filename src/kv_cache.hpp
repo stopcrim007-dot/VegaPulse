@@ -340,8 +340,92 @@ public:
                                  num_pages * sizeof(int), hipMemcpyHostToDevice));
     }
 
-    inline void rollback(int accepted_seq_len) {
+    // v3.1.3: Откат к accepted_seq_len с корректной очисткой mapped_pages и
+    // возвратом временных (sentinel) страниц за границей отката в free_pages.
+    // Без этого при многозапросной работе HTTP-сервера (common < cached_ids.size())
+    // ensure_pages_for_range видел mapped_pages.count(key)==1 и пропускал выделение,
+    // перезаписывая страницы, которые могли быть закэшированы в page_cache;
+    // некэшированные sentinel-страницы при этом утекали (ref_count никогда не
+    // убывал, LRU-евикт не находил страниц с ref_count==0).
+    void rollback(int accepted_seq_len) {
         cur_seq_len = accepted_seq_len;
+
+        if (accepted_seq_len <= 0) {
+            // Полный откат: все маппинги недействительны.
+            mapped_pages.clear();
+            for (int i = 0; i < (int)layers.size(); ++i) {
+                auto& L = layers[i];
+                // Уменьшаем ref_count всех страниц и возвращаем в free_pages
+                // только те, что НЕ зарегистрированы в page_hash_of (uncached).
+                for (int phys = 0; phys < L.num_pages; ++phys) {
+                    if (L.ref_count[phys] > 0) {
+                        L.ref_count[phys] = 0;
+                        if (L.page_hash_of.find(phys) == L.page_hash_of.end()) {
+                            L.free_pages.push_back(phys);
+                        }
+                    }
+                }
+                // Чистим LRU-структуры для страниц вне page_hash_of.
+                for (auto it = L.lru_order.begin(); it != L.lru_order.end(); ) {
+                    int phys = *it;
+                    if (L.page_hash_of.find(phys) == L.page_hash_of.end()) {
+                        L.lru_pos.erase(phys);
+                        it = L.lru_order.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            return;
+        }
+
+        int keep_full_pages = accepted_seq_len / KV_PAGE_SIZE;
+
+        for (int i = 0; i < (int)layers.size(); ++i) {
+            auto& L = layers[i];
+            // Для SWA-слоёв: если accepted_seq_len >= SWA_WINDOW, ring-таблица
+            // уже перемалена и все 128 логических страниц актуальны — не трогаем.
+            if (!L.is_global && accepted_seq_len >= SWA_WINDOW) continue;
+
+            int cap = L.max_pages_per_seq;
+            // Удаляем из mapped_pages все ключи слоя с lp >= keep_full_pages
+            // и возвращаем временные (sentinel) страницы в free_pages.
+            for (int lp = keep_full_pages; lp < cap; ++lp) {
+                uint64_t key = (uint64_t)i * 1000000ull + (uint64_t)lp;
+                if (!mapped_pages.count(key)) continue;
+                mapped_pages.erase(key);
+
+                int phys = L.h_block_table[lp];
+                if (phys < 0 || phys >= L.num_pages) continue;
+
+                // Sentinel-страница: хеш = 0x8000... ^ (i<<40) ^ lp (MSB + точное
+                // совпадение с конструкцией из ensure_pages_for_range). Такие
+                // страницы несут prefix-cache ценности лишь временно — возвращаем в пул.
+                uint64_t sentinel = 0x8000000000000000ull
+                                    ^ ((uint64_t)i << 40) ^ (uint64_t)lp;
+                auto hit = L.page_hash_of.find(phys);
+                bool is_sentinel = (hit != L.page_hash_of.end() && hit->second == sentinel);
+
+                if (is_sentinel) {
+                    if (L.ref_count[phys] > 0) L.ref_count[phys]--;
+                    if (L.ref_count[phys] == 0) {
+                        // Страница свободна и не закэширована контентно — в пул.
+                        L.page_cache.erase(hit->second);
+                        L.page_hash_of.erase(hit);
+                        auto lit = L.lru_pos.find(phys);
+                        if (lit != L.lru_pos.end()) {
+                            L.lru_order.erase(lit->second);
+                            L.lru_pos.erase(lit);
+                        }
+                        L.free_pages.push_back(phys);
+                    }
+                }
+                // Не-sentinel (кэшированная контентная) страница остаётся в
+                // page_cache под LRU-управлением — но больше не в mapped_pages,
+                // поэтому следующий ensure_pages_for_range пересоздаст маппинг
+                // через get_or_allocate_page (cache hit → тот же phys, ref_count++).
+            }
+        }
     }
 
     void destroy() {

@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v3.1.1](https://img.shields.io/badge/Release-v3.1.1-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.1.1) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v3.1.3](https://img.shields.io/badge/Release-v3.1.3-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.1.3) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -31,7 +31,15 @@
 
 ---
 
-### 🆕 v3.1.1 — PagedKVCache интегрирован в основной путь TP=2, ring-safe защита SWA, блочный Prefix Cache
+### 🆕 v3.1.3 — Регистровый кэш `phys_page` в циклах страницного внимания, корректный `rollback` для `mapped_pages`
+
+* **Регистровый кэш `phys_page` в страницном внимании:** `gated_attn_batch_f16_kernel` (шаг `t += 8` при страницах по 16 токенов → `logical_page` меняется только каждые 2 итерации) и `gated_attn_splitk_uint2_stage1_kernel` (4 последовательных слота волны в 75% случаев делят страницу `t_base >> 4`) теперь кэшируют `block_table[logical_page]` в двух регистрах (`cached_lp`/`cached_phys`) — повторные чтения из глобальной памяти во внутреннем цикле KV заменяются регистровыми хитами.
+* **Корректный `PagedKVCache::rollback` для многозапросного HTTP-сервера:** откат к `accepted_seq_len` теперь удаляет из `mapped_pages` все записи логических страниц `>= accepted_seq_len / 16` (граничная неполная страница перераспределяется следующим `ensure_pages_for_range` без перезаписи страниц, зарегистрированных в `page_cache`), и уменьшает `ref_count` временных sentinel-страниц (decode/spec) за границей отката, возвращая их в `free_pages` — устранена утечка страниц при многочасовой работе сервера (ранее `ref_count` только рос, делая LRU-евикт мёртвым).
+* **Включает hotfix v3.1.2:** пять взаимосвязанных багов адресации PagedKVCache, давших повторы слов (`likely likely...`) при `block_table != nullptr` — per-layer пулы страниц (OOB в SWA), уникальные sentinel-хеши (hash-0 схлопывание), per-instance `mapped_pages`, `ensure` на обоих GPU, chunk-hash индексация от `base_pos`.
+* **Все 5 целей: BUILD_EXIT=0**, ядра **VGPR ≤ 50, ScratchSize = 0, 0 spill** (`gated_attn_batch_f16` — 32 VGPR, `gated_attn_splitk_uint2_stage1` — 50 VGPR).
+* **Подтверждённые цифры с железа (2× MI50, прогон владельца):** Decode на чистом выводе — **53.69 tok/s**, Prefill @ 4K — **205.58 tok/s**, блочный HTTP Prefix Cache — **96.7%** hit rate.
+
+### v3.1.1 — PagedKVCache интегрирован в основной путь TP=2, ring-safe защита SWA, блочный Prefix Cache
 
 * **PagedKVCache в GlimmerEngine (`src/engine.hpp`):** `GlimmerEngine` переведён с `HybridKVCache` на `PagedKVCache kv[2]` — страницный KV-кэш `KV_PAGE_SIZE=16` с единым буфером `[K-пул | scales]` (ядра читают scales по адресу `k_cache + max_slots*n_kv_heads*128`), общим пулом страниц на все слои (`max_pages_pool = max(max_pages_global, max_pages_swa)`) и device-таблицей `d_block_table`.
 * **Ring-safe защита SWA-кольца (`SWA_WINDOW=2048` = 128 страниц):** в ядрах `qk_norm_rope_kv_batch_kernel`, `gated_attn_batch_f16_kernel` и `gated_attn_splitk_uint2_stage1_kernel` при ненулевом `block_table` логическая страница берётся с учётом `page_mask`: Global — `t >> 4`, SWA — `(t >> 4) & page_mask` (100% защита от выхода за пределы 128-страничной таблицы на контекстах 4K–128K).

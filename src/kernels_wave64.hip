@@ -853,14 +853,22 @@ __global__ void gated_attn_batch_f16_kernel(
     const char2* kb = reinterpret_cast<const char2*>(k_cache);
     const char2* vb = reinterpret_cast<const char2*>(v_cache);
     const __half2* sc = reinterpret_cast<const __half2*>(reinterpret_cast<const int8_t*>(k_cache) + th * 128);
+    // v3.1.3: регистровый кэш phys_page — шаг t += 8 при странице 16 токенов,
+    // т.е. logical_page меняется только каждые 2 итерации: половина чтений
+    // block_table[logical_page] из global памяти заменяется регистровым хитом.
+    int cached_lp = -1;
+    int cached_phys = 0;
     for (int t = wave_id; t < seq_len; t += 8) {
         // v3.1.1: PagedKV — ring-safe индекс логической страницы с учётом max_slots.
         // Global (max_slots = global_ctx): t >> 4. SWA (max_slots = 2048): (t >> 4) & 127.
         size_t hidx;
         if (block_table) {
             int logical_page = page_mask ? ((t >> 4) & page_mask) : (t >> 4);
-            int phys_page = block_table[logical_page];
-            hidx = (static_cast<size_t>(phys_page) * n_kv_heads + kvh) * 16 + (t & 15);
+            if (logical_page != cached_lp) {
+                cached_lp = logical_page;
+                cached_phys = block_table[logical_page];
+            }
+            hidx = (static_cast<size_t>(cached_phys) * n_kv_heads + kvh) * 16 + (t & 15);
         } else {
             hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kvh;
         }
@@ -1221,6 +1229,12 @@ __global__ void gated_attn_splitk_uint2_stage1_kernel(
     );
 
     // Цикл по слотам [t_start, t_end) с шагом 32 (8 волн × 4 слота)
+    // v3.1.3: регистровый кэш phys_page — 4 последовательных слота t_base+0..3
+    // волны в 75% случаев лежат на одной странице t_base >> 4 (хвост переходит
+    // на следующую лишь при (t_base & 15) == 13..15): чтения block_table
+    // заменяются регистровым хитом при совпадении logical_page.
+    int cached_lp = -1;
+    int cached_phys = 0;
     for (int t_base = t_start + wave_id * 4; t_base < t_end; t_base += 32) {
         int t = t_base + slot_sub;
         bool active = (t < t_end);
@@ -1230,8 +1244,11 @@ __global__ void gated_attn_splitk_uint2_stage1_kernel(
         size_t hidx;
         if (block_table) {
             int logical_page = page_mask ? ((t >> 4) & page_mask) : (t >> 4);
-            int phys_page = block_table[logical_page];
-            hidx = (static_cast<size_t>(phys_page) * n_kv_heads + kv_h) * 16 + (t & 15);
+            if (logical_page != cached_lp) {
+                cached_lp = logical_page;
+                cached_phys = block_table[logical_page];
+            }
+            hidx = (static_cast<size_t>(cached_phys) * n_kv_heads + kv_h) * 16 + (t & 15);
         } else {
             hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kv_h;
         }
