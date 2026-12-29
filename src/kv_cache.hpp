@@ -340,13 +340,20 @@ public:
                                  num_pages * sizeof(int), hipMemcpyHostToDevice));
     }
 
-    // v3.1.3: Откат к accepted_seq_len с корректной очисткой mapped_pages и
-    // возвратом временных (sentinel) страниц за границей отката в free_pages.
-    // Без этого при многозапросной работе HTTP-сервера (common < cached_ids.size())
-    // ensure_pages_for_range видел mapped_pages.count(key)==1 и пропускал выделение,
-    // перезаписывая страницы, которые могли быть закэшированы в page_cache;
-    // некэшированные sentinel-страницы при этом утекали (ref_count никогда не
-    // убывал, LRU-евикт не находил страниц с ref_count==0).
+    // v3.1.4: Откат к принятой длине после speculative decode.
+    //
+    // Правила (фикс регрессии 9bb2017 — зацикливание `OrOrOr...` на ~112-м токене):
+    // 1. SWA-слои НЕ трогаем вообще: их block_table — кольцо на 128 логических
+    //    страниц, и ключ (layer, lp) остаётся нужным для кольцевой записи, даже
+    //    если абсолютная страница p за границей accepted_seq_len.
+    // 2. Для Global-слоёв удаляем из mapped_pages только страницы, в которых
+    //    не осталось НИ ОДНОГО принятого токена: p > (accepted_seq_len-1)/16.
+    //    Граничная неполная страница p == (accepted_seq_len-1)/16 СОДЕРЖИТ
+    //    принятые токены и обязана остаться замапленной — иначе следующий
+    //    ensure_pages_for_range перевыделяет её и затирает KV принятых токенов.
+    // 3. Освобождённые sentinel-страницы (временные, без prefix-cache ценности)
+    //    возвращаются в free_pages — без этого ref_count только рос и LRU-евикт
+    //    был мёртв (утечка страниц при многочасовой работе HTTP-сервера).
     void rollback(int accepted_seq_len) {
         cur_seq_len = accepted_seq_len;
 
@@ -379,18 +386,19 @@ public:
             return;
         }
 
-        int keep_full_pages = accepted_seq_len / KV_PAGE_SIZE;
+        // Первая страница БЕЗ единого принятого токена (строго больше границей):
+        // accepted=16 → first_dropped=1; accepted=17 → first_dropped=1;
+        // accepted=112 → first_dropped=7 (страница 6 с токенами 96..111 цела).
+        int first_dropped = (accepted_seq_len - 1) / KV_PAGE_SIZE + 1;
 
         for (int i = 0; i < (int)layers.size(); ++i) {
             auto& L = layers[i];
-            // Для SWA-слоёв: если accepted_seq_len >= SWA_WINDOW, ring-таблица
-            // уже перемалена и все 128 логических страниц актуальны — не трогаем.
-            if (!L.is_global && accepted_seq_len >= SWA_WINDOW) continue;
+            // Правило 1: SWA-кольцо не трогаем — ключи (layer, lp) нужны для
+            // кольцевой записи при pos >= SWA_WINDOW.
+            if (!L.is_global) continue;
 
             int cap = L.max_pages_per_seq;
-            // Удаляем из mapped_pages все ключи слоя с lp >= keep_full_pages
-            // и возвращаем временные (sentinel) страницы в free_pages.
-            for (int lp = keep_full_pages; lp < cap; ++lp) {
+            for (int lp = first_dropped; lp < cap; ++lp) {
                 uint64_t key = (uint64_t)i * 1000000ull + (uint64_t)lp;
                 if (!mapped_pages.count(key)) continue;
                 mapped_pages.erase(key);
