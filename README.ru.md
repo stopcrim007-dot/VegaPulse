@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v4.0.0](https://img.shields.io/badge/Release-v4.0.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v4.0.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v3.2.0](https://img.shields.io/badge/Release-v3.2.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.2.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -28,19 +28,6 @@
 * **36-байтное выравнивание `BlockQ4W64` в VRAM** при загрузке `.glim`: дисковый формат остаётся 34 байта (`BlockQ4W64Disk`), но веса распаковываются в 36-байтный `BlockQ4W64` с `uint16_t pad` для одиночных 32-битных `global_load_dword` вместо парных 16-битных `global_load_ushort` — лучший коалесинг HBM2 на `gfx906`.
 * **Сквозное слияние нормализаций и квантования (`fused_post_res_pre_norm_q8_kernel`):** объединение `post_attn_norm + ffn_norm + Q8` внутри слоя и `post_ffw_norm(i) + attn_norm(i+1) + Q8` между слоями `0..50` — экономия **154 запусков ядер** и **154 проходов по HBM2** на каждый спекулятивный шаг.
 * **Ускорение драфтера `DFlash-2` на `GPU0`:** офлайн-квантование матриц свёртки (`attn_conv_proj`, `ffn_conv_proj`) и `selector_hidden` в `Q8_W64` (`sdot4`), плюс одноплатный `HIP Graph` для 5 слоёв драфтера (кэш `g_draft_exec[17]`, `d_pos_info` на GPU0).
-
----
-
-### 🆕 v4.0.0 — Ревизия `PP=2`: rocBLAS выброшен, 32×32 MMQ Prefill, Argmax LM Head batch ≤ 8, Zero-CPU Top-16, `--max-draft 6`, stream-safe DFlash
-
-* **rocBLAS выброшен из `PP=2` (`src/pp_engine.hpp`):** удалены `gemm_prefill_rocblas`, `blas_handles[2]`, `d_w_f16[2]` (экономия 126.8 МБ VRAM на каждую карту) и `<rocblas/rocblas.h>`; Prefill при `batch ≥ 32` (все 8 проекций слоя: `attn_q/k/v/gate`, `attn_out`, `ffn_gate/up/down`) работает на собственном `gemm_q4_q8_mmq_32x32_kernel` (32×32 LDS MMQ `sdot4`, 63 VGPR, 0 spill) поверх Q8-квантованных активаций, со слитным SwiGLU+Q8 перед `ffn_down`. Формула `num_splits` в `launch_pp_gated_attn` исправлена под `NUM_HEADS = 32` (`base_blocks = 32·batch` вместо `16·batch`).
-* **Встроенный Argmax в эпилоге LM Head расширен до batch ≤ 8 (`gemm_q4_q8_2row_argmax_kernel`):** `acc[2][8]` + `s_v/s_i[8][4]`, эпилог `tid = 0..7` (42 VGPR, ScratchSize = 0, 0 spill) — при `--max-draft 6` (`batch = 7`) верификатор сразу выдаёт 7 готовых `int` ID без записи 1.4 млн логитов в HBM2 и без softcap.
-* **Окно драфтера расширено (`src/dflash.hpp`):** обрезание `eval_block` снято с 6 до 8; Q8×Q8 `sdot4` GEMM в `compute_gate_async`/`compute_gate_from_dev` расширен до `active_block ≤ 8` (`gemm_q8_q8_2row_reg_kernel`, 33 VGPR, тайлинг `blockIdx.y * 4`).
-* **Zero-CPU Top-16 Coherent в `PP=2`:** `h_topk_ids_1`/`h_topk_vals_1` (`hipHostMallocMapped | hipHostMallocCoherent`, 16×16) — `compute_batch_topk16_from_hidden` (ветка расширена до `count ≤ 8`) пишет слитый Top-16 туда, а `dflash_lattice_walk_kernel` на GPU0 читает его zero-copy по PCIe (без синхронных D2H/H2D копий кандидатов на каждом шаге драфтера); поб-stepовое выделение `std::vector<__half>` в `merge_hidden_snaps` убрано (предвыделенный `tmp_snap_buf`); host-staging fallback в `merge_hidden_snaps_dev0` копирует только слоты `t = 2,3,4` (слои ≥ split), не затирая `t = 0,1`, уже лежащие на GPU0.
-* **Фикс гонки потоков DFlash-2 (`src/main.cpp`):** все копии `last_snap → d_hidden_snap[0]` (prefill и по-шаговая) выполняются асинхронно на `drafter.stream` с явным `hipStreamSynchronize(drafter.stream)` — ранее синхронный `hipMemcpy` на default stream гонкался с `encode_inject_batch_dev` и запусками спекулятивных графов (причина повторов `readyreadyready...` в прогонах `PP=2`).
-* **Мягкий Dynamic Verify Batch в `PP=2`** (как в `TP=2` v3.2.0): жёсткий `fallback_rem = 16` заменён адаптивной глубиной `cur_max_draft` по `acc_ema` (`< 1.35f → 1`, `< 1.75f → min(max_draft, 2)`, иначе `max_draft`) с непрерывным EMA и без сброса в `bs=1`. В `PP=2` межкарточный обмен всего 1 раз за шаг (стык слоёв), поэтому окно `--max-draft 6` (`batch = 7`) не ограничено шиной B760.
-* **Путь `TP=2` не тронут** (эталон v3.2.0: пик 53.97 tok/s, 32.06 tok/s @ 8K, Prefill 205.58–208.95 tok/s, блочный Prefix Cache 97.2%).
-* **Все 5 целей: `BUILD_EXIT=0`**; изменённые ядра **VGPR ≤ 64, ScratchSize = 0, 0 spill** (`gemm_q4_q8_2row_argmax` — 42 VGPR, `gemm_q4_q8_mmq_32x32` — 63 VGPR, `gemm_q8_q8_2row_reg` — 33 VGPR, `gemm_q4_q8_2row_reg` — 35 VGPR; `-Rpass-analysis=kernel-resource-usage`). Замеры на железе — после прогона владельца на 2× MI50.
 
 ---
 
