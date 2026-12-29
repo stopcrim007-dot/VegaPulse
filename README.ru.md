@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v3.1.0](https://img.shields.io/badge/Release-v3.1.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.1.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v3.1.1](https://img.shields.io/badge/Release-v3.1.1-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.1.1) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -31,7 +31,16 @@
 
 ---
 
-### 🆕 v3.1.0 — Полный 32×32 `MMQ` для всех проекций Prefill, целочисленный аккумулятор `isum`, страницный `Q8_0` KV-кэш + блочный Prefix Cache
+### 🆕 v3.1.1 — PagedKVCache интегрирован в основной путь TP=2, ring-safe защита SWA, блочный Prefix Cache
+
+* **PagedKVCache в GlimmerEngine (`src/engine.hpp`):** `GlimmerEngine` переведён с `HybridKVCache` на `PagedKVCache kv[2]` — страницный KV-кэш `KV_PAGE_SIZE=16` с единым буфером `[K-пул | scales]` (ядра читают scales по адресу `k_cache + max_slots*n_kv_heads*128`), общим пулом страниц на все слои (`max_pages_pool = max(max_pages_global, max_pages_swa)`) и device-таблицей `d_block_table`.
+* **Ring-safe защита SWA-кольца (`SWA_WINDOW=2048` = 128 страниц):** в ядрах `qk_norm_rope_kv_batch_kernel`, `gated_attn_batch_f16_kernel` и `gated_attn_splitk_uint2_stage1_kernel` при ненулевом `block_table` логическая страница берётся с учётом `page_mask`: Global — `t >> 4`, SWA — `(t >> 4) & page_mask` (100% защита от выхода за пределы 128-страничной таблицы на контекстах 4K–128K).
+* **`ensure_pages_for_range` + `upload_all_block_tables`** перед каждым `forward_token` / `forward_prefill_chunk` / `forward_speculative` — FNV-1a цепочка хешей 16-токенных страниц, маппинг logical → physical с переиспользованием через `page_cache`.
+* **Блочный Prefix Cache в HTTP-сервере (`src/main.cpp`):** постраничный матчинг по `hash_kv_page` с точной сверкой токенов и защитой SWA при частичном попадании в префикс.
+* **Все 5 целей: BUILD_EXIT=0**, ядра **VGPR ≤ 47, ScratchSize = 0, 0 spill**.
+* **Реальные замеры на 2× MI50 (v3.1.0, коммит 453e6f9):** Prefill @ 4K — **208.95 tok/s** (19.60 с), Prefill @ 8K — **181.96 tok/s** (45.02 с), Decode @ 8K — **27.55 tok/s** (36.30 ms/tok), пик короткого Decode — **55.61 tok/s**.
+
+### v3.1.0 — Полный 32×32 `MMQ` для всех проекций Prefill, целочисленный аккумулятор `isum`, страницный `Q8_0` KV-кэш + блочный Prefix Cache
 
 * **Полный 32×32 `MMQ` для всех тяжёлых проекций Prefill (`count >= 32`):** `attn_out` (6656×2048), `ffn_gate`/`ffn_up` (9984×6656) и `ffn_down` (6656×9984) переведены с `gemm_q4_q8_2row_pf8_kernel` на `gemm_q4_q8_mmq_32x32_kernel` — в v3.0.0 на LDS-тайловый MMQ были только Q/K/V/Gate (~20% FLOPS слоя), теперь ~80% FLOPS слоя работают на bank-conflict-free тайлах 32×32. Для `2 <= count < 32` сохранён проверенный путь `2row_pf8`.
 * **Целочисленный аккумулятор `isum` в `gemm_q4_q8_mmq_32x32_kernel` (63 VGPR, ScratchSize=0, 0 spill):** умножение масштабов `(dw * dx) * isum` вынесено из внутреннего цикла по словам и выполняется ровно один раз на блок `bk` (ранее 8 раз на блок, хотя масштабы веса/активации постоянны для всех 64 элементов блока); `sdot4` теперь накапливает прямо в четыре живых int32-регистра. `#pragma unroll 1` на цикле по словам (unroll 2 держал две итерации загрузок одновременно и давал spill 6 VGPR).

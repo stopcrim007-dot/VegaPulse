@@ -72,12 +72,12 @@ __global__ void fused_swiglu_quantize_q8_kernel(const __half*, const __half*, Bl
 __global__ void gemm_q4_q8_2row_reg_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
 __global__ void fused_qkvg_2row_reg_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ8W64*, __half*, __half*, __half*, __half*, int, int, int, int, int);
 __global__ void swiglu_mul_f16_kernel(const __half*, const __half*, __half*, int);
-__global__ void qk_norm_rope_kv_batch_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, int, int, int, int, int, float, float, const int*);
-__global__ void gated_attn_batch_f16_kernel(const __half*, const __half*, const __half*, const __half*, __half*, int, int, int, int, const int*);
-__global__ void qk_norm_rope_kv_batch_ptr_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, const int*, int, int, int, float, float);
-__global__ void gated_attn_batch_f16_ptr_kernel(const __half*, const __half*, const __half*, const __half*, __half*, const int*, int, int, int);
+__global__ void qk_norm_rope_kv_batch_kernel(__half*, __half*, const __half*, const float*, const float*, int8_t*, int8_t*, int, int, int, int, int, float, float, const int*, int);
+__global__ void gated_attn_batch_f16_kernel(const __half*, const int8_t*, const int8_t*, const __half*, __half*, int, int, int, int, const int*, int);
+__global__ void qk_norm_rope_kv_batch_ptr_kernel(__half*, __half*, const __half*, const float*, const float*, int8_t*, int8_t*, const int*, int, int, int, float, float);
+__global__ void gated_attn_batch_f16_ptr_kernel(const __half*, const int8_t*, const int8_t*, const __half*, __half*, const int*, int, int, int);
 __global__ void gated_attn_splitk_sdot4_stage1_kernel(const __half*, const __half*, const __half*, float*, float*, float*, int, int, int, int, int);
-__global__ void gated_attn_splitk_uint2_stage1_kernel(const __half*, const __half*, const __half*, float*, float*, float*, int, int, int, int, int, const int*);
+__global__ void gated_attn_splitk_uint2_stage1_kernel(const __half*, const int8_t*, const int8_t*, float*, float*, float*, int, int, int, int, int, const int*, int);
 __global__ void gated_attn_splitk_stage2_kernel(const float*, const float*, const float*, const __half*, __half*, int, int);
 
 class GlimmerEngine {
@@ -85,7 +85,7 @@ public:
     int num_layers = NUM_LAYERS;
     int vocab_per_shard = VOCAB_SIZE / 2;
     ShardWeights shards[2];
-    HybridKVCache kv[2];
+    PagedKVCache kv[2];  // v3.1.1: страницный KV-кэш с блочным Prefix Cache
     CommBackend comm;
     __half* d_up_batch[2] = {nullptr, nullptr};
     BlockQ8W64* d_x_q8_tp[2] = {nullptr, nullptr};
@@ -143,8 +143,9 @@ public:
     // stage2: gridDim.x = n_q_heads = 16, gridDim.y = batch_size; blockDim.x = 128 (редукция сплитов + Swish/Sigmoid gating)
     inline void launch_gated_attn_splitk(
         int d, int batch_size, int attn_len_base, int max_slots,
-        const __half* q, const __half* k_cache, const __half* v_cache, const __half* gate, __half* out,
-        float* split_max, float* split_sum, float* split_acc, hipStream_t stream
+        const __half* q, const int8_t* k_cache, const int8_t* v_cache, const __half* gate, __half* out,
+        float* split_max, float* split_sum, float* split_acc, hipStream_t stream,
+        const int* block_table = nullptr, int page_mask = 0
     ) {
         int seq_max = attn_len_base + batch_size;
         // Кэшированная проверка GLIM_NO_SPLITK=1: принудительно 1-головый 8-волновой fast-path
@@ -159,7 +160,7 @@ public:
         if (no_splitk || batch_size >= 32 || seq_max <= 2048) {
             hipLaunchKernelGGL(gated_attn_batch_f16_kernel,
                 dim3(16, batch_size), dim3(512), 0, stream,
-                q, k_cache, v_cache, gate, out, 16, 1, attn_len_base, max_slots, nullptr);
+                q, k_cache, v_cache, gate, out, 16, 1, attn_len_base, max_slots, block_table, page_mask);
             return;
         }
         // Split-K только для 13 Global-слоёв на длинном контексте (> 2K), batch_size < 32.
@@ -169,7 +170,7 @@ public:
         num_splits = std::min(num_splits, (seq_max + 255) / 256);
         hipLaunchKernelGGL(gated_attn_splitk_uint2_stage1_kernel,
             dim3(16, batch_size, num_splits), dim3(512), 0, stream,
-            q, k_cache, v_cache, split_max, split_sum, split_acc, 16, 1, attn_len_base, max_slots, num_splits, nullptr);
+            q, k_cache, v_cache, split_max, split_sum, split_acc, 16, 1, attn_len_base, max_slots, num_splits, block_table, page_mask);
         hipLaunchKernelGGL(gated_attn_splitk_stage2_kernel,
             dim3(16, batch_size), dim3(128), 0, stream,
             split_max, split_sum, split_acc, gate, out, 16, num_splits);
@@ -396,6 +397,16 @@ public:
             GLIM_HIP_CHECK(hipMemcpyAsync(d_x[d], emb_buf.data(), HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice, streams[d]));
         }
 
+        // v3.1.1: PagedKV — гарантировать страницу под позицию pos (batch=1, hash=0)
+        {
+            std::vector<uint64_t> empty_hashes;
+            static std::unordered_set<uint64_t> mapped_tokens;
+            if (kv[0].ensure_pages_for_range(pos + 1, empty_hashes, mapped_tokens) >= 0) {
+                kv[0].upload_all_block_tables();
+                kv[1].upload_all_block_tables();
+            }
+        }
+
         for (int i = 0; i < num_layers; ++i) {
             // Съём hidden_states для драфтера DFlash (слои {2,14,26,38,50})
             if (capture_hidden) {
@@ -423,6 +434,9 @@ public:
             for (int d = 0; d < 2; ++d) {
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 const auto& L = shards[d].layers[i];
+                // v3.1.1: PagedKV — ring-safe block_table + page_mask для ядра записи KV
+                const int* bt = kv[d].layers[i].d_block_table;
+                int pm = kv[d].layers[i].page_mask;
                 hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(1), dim3(256), 0, streams[d], d_x[d], L.attn_norm, d_h[d], HIDDEN_SIZE, RMS_EPS);
                 hipLaunchKernelGGL(fused_qkvg_q4_w64_kernel, dim3((4352 + 3) / 4), dim3(256), 0, streams[d],
                     L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_h[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, 1);
@@ -430,14 +444,14 @@ public:
                 // Раскладка d_q_batch/d_k_batch/d_v_batch/d_gate_batch при batch=1
                 // идентична d_q/d_k/d_v/d_gate: [Q(2048), K(128), V(128), Gate(2048)].
                 hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(17, 1), dim3(64), 0, streams[d],
-                    d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v,
-                    16, 1, pos, write_slot, max_slots, ROPE_THETA, RMS_EPS, nullptr);
+                    d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool,
+                    16, 1, pos, write_slot, max_slots, ROPE_THETA, RMS_EPS, bt, pm);
 
                 // Q8-чтение KV (int8 + per-slot scale) — 132B/слот, как в prefill и spec.
                 // Split-K Flash-Decoding для batch_size < 32 (загружает все 64 CU)
                 launch_gated_attn_splitk(d, 1, attn_len_base, max_slots,
-                    d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d],
-                    d_attn_split_max[d], d_attn_split_sum[d], d_attn_split_acc[d], streams[d]);
+                    d_q_batch[d], kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, d_gate_batch[d], d_attn_act_batch[d],
+                    d_attn_split_max[d], d_attn_split_sum[d], d_attn_split_acc[d], streams[d], bt, pm);
 
                 gemv(L.attn_out, d_attn_act_batch[d], d_attn_part[d], HIDDEN_SIZE, 2048, streams[d]);
             }
@@ -618,6 +632,26 @@ public:
         // v1.7.2: begin_step — увеличивает host_gen на 104 и копирует step_base в d_step_gen
         comm.begin_step(streams);
         int base_pos = kv[0].cur_seq_len;
+
+        // v3.1.1: PagedKV — построить FNV-1a цепочку хешей 16-токенных страниц чанка
+        // и гарантировать маппинг страниц под [base_pos, base_pos + count).
+        std::vector<uint64_t> chunk_hashes;
+        {
+            chunk_hashes.reserve(count / 16 + 1);
+            uint64_t h = 0xcbf29ce484222325ULL;
+            for (int p = 0; p * 16 < count; p += 16) {
+                int page_buf[16] = {};
+                for (int j = 0; j < 16 && p + j < count; ++j) page_buf[j] = toks[p + j];
+                h = PagedKVCache::hash_kv_page(h, page_buf);
+                chunk_hashes.push_back(h);
+            }
+            static std::unordered_set<uint64_t> mapped_prefill;
+            if (kv[0].ensure_pages_for_range(base_pos + count, chunk_hashes, mapped_prefill) >= 0) {
+                kv[0].upload_all_block_tables();
+                kv[1].upload_all_block_tables();
+            }
+        }
+
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));
             GLIM_HIP_CHECK(hipMemcpyAsync(d_toks_batch[d], toks, count * sizeof(int), hipMemcpyHostToDevice, streams[d]));
@@ -638,6 +672,9 @@ public:
             for (int d = 0; d < 2; ++d) {
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 const auto& L = shards[d].layers[i];
+                // v3.1.1: PagedKV — ring-safe block_table + page_mask
+                const int* bt = kv[d].layers[i].d_block_table;
+                int pm = kv[d].layers[i].page_mask;
                 hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(count), dim3(256), 0, streams[d], d_x_batch[d], L.attn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
                 if (count >= 2) {
                     // v2.0.2: A/B тест на 5146 токенах — 2row_pf8 (127.8 tok/s)优于 rocBLAS FP16 в TP=2 без P2P
@@ -655,12 +692,12 @@ public:
                 } else {
                     hipLaunchKernelGGL(fused_qkvg_q4_w64_kernel, dim3((4352 + 3) / 4), dim3(256), 0, streams[d], L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_h_batch[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, 1);
                 }
-                hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(17, count), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v, 16, 1, base_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS, nullptr);
+                hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(17, count), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, 16, 1, base_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS, bt, pm);
                 // Единый диспетчер: fast-path (1-головый 8-волновой kernel) для count >= 32 и коротких чанков,
                 // Split-K только для Global-слоёв на длинном контексте (> 2K).
                 launch_gated_attn_splitk(d, count, attn_len_base, max_slots,
-                    d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d],
-                    d_attn_split_max[d], d_attn_split_sum[d], d_attn_split_acc[d], streams[d]);
+                    d_q_batch[d], kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, d_gate_batch[d], d_attn_act_batch[d],
+                    d_attn_split_max[d], d_attn_split_sum[d], d_attn_split_acc[d], streams[d], bt, pm);
                 if (count >= 32) {
                     // v3.1.0: attn_out тоже переведён на 32×32 MMQ (6656 × 2048)
                     hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((2048 / 64 + 3) / 4, count), dim3(256), 0, streams[d], d_attn_act_batch[d], d_attn_q8_tp[d], 2048);
@@ -750,6 +787,16 @@ public:
         batch_toks[0] = cur_tok;
         for (int i = 0; i < num_draft; ++i) batch_toks[i + 1] = draft_tokens[i];
 
+        // v3.1.1: PagedKV — гарантировать страницы под [verify_pos, verify_pos + batch_size)
+        {
+            std::vector<uint64_t> empty_hashes;
+            static std::unordered_set<uint64_t> mapped_spec;
+            if (kv[0].ensure_pages_for_range(verify_pos + batch_size, empty_hashes, mapped_spec) >= 0) {
+                kv[0].upload_all_block_tables();
+                kv[1].upload_all_block_tables();
+            }
+        }
+
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));
             GLIM_HIP_CHECK(hipMemcpyAsync(d_toks_batch[d], batch_toks.data(), batch_size * sizeof(int), hipMemcpyHostToDevice, streams[d]));
@@ -777,6 +824,9 @@ public:
                 for (int d = 0; d < 2; ++d) {
                     GLIM_HIP_CHECK(hipSetDevice(d));
                     const auto& L = shards[d].layers[i];
+                    // v3.1.1: PagedKV — ring-safe block_table + page_mask
+                    const int* bt = kv[d].layers[i].d_block_table;
+                    int pm = kv[d].layers[i].page_mask;
                     // Патч 1.4.2a: rmsnorm + quantize только при i == 0 (для i > 0 d_x_q8_tp заполнен в конце слоя i-1)
                     if (i == 0) {
                         hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d], d_x_batch[d], L.attn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
@@ -793,14 +843,14 @@ public:
                         hipLaunchKernelGGL(fused_qkvg_q4_w64_kernel, dim3((4352 + 3) / 4), dim3(256), 0, streams[d], L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_h_batch[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], d_gate_batch[d], 2048, 128, 2048, HIDDEN_SIZE, batch_size);
                     }
                     if (use_ptr_kernels) {
-                        hipLaunchKernelGGL(qk_norm_rope_kv_batch_ptr_kernel, dim3(17, batch_size), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_cur_pos[d], 16, 1, max_slots, ROPE_THETA, RMS_EPS);
-                        hipLaunchKernelGGL(gated_attn_batch_f16_ptr_kernel, dim3(16, batch_size), dim3(512), 0, streams[d], d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d], d_cur_pos[d], 16, 1, max_slots);
+                        hipLaunchKernelGGL(qk_norm_rope_kv_batch_ptr_kernel, dim3(17, batch_size), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, d_cur_pos[d], 16, 1, max_slots, ROPE_THETA, RMS_EPS);
+                        hipLaunchKernelGGL(gated_attn_batch_f16_ptr_kernel, dim3(16, batch_size), dim3(512), 0, streams[d], d_q_batch[d], kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, d_gate_batch[d], d_attn_act_batch[d], d_cur_pos[d], 16, 1, max_slots);
                     } else {
-                        hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(17, batch_size), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k, kv[d].layers[i].d_v, 16, 1, verify_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS, nullptr);
+                        hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(17, batch_size), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, 16, 1, verify_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS, bt, pm);
                         // Split-K Flash-Decoding для batch_size < 32 (else-ветка без ptr-ядер)
                         launch_gated_attn_splitk(d, batch_size, attn_len_base, max_slots,
-                            d_q_batch[d], kv[d].layers[i].d_k, kv[d].layers[i].d_v, d_gate_batch[d], d_attn_act_batch[d],
-                            d_attn_split_max[d], d_attn_split_sum[d], d_attn_split_acc[d], streams[d]);
+                            d_q_batch[d], kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, d_gate_batch[d], d_attn_act_batch[d],
+                            d_attn_split_max[d], d_attn_split_sum[d], d_attn_split_acc[d], streams[d], bt, pm);
                     }
                     if (batch_size >= 2 && batch_size <= 4) {
                         hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((2048 / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_attn_act_batch[d], d_attn_q8_tp[d], 2048);

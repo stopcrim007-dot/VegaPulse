@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v3.1.0](https://img.shields.io/badge/Release-v3.1.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.1.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v3.1.1](https://img.shields.io/badge/Release-v3.1.1-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.1.1) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -34,7 +34,16 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 
 ---
 
-### 🆕 v3.1.0 — Full 32×32 `MMQ` for All Prefill Projections, int32 `isum` Accumulator, Paged `Q8_0` KV-Cache + Block Prefix Cache
+### 🆕 v3.1.1 — PagedKVCache Integrated in TP=2 Main Path, Ring-Safe SWA Protection, Block Prefix Cache
+
+* **PagedKVCache in GlimmerEngine (`src/engine.hpp`):** `GlimmerEngine` migrated from `HybridKVCache` to `PagedKVCache kv[2]` — paged KV-cache `KV_PAGE_SIZE=16` with combined `[K-pool | scales]` buffer (kernels read scales at `k_cache + max_slots*n_kv_heads*128`), shared page pool across all layers (`max_pages_pool = max(max_pages_global, max_pages_swa)`) and device block table `d_block_table`.
+* **Ring-safe SWA protection (`SWA_WINDOW=2048` = 128 pages):** in `qk_norm_rope_kv_batch_kernel`, `gated_attn_batch_f16_kernel` and `gated_attn_splitk_uint2_stage1_kernel` with non-null `block_table`, logical page index uses `page_mask`: Global — `t >> 4`, SWA — `(t >> 4) & page_mask` (100% protection against exceeding the 128-page SWA table on 4K–128K contexts).
+* **`ensure_pages_for_range` + `upload_all_block_tables`** before every `forward_token` / `forward_prefill_chunk` / `forward_speculative` — FNV-1a chain of 16-token page hashes, logical → physical mapping with reuse via `page_cache`.
+* **Block Prefix Cache in HTTP server (`src/main.cpp`):** per-page matching by `hash_kv_page` with exact token verification and SWA protection on partial prefix hit.
+* **All 5 targets: BUILD_EXIT=0**, kernels **VGPR ≤ 47, ScratchSize = 0, 0 spill**.
+* **Real benchmarks on 2× MI50 (v3.1.0, commit 453e6f9):** Prefill @ 4K — **208.95 tok/s** (19.60 s), Prefill @ 8K — **181.96 tok/s** (45.02 s), Decode @ 8K — **27.55 tok/s** (36.30 ms/tok), short Decode peak — **55.61 tok/s**.
+
+### v3.1.0 — Full 32×32 `MMQ` for All Prefill Projections, int32 `isum` Accumulator, Paged `Q8_0` KV-Cache + Block Prefix Cache
 
 * **Full 32×32 `MMQ` for every heavy Prefill projection (`count >= 32`):** `attn_out` (6656×2048), `ffn_gate`/`ffn_up` (9984×6656) and `ffn_down` (6656×9984) move from `gemm_q4_q8_2row_pf8_kernel` onto `gemm_q4_q8_mmq_32x32_kernel` — in v3.0.0 only Q/K/V/Gate (~20% of layer FLOPS) ran on the LDS-tiled MMQ; now ~80% of layer FLOPS use the bank-conflict-free 32×32 tiles. `2 <= count < 32` keeps the proven `2row_pf8` path.
 * **int32 `isum` accumulator in `gemm_q4_q8_mmq_32x32_kernel` (63 VGPR, ScratchSize=0, 0 spill):** the `(dw * dx) * isum` scale multiply is hoisted out of the inner word loop and executed exactly once per `bk` block (previously 8× per block, although the weight/activation scales are constant across all 64 elements of a block); `sdot4` now accumulates straight into four live int32 registers. `#pragma unroll 1` on the word loop (unroll 2 kept two iterations of loads in flight and spilled 6 VGPR).

@@ -6,6 +6,7 @@
 #include <list>
 #include <cstdio>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstdint>
 #include "model_spec.hpp"
 #include "comm_b760.hpp"
@@ -33,8 +34,11 @@ struct PagedKVLayer {
     int8_t* d_v_pool = nullptr;      // [num_pages, kv_heads, 16, 128]
     __half2* d_scales = nullptr;     // [num_pages, kv_heads, 16]
     int* d_block_table = nullptr;    // [max_pages_per_seq] logical -> physical
+    std::vector<int> h_block_table;  // v3.1.1: host-копия block table (для upload_block_table)
     int num_pages = 0;
     int max_pages_per_seq = 0;
+    int max_slots = 0;               // v3.1.1: unified с HybridKVCache (global_ctx или SWA_WINDOW)
+    int page_mask = 0;               // v3.1.1: (1 << log2(max_pages_per_seq)) - 1 для ring-safe индексации
     bool is_global = false;
 };
 
@@ -142,29 +146,43 @@ public:
             layers[i].is_global = is_global_layer(i);
             layers[i].max_pages_per_seq = layers[i].is_global ? max_pages_global : max_pages_swa;
             layers[i].num_pages = layers[i].max_pages_per_seq;  // аллоцируем ровно столько
+            layers[i].max_slots = layers[i].is_global ? max_global_ctx : SWA_WINDOW;
+            // page_mask для ring-safe индексации: (1 << log2(max_pages_per_seq)) - 1.
+            // max_pages_per_seq всегда степень двойки (global: 8192 при 128K, swa: 128).
+            layers[i].page_mask = layers[i].max_pages_per_seq - 1;
+            layers[i].h_block_table.assign(layers[i].max_pages_per_seq, 0);
 
             // Размер одной страницы: kv_heads * 16 * 128 int8
             size_t page_size = static_cast<size_t>(kv_heads_per_shard) * KV_PAGE_SIZE * HEAD_DIM;
             size_t bytes_k = static_cast<size_t>(layers[i].num_pages) * page_size;
             size_t bytes_v = bytes_k;
-            size_t bytes_scales = static_cast<size_t>(layers[i].num_pages) * kv_heads_per_shard * KV_PAGE_SIZE * sizeof(__half2);
 
-            GLIM_HIP_CHECK(hipMalloc(&layers[i].d_k_pool, bytes_k));
+            // v3.1.1: Единый буфер [K-пул | scales] — ядра читают scales по адресу
+            // k_cache + max_slots * n_kv_heads * 128 (сразу за концом K-пула).
+            // Отдельный hipMalloc для d_scales не гарантирует смежность → OOB.
+            size_t bytes_scales = static_cast<size_t>(layers[i].num_pages) * kv_heads_per_shard * KV_PAGE_SIZE * sizeof(__half2);
+            size_t bytes_kv_combined = bytes_k + bytes_scales;
+            int8_t* kv_combined = nullptr;
+            GLIM_HIP_CHECK(hipMalloc(&kv_combined, bytes_kv_combined));
+            layers[i].d_k_pool = kv_combined;
+            layers[i].d_scales = reinterpret_cast<__half2*>(kv_combined + bytes_k);
             GLIM_HIP_CHECK(hipMalloc(&layers[i].d_v_pool, bytes_v));
-            GLIM_HIP_CHECK(hipMalloc(&layers[i].d_scales, bytes_scales));
             GLIM_HIP_CHECK(hipMalloc(&layers[i].d_block_table, layers[i].max_pages_per_seq * sizeof(int)));
 
-            total_bytes += bytes_k + bytes_v + bytes_scales;
+            total_bytes += bytes_kv_combined + bytes_v;
         }
 
-        // Инициализация менеджера свободных страниц + LRU-порядка
+        // Общий пул страниц на все слои: max_pages = max(max_pages_global, max_pages_swa).
+        // Global-слои используют [0, max_pages_global), SWA — [0, 128).
+        // Это позволяет переиспользовать физические страницы между слоями через page_cache.
+        int max_pages_pool = std::max(max_pages_global, max_pages_swa);
         free_pages.clear();
-        ref_count.assign(layers[0].num_pages, 0);
+        ref_count.assign(max_pages_pool, 0);
         lru_order.clear();
         lru_pos.clear();
         page_cache.clear();
         page_hash_of.clear();
-        for (int p = layers[0].num_pages - 1; p >= 0; --p) {
+        for (int p = max_pages_pool - 1; p >= 0; --p) {
             free_pages.push_back(p);
             lru_order.push_back(p);
             lru_pos[p] = std::prev(lru_order.end());
@@ -179,10 +197,86 @@ public:
         return (cur_seq_len < SWA_WINDOW) ? cur_seq_len : SWA_WINDOW;
     }
 
-    // Получить физическую страницу для логической позиции
-    inline int get_physical_page(int layer_idx, int logical_page) const {
-        return layers[layer_idx].d_block_table[logical_page];
+    // v3.1.1: unified с HybridKVCache — слот записи для позиции pos.
+    // В paged-режиме используется только как base для write_slot_base в ядрах
+    // (legacy-путь при block_table == nullptr).
+    inline int get_write_slot(int layer_idx, int pos) const {
+        return pos % layers[layer_idx].max_slots;
     }
+
+    // v3.1.1: маппинг логических страниц [start_page, ...) последовательности на
+    // физические с учётом prefix cache. page_hashes[p] — FNV-1a хеш логической
+    // страницы p (цепочка prev_hash). Для SWA-слоёв логические страницы кольцевые:
+    // logical = p & (max_pages_per_seq - 1). Возвращает число новых маппингов
+    // (требующих upload_block_table) или -1 при нехватке страниц.
+    // mapped — host-множество уже выполненных маппингов (layer*1e6 + logical),
+    // чтобы не аллоцировать заново на каждом forward-шаге.
+    int ensure_pages_for_range(int end_pos, const std::vector<uint64_t>& page_hashes,
+                               std::unordered_set<uint64_t>& mapped) {
+        int uploads = 0;
+        for (int i = 0; i < (int)layers.size(); ++i) {
+            auto& L = layers[i];
+            int cap = L.max_pages_per_seq;
+            for (int p = 0; p * KV_PAGE_SIZE < end_pos; ++p) {
+                int logical = L.is_global ? p : (p & (cap - 1));
+                uint64_t key = (uint64_t)i * 1000000ull + (uint64_t)logical;
+                if (mapped.count(key)) continue;  // уже замаплено
+                uint64_t h = (p < (int)page_hashes.size()) ? page_hashes[p] : 0;
+                bool hit = false;
+                int phys = get_or_allocate_page(i, h, &hit);
+                if (phys < 0) return -1;  // пул исчерпан
+                L.h_block_table[logical] = phys;
+                mapped.insert(key);
+                ++uploads;
+            }
+        }
+        return uploads;
+    }
+
+    // v3.1.1: загрузить host-таблицы всех слоёв на устройство (после ensure_pages_for_range).
+    void upload_all_block_tables() {
+        GLIM_HIP_CHECK(hipSetDevice(gpu_id));
+        for (auto& L : layers) {
+            GLIM_HIP_CHECK(hipMemcpyAsync(L.d_block_table, L.h_block_table.data(),
+                                          L.max_pages_per_seq * sizeof(int),
+                                          hipMemcpyHostToDevice, nullptr));
+        }
+    }
+
+    // v3.1.1: блочный Prefix Cache — поиск уже закэшированных страниц префикса.
+    // block_hashes[p] — FNV-1a цепочка 16-токенных страниц промпта.
+    // Возвращает число подряд идущих полных страниц-хитов с начала цепочки.
+    int lookup_and_reuse_prefix(const std::vector<uint64_t>& block_hashes) {
+        int hits = 0;
+        for (size_t p = 0; p < block_hashes.size(); ++p) {
+            auto it = page_cache.find(block_hashes[p]);
+            if (it == page_cache.end()) break;
+            int phys = it->second;
+            if (phys < 0 || phys >= (int)ref_count.size()) break;
+            ++hits;
+        }
+        return hits;
+    }
+
+    // v3.1.1: зарегистрировать страницы промпта в page_cache (после prefill),
+    // чтобы следующие запросы с общим префиксом переиспользовали их.
+    void register_prefix_blocks(const std::vector<uint64_t>& block_hashes, int num_pages) {
+        for (int i = 0; i < num_layers_safe() && i < (int)layers.size(); ++i) {
+            auto& L = layers[i];
+            for (int p = 0; p < num_pages; ++p) {
+                int logical = L.is_global ? p : (p & (L.max_pages_per_seq - 1));
+                if (logical >= (int)L.h_block_table.size()) continue;
+                int phys = L.h_block_table[logical];
+                if (phys <= 0) continue;
+                if (p < (int)block_hashes.size()) {
+                    page_cache[block_hashes[p]] = phys;
+                    page_hash_of[phys] = block_hashes[p];
+                }
+            }
+        }
+    }
+
+    inline int num_layers_safe() const { return (int)layers.size(); }
 
     // Выделить страницу из пула (возвращает physical page id или -1)
     int allocate_page(int layer_idx) {

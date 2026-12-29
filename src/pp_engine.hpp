@@ -21,8 +21,8 @@ namespace glimmer {
 // ============================================================================
 
 __global__ void swiglu_mul_f16_kernel(const __half*, const __half*, __half*, int);
-__global__ void qk_norm_rope_kv_batch_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, int, int, int, int, int, float, float, const int*);
-__global__ void gated_attn_batch_f16_kernel(const __half*, const __half*, const __half*, const __half*, __half*, int, int, int, int, const int*);
+__global__ void qk_norm_rope_kv_batch_kernel(__half*, __half*, const __half*, const float*, const float*, int8_t*, int8_t*, int, int, int, int, int, float, float, const int*, int);
+__global__ void gated_attn_batch_f16_kernel(const __half*, const int8_t*, const int8_t*, const __half*, __half*, int, int, int, int, const int*, int);
 
 __global__ void quantize_f16_to_q8_w64_kernel(const __half*, BlockQ8W64*, int);
 __global__ void gemm_q4_q8_2row_reg_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
@@ -401,7 +401,7 @@ public:
     // В ptr-ветке (HIP Graph) не используется: графы захватываются при pos <= 2048.
     inline void launch_pp_gated_attn(
         int d, int batch_size, int attn_len_base, int max_slots,
-        const __half* q, const __half* k_cache, const __half* v_cache, const __half* gate, __half* out,
+        const __half* q, const int8_t* k_cache, const int8_t* v_cache, const __half* gate, __half* out,
         float* split_max, float* split_sum, float* split_acc, hipStream_t stream
     ) {
         int seq_max = attn_len_base + batch_size;
@@ -413,7 +413,7 @@ public:
         if (no_splitk || batch_size >= 32 || seq_max <= 2048) {
             hipLaunchKernelGGL(gated_attn_batch_f16_kernel,
                 dim3(NUM_HEADS, batch_size), dim3(512), 0, stream,
-                q, k_cache, v_cache, gate, out, NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots, nullptr);
+                q, k_cache, v_cache, gate, out, NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots, nullptr, 0);
             return;
         }
         int num_splits = std::min(std::max((128 + 16 * batch_size - 1) / (16 * batch_size), 2), 16);
@@ -423,7 +423,7 @@ public:
         hipLaunchKernelGGL(gated_attn_splitk_uint2_stage1_kernel,
             dim3(NUM_HEADS, batch_size, num_splits), dim3(512), 0, stream,
             q, k_cache, v_cache, split_max, split_sum, split_acc,
-            NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots, num_splits, nullptr);
+            NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots, num_splits, nullptr, 0);
         // stage2: gridDim.x = n_q_heads = 32; blockDim.x = 128 (редукция сплитов + gating)
         hipLaunchKernelGGL(gated_attn_splitk_stage2_kernel,
             dim3(NUM_HEADS, batch_size), dim3(128), 0, stream,
@@ -495,19 +495,19 @@ public:
             // обязательны для захвата в HIP Graph (position-independent launch).
             if (use_ptr_kernels) {
                 hipLaunchKernelGGL(qk_norm_rope_kv_batch_ptr_kernel, dim3(NUM_HEADS + NUM_KV_HEADS, batch_size), dim3(64), 0, streams[gpu],
-                                   d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, K.layers[li].d_k, K.layers[li].d_v,
+                                   d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, reinterpret_cast<int8_t*>(K.layers[li].d_k), reinterpret_cast<int8_t*>(K.layers[li].d_v),
                                    d_pos_pp[gpu], NUM_HEADS, NUM_KV_HEADS, max_slots, ROPE_THETA, RMS_EPS);
                 hipLaunchKernelGGL(gated_attn_batch_f16_ptr_kernel, dim3(NUM_HEADS, batch_size), dim3(512), 0, streams[gpu],
-                                   d_q[gpu], K.layers[li].d_k, K.layers[li].d_v, d_gate[gpu], d_attn_act[gpu],
+                                   d_q[gpu], reinterpret_cast<const int8_t*>(K.layers[li].d_k), reinterpret_cast<const int8_t*>(K.layers[li].d_v), d_gate[gpu], d_attn_act[gpu],
                                    d_pos_pp[gpu], NUM_HEADS, NUM_KV_HEADS, max_slots);
             } else {
                 hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(NUM_HEADS + NUM_KV_HEADS, batch_size), dim3(64), 0, streams[gpu],
-                                   d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, K.layers[li].d_k, K.layers[li].d_v,
-                                   NUM_HEADS, NUM_KV_HEADS, base_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS, nullptr);
+                                   d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, reinterpret_cast<int8_t*>(K.layers[li].d_k), reinterpret_cast<int8_t*>(K.layers[li].d_v),
+                                   NUM_HEADS, NUM_KV_HEADS, base_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS, nullptr, 0);
                 // v2.3.0: на длинном контексте (seq_max > 2048) Global-слои PP=2
                 // переключаются на Full-Wave64 sdot4 Split-K Flash-Decoding.
                 launch_pp_gated_attn(gpu, batch_size, attn_len_base, max_slots,
-                                     d_q[gpu], K.layers[li].d_k, K.layers[li].d_v, d_gate[gpu], d_attn_act[gpu],
+                                     d_q[gpu], reinterpret_cast<const int8_t*>(K.layers[li].d_k), reinterpret_cast<const int8_t*>(K.layers[li].d_v), d_gate[gpu], d_attn_act[gpu],
                                      d_attn_split_max[gpu], d_attn_split_sum[gpu], d_attn_split_acc[gpu],
                                      streams[gpu]);
             }

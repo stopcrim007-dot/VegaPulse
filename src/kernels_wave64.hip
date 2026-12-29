@@ -785,9 +785,10 @@ __global__ void swiglu_mul_f16_kernel(const __half* __restrict__ g, const __half
 __global__ void qk_norm_rope_kv_batch_kernel(
     __half* __restrict__ q, __half* __restrict__ k, const __half* __restrict__ v,
     const float* __restrict__ q_norm, const float* __restrict__ k_norm,
-    __half* __restrict__ k_cache, __half* __restrict__ v_cache,
+    int8_t* __restrict__ k_cache, int8_t* __restrict__ v_cache,
     int n_q_heads, int n_kv_heads, int base_pos, int write_slot_base, int max_slots, float theta, float eps,
-    const int* __restrict__ block_table  // v3.1.0: PagedKV block table (nullptr = legacy ring buffer)
+    const int* __restrict__ block_table,  // v3.1.0: PagedKV block table (nullptr = legacy ring buffer)
+    int page_mask                          // v3.1.1: (1 << log2(num_logical_pages)) - 1; 0 = legacy
 ) {
     int head = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
     bool is_q = (head < n_q_heads);
@@ -804,11 +805,13 @@ __global__ void qk_norm_rope_kv_batch_kernel(
     float r0 = v0 * cs - v1 * sn, r1 = v0 * sn + v1 * cs;
     vec[lane * 2] = __float2half(r0); vec[lane * 2 + 1] = __float2half(r1);
     if (!is_q) {
-        // v3.1.0: PagedKV — чтение физического номера страницы через block_table
+        // v3.1.1: PagedKV — ring-safe индекс логической страницы с учётом max_slots.
+        // Global (max_slots = global_ctx): t >> 4. SWA (max_slots = 2048): (t >> 4) & 127.
         size_t hidx;
         if (block_table) {
             int pos = base_pos + b;
-            int phys_page = block_table[pos >> 4];
+            int logical_page = page_mask ? ((pos >> 4) & page_mask) : (pos >> 4);
+            int phys_page = block_table[logical_page];
             hidx = (static_cast<size_t>(phys_page) * n_kv_heads + h_local) * 16 + (pos & 15);
         } else {
             int slot = (write_slot_base + b) % max_slots;
@@ -821,11 +824,11 @@ __global__ void qk_norm_rope_kv_batch_kernel(
         for (int o = 32; o > 0; o >>= 1) { mk = fmaxf(mk, __shfl_down(mk, o, 64)); mv = fmaxf(mv, __shfl_down(mv, o, 64)); }
         float skv = __shfl(mk, 0, 64) / 127.0f, svv = __shfl(mv, 0, 64) / 127.0f;
         float isk = (skv > 0.0f) ? (1.0f / skv) : 0.0f, isv = (svv > 0.0f) ? (1.0f / svv) : 0.0f;
-        char2* kc2 = reinterpret_cast<char2*>(reinterpret_cast<int8_t*>(k_cache) + hidx * 128);
-        char2* vc2 = reinterpret_cast<char2*>(reinterpret_cast<int8_t*>(v_cache) + hidx * 128);
+        char2* kc2 = reinterpret_cast<char2*>(k_cache + hidx * 128);
+        char2* vc2 = reinterpret_cast<char2*>(v_cache + hidx * 128);
         kc2[lane] = make_char2(static_cast<int8_t>(rintf(r0 * isk)), static_cast<int8_t>(rintf(r1 * isk)));
         vc2[lane] = make_char2(static_cast<int8_t>(rintf(vv0 * isv)), static_cast<int8_t>(rintf(vv1 * isv)));
-        if (lane == 0) reinterpret_cast<__half2*>(reinterpret_cast<int8_t*>(k_cache) + th * 128)[hidx] = __floats2half2_rn(skv, svv);
+        if (lane == 0) reinterpret_cast<__half2*>(k_cache + th * 128)[hidx] = __floats2half2_rn(skv, svv);
     }
 }
 // ============================================================================
@@ -835,9 +838,10 @@ __global__ void qk_norm_rope_kv_batch_kernel(
 // 0 лишнего LDS. Совместим с TP=2 (n_q_heads=16) и PP=2 (NUM_HEADS=32).
 // ============================================================================
 __global__ void gated_attn_batch_f16_kernel(
-    const __half* __restrict__ q, const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
+    const __half* __restrict__ q, const int8_t* __restrict__ k_cache, const int8_t* __restrict__ v_cache,
     const __half* __restrict__ gate, __half* __restrict__ out, int n_q_heads, int n_kv_heads, int attn_len_base, int max_slots,
-    const int* __restrict__ block_table  // v3.1.0: PagedKV block table (nullptr = legacy ring buffer)
+    const int* __restrict__ block_table,  // v3.1.0: PagedKV block table (nullptr = legacy ring buffer)
+    int page_mask                          // v3.1.1: (1 << log2(num_logical_pages)) - 1; 0 = legacy
 ) {
     int qh = blockIdx.x, b = blockIdx.y, tid = threadIdx.x, wave_id = tid >> 6, lane = tid & 63;
     int kvh = qh / (n_q_heads / n_kv_heads);
@@ -850,10 +854,12 @@ __global__ void gated_attn_batch_f16_kernel(
     const char2* vb = reinterpret_cast<const char2*>(v_cache);
     const __half2* sc = reinterpret_cast<const __half2*>(reinterpret_cast<const int8_t*>(k_cache) + th * 128);
     for (int t = wave_id; t < seq_len; t += 8) {
-        // v3.1.0: PagedKV — чтение физического номера страницы через block_table
+        // v3.1.1: PagedKV — ring-safe индекс логической страницы с учётом max_slots.
+        // Global (max_slots = global_ctx): t >> 4. SWA (max_slots = 2048): (t >> 4) & 127.
         size_t hidx;
         if (block_table) {
-            int phys_page = block_table[t >> 4];
+            int logical_page = page_mask ? ((t >> 4) & page_mask) : (t >> 4);
+            int phys_page = block_table[logical_page];
             hidx = (static_cast<size_t>(phys_page) * n_kv_heads + kvh) * 16 + (t & 15);
         } else {
             hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kvh;
@@ -1149,8 +1155,8 @@ __global__ void gated_attn_splitk_sdot4_stage1_kernel(
 // ============================================================================
 __global__ void gated_attn_splitk_uint2_stage1_kernel(
     const __half* __restrict__ q,
-    const __half* __restrict__ k_cache,
-    const __half* __restrict__ v_cache,
+    const int8_t* __restrict__ k_cache,
+    const int8_t* __restrict__ v_cache,
     float* __restrict__ partial_max,   // [batch, n_q_heads, num_splits]
     float* __restrict__ partial_sum,   // [batch, n_q_heads, num_splits]
     float* __restrict__ partial_acc,   // [batch, n_q_heads, num_splits, 128]
@@ -1159,7 +1165,8 @@ __global__ void gated_attn_splitk_uint2_stage1_kernel(
     int attn_len_base,
     int max_slots,
     int num_splits,
-    const int* __restrict__ block_table  // v3.1.0: PagedKV block table (nullptr = legacy ring buffer)
+    const int* __restrict__ block_table,  // v3.1.0: PagedKV block table (nullptr = legacy ring buffer)
+    int page_mask                          // v3.1.1: (1 << log2(num_logical_pages)) - 1; 0 = legacy
 ) {
     int gqa = n_q_heads / n_kv_heads;
     int q_h = blockIdx.x;              // 0..n_q_heads-1 (один q-head на блок)
@@ -1218,10 +1225,12 @@ __global__ void gated_attn_splitk_uint2_stage1_kernel(
         int t = t_base + slot_sub;
         bool active = (t < t_end);
 
-        // v3.1.0: PagedKV — чтение физического номера страницы через block_table
+        // v3.1.1: PagedKV — ring-safe индекс логической страницы с учётом max_slots.
+        // Global (max_slots = global_ctx): t >> 4. SWA (max_slots = 2048): (t >> 4) & 127.
         size_t hidx;
         if (block_table) {
-            int phys_page = block_table[t >> 4];
+            int logical_page = page_mask ? ((t >> 4) & page_mask) : (t >> 4);
+            int phys_page = block_table[logical_page];
             hidx = (static_cast<size_t>(phys_page) * n_kv_heads + kv_h) * 16 + (t & 15);
         } else {
             hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kv_h;
@@ -1423,7 +1432,7 @@ __global__ void gated_attn_splitk_stage2_kernel(
 __global__ void qk_norm_rope_kv_batch_ptr_kernel(
     __half* __restrict__ q, __half* __restrict__ k, const __half* __restrict__ v,
     const float* __restrict__ q_norm, const float* __restrict__ k_norm,
-    __half* __restrict__ k_cache, __half* __restrict__ v_cache,
+    int8_t* __restrict__ k_cache, int8_t* __restrict__ v_cache,
     const int* __restrict__ d_pos, int n_q_heads, int n_kv_heads, int max_slots, float theta, float eps
 ) {
     int head = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
@@ -1451,18 +1460,18 @@ __global__ void qk_norm_rope_kv_batch_ptr_kernel(
         for (int o = 32; o > 0; o >>= 1) { mk = fmaxf(mk, __shfl_down(mk, o, 64)); mv = fmaxf(mv, __shfl_down(mv, o, 64)); }
         float skv = __shfl(mk, 0, 64) / 127.0f, svv = __shfl(mv, 0, 64) / 127.0f;
         float isk = (skv > 0.0f) ? (1.0f / skv) : 0.0f, isv = (svv > 0.0f) ? (1.0f / svv) : 0.0f;
-        char2* kc2 = reinterpret_cast<char2*>(reinterpret_cast<int8_t*>(k_cache) + hidx * 128);
-        char2* vc2 = reinterpret_cast<char2*>(reinterpret_cast<int8_t*>(v_cache) + hidx * 128);
+        char2* kc2 = reinterpret_cast<char2*>(k_cache + hidx * 128);
+        char2* vc2 = reinterpret_cast<char2*>(v_cache + hidx * 128);
         kc2[lane] = make_char2(static_cast<int8_t>(rintf(r0 * isk)), static_cast<int8_t>(rintf(r1 * isk)));
         vc2[lane] = make_char2(static_cast<int8_t>(rintf(vv0 * isv)), static_cast<int8_t>(rintf(vv1 * isv)));
-        if (lane == 0) reinterpret_cast<__half2*>(reinterpret_cast<int8_t*>(k_cache) + th * 128)[hidx] = __floats2half2_rn(skv, svv);
+        if (lane == 0) reinterpret_cast<__half2*>(k_cache + th * 128)[hidx] = __floats2half2_rn(skv, svv);
     }
 }
 
 // gated_attn_batch_f16_kernel, но attn_len_base вычисляется внутри из *d_pos.
 // Совпадает с HybridKVCache::get_attn_len(i): global -> cur_seq_len; SWA -> min(cur_seq_len, SWA_WINDOW).
 __global__ void gated_attn_batch_f16_ptr_kernel(
-    const __half* __restrict__ q, const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
+    const __half* __restrict__ q, const int8_t* __restrict__ k_cache, const int8_t* __restrict__ v_cache,
     const __half* __restrict__ gate, __half* __restrict__ out, const int* __restrict__ d_pos,
     int n_q_heads, int n_kv_heads, int max_slots
 ) {
