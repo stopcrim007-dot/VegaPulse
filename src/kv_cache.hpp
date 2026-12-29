@@ -40,6 +40,17 @@ struct PagedKVLayer {
     int max_slots = 0;               // v3.1.1: unified с HybridKVCache (global_ctx или SWA_WINDOW)
     int page_mask = 0;               // v3.1.1: (1 << log2(max_pages_per_seq)) - 1 для ring-safe индексации
     bool is_global = false;
+
+    // v3.1.2: Per-layer page pool (вместо общего пула на все слои).
+    // Каждый слой имеет свой пул физических страниц [0, num_pages).
+    // Это критично: SWA-слои имеют только 128 страниц, Global — до 8192.
+    // Общий пул выдавал ID ≥ 128 для SWA-слоёв → OOB запись за пределами K-пула.
+    std::vector<int> free_pages;           // [0, num_pages-1], pop from back
+    std::vector<int> ref_count;            // [num_pages], refcount для LRU
+    std::unordered_map<uint64_t, int> page_cache;  // hash -> physical page (per-layer)
+    std::unordered_map<int, uint64_t> page_hash_of; // physical page -> hash
+    std::list<int> lru_order;              // front = LRU
+    std::unordered_map<int, std::list<int>::iterator> lru_pos;
 };
 
 class PagedKVCache {
@@ -50,73 +61,65 @@ public:
     int cur_seq_len = 0;
     std::vector<PagedKVLayer> layers;
 
-    // Менеджер свободных страниц (на каждый GPU)
-    std::vector<int> free_pages;
-    std::vector<int> ref_count;
-    std::unordered_map<uint64_t, int> page_cache;  // hash -> physical page
-    std::unordered_map<int, uint64_t> page_hash_of; // physical page -> hash (для чистки при вытеснении)
+    // v3.1.2: Общие поля пула страниц удалены — всё переехало в PagedKVLayer (per-layer).
 
-    // LRU-порядок страниц (front = LRU). Хранит ВСЕ страницы (и свободные, и
-    // закэшированные); при вытеснении выбирается первая с ref_count == 0.
-    std::list<int> lru_order;
-    std::unordered_map<int, std::list<int>::iterator> lru_pos;
-
-    // Отметить страницу как недавно использованную (перенос в хвост LRU)
-    inline void touch_page(int phys) {
-        auto it = lru_pos.find(phys);
-        if (it != lru_pos.end()) lru_order.erase(it->second);
-        lru_order.push_back(phys);
-        lru_pos[phys] = std::prev(lru_order.end());
+    // v3.1.2: Per-layer touch_page (перенос в хвост LRU)
+    inline void touch_page(int layer_idx, int phys) {
+        auto& L = layers[layer_idx];
+        auto it = L.lru_pos.find(phys);
+        if (it != L.lru_pos.end()) L.lru_order.erase(it->second);
+        L.lru_order.push_back(phys);
+        L.lru_pos[phys] = std::prev(L.lru_order.end());
     }
 
-    // Вытеснить LRU-страницу с ref_count == 0 (страницы с ref_count > 0 пропускаются).
-    // Возвращает physical page или -1, если вытеснять нечего.
-    int evict_lru_page() {
-        for (auto it = lru_order.begin(); it != lru_order.end(); ++it) {
+    // v3.1.2: Per-layer LRU eviction (ref_count == 0)
+    int evict_lru_page(int layer_idx) {
+        auto& L = layers[layer_idx];
+        for (auto it = L.lru_order.begin(); it != L.lru_order.end(); ++it) {
             int phys = *it;
-            if (ref_count[phys] == 0) {
-                auto hit = page_hash_of.find(phys);
-                if (hit != page_hash_of.end()) {
-                    page_cache.erase(hit->second);
-                    page_hash_of.erase(hit);
+            if (L.ref_count[phys] == 0) {
+                auto hit = L.page_hash_of.find(phys);
+                if (hit != L.page_hash_of.end()) {
+                    L.page_cache.erase(hit->second);
+                    L.page_hash_of.erase(hit);
                 }
-                lru_order.erase(it);
-                lru_pos.erase(phys);
+                L.lru_order.erase(it);
+                L.lru_pos.erase(phys);
                 return phys;
             }
         }
         return -1;
     }
 
-    // Prefix-cache-aware выделение: если страница с таким хешем уже есть в
-    // page_cache — переиспользуем её (cache hit, ref_count++), иначе берём
-    // новую из free_pages либо вытесняем LRU-страницу при нехватке.
-    // out_hit (опц.) сообщает, было ли это переиспользование.
+    // v3.1.2: Prefix-cache-aware выделение (per-layer).
+    // Если страница с таким хешем уже есть в layer's page_cache — переиспользуем её
+    // (cache hit, ref_count++), иначе берём новую из layer's free_pages либо
+    // вытесняем LRU-страницу при нехватке.
     int get_or_allocate_page(int layer_idx, uint64_t page_hash, bool* out_hit = nullptr) {
-        (void)layer_idx;
+        auto& L = layers[layer_idx];
         if (out_hit) *out_hit = false;
-        auto cit = page_cache.find(page_hash);
-        if (cit != page_cache.end()) {
+        auto cit = L.page_cache.find(page_hash);
+        if (cit != L.page_cache.end()) {
             int phys = cit->second;
-            if (phys >= 0 && phys < (int)ref_count.size() && ref_count[phys] >= 0) {
-                ref_count[phys]++;
-                touch_page(phys);
+            if (phys >= 0 && phys < (int)L.ref_count.size() && L.ref_count[phys] >= 0) {
+                L.ref_count[phys]++;
+                touch_page(layer_idx, phys);
                 if (out_hit) *out_hit = true;
                 return phys;
             }
         }
         int phys = -1;
-        if (!free_pages.empty()) {
-            phys = free_pages.back();
-            free_pages.pop_back();
+        if (!L.free_pages.empty()) {
+            phys = L.free_pages.back();
+            L.free_pages.pop_back();
         } else {
-            phys = evict_lru_page();
+            phys = evict_lru_page(layer_idx);
             if (phys < 0) return -1;  // пул исчерпан, вытеснять нечего
         }
-        ref_count[phys]++;
-        page_cache[page_hash] = phys;
-        page_hash_of[phys] = page_hash;
-        touch_page(phys);
+        L.ref_count[phys]++;
+        L.page_cache[page_hash] = phys;
+        L.page_hash_of[phys] = page_hash;
+        touch_page(layer_idx, phys);
         return phys;
     }
 
@@ -152,6 +155,19 @@ public:
             layers[i].page_mask = layers[i].max_pages_per_seq - 1;
             layers[i].h_block_table.assign(layers[i].max_pages_per_seq, 0);
 
+            // v3.1.2: Per-layer page pool — инициализация свободных страниц [0, num_pages).
+            layers[i].free_pages.clear();
+            layers[i].ref_count.assign(layers[i].num_pages, 0);
+            layers[i].lru_order.clear();
+            layers[i].lru_pos.clear();
+            layers[i].page_cache.clear();
+            layers[i].page_hash_of.clear();
+            for (int p = layers[i].num_pages - 1; p >= 0; --p) {
+                layers[i].free_pages.push_back(p);
+                layers[i].lru_order.push_back(p);
+                layers[i].lru_pos[p] = std::prev(layers[i].lru_order.end());
+            }
+
             // Размер одной страницы: kv_heads * 16 * 128 int8
             size_t page_size = static_cast<size_t>(kv_heads_per_shard) * KV_PAGE_SIZE * HEAD_DIM;
             size_t bytes_k = static_cast<size_t>(layers[i].num_pages) * page_size;
@@ -170,22 +186,6 @@ public:
             GLIM_HIP_CHECK(hipMalloc(&layers[i].d_block_table, layers[i].max_pages_per_seq * sizeof(int)));
 
             total_bytes += bytes_kv_combined + bytes_v;
-        }
-
-        // Общий пул страниц на все слои: max_pages = max(max_pages_global, max_pages_swa).
-        // Global-слои используют [0, max_pages_global), SWA — [0, 128).
-        // Это позволяет переиспользовать физические страницы между слоями через page_cache.
-        int max_pages_pool = std::max(max_pages_global, max_pages_swa);
-        free_pages.clear();
-        ref_count.assign(max_pages_pool, 0);
-        lru_order.clear();
-        lru_pos.clear();
-        page_cache.clear();
-        page_hash_of.clear();
-        for (int p = max_pages_pool - 1; p >= 0; --p) {
-            free_pages.push_back(p);
-            lru_order.push_back(p);
-            lru_pos[p] = std::prev(lru_order.end());
         }
 
         printf("[paged_kv] GPU%d allocated %.2f MB for %d layers (global_ctx=%d, swa=%d, page_size=%d)\n",
@@ -243,22 +243,31 @@ public:
         }
     }
 
-    // v3.1.1: блочный Prefix Cache — поиск уже закэшированных страниц префикса.
+    // v3.1.2: блочный Prefix Cache — поиск уже закэшированных страниц префикса.
     // block_hashes[p] — FNV-1a цепочка 16-токенных страниц промпта.
     // Возвращает число подряд идущих полных страниц-хитов с начала цепочки.
     int lookup_and_reuse_prefix(const std::vector<uint64_t>& block_hashes) {
         int hits = 0;
         for (size_t p = 0; p < block_hashes.size(); ++p) {
-            auto it = page_cache.find(block_hashes[p]);
-            if (it == page_cache.end()) break;
-            int phys = it->second;
-            if (phys < 0 || phys >= (int)ref_count.size()) break;
+            // Проверяем hit в любом слое (для статистики)
+            bool found = false;
+            for (auto& L : layers) {
+                auto it = L.page_cache.find(block_hashes[p]);
+                if (it != L.page_cache.end()) {
+                    int phys = it->second;
+                    if (phys >= 0 && phys < (int)L.ref_count.size()) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) break;
             ++hits;
         }
         return hits;
     }
 
-    // v3.1.1: зарегистрировать страницы промпта в page_cache (после prefill),
+    // v3.1.2: зарегистрировать страницы промпта в page_cache каждого слоя (после prefill),
     // чтобы следующие запросы с общим префиксом переиспользовали их.
     void register_prefix_blocks(const std::vector<uint64_t>& block_hashes, int num_pages) {
         for (int i = 0; i < num_layers_safe() && i < (int)layers.size(); ++i) {
@@ -269,8 +278,8 @@ public:
                 int phys = L.h_block_table[logical];
                 if (phys <= 0) continue;
                 if (p < (int)block_hashes.size()) {
-                    page_cache[block_hashes[p]] = phys;
-                    page_hash_of[phys] = block_hashes[p];
+                    L.page_cache[block_hashes[p]] = phys;
+                    L.page_hash_of[phys] = block_hashes[p];
                 }
             }
         }
@@ -278,25 +287,25 @@ public:
 
     inline int num_layers_safe() const { return (int)layers.size(); }
 
-    // Выделить страницу из пула (возвращает physical page id или -1)
+    // v3.1.2: Выделить страницу из per-layer пула (возвращает physical page id или -1)
     int allocate_page(int layer_idx) {
-        if (free_pages.empty()) return -1;
-        int phys = free_pages.back();
-        free_pages.pop_back();
-        ref_count[phys]++;
+        auto& L = layers[layer_idx];
+        if (L.free_pages.empty()) return -1;
+        int phys = L.free_pages.back();
+        L.free_pages.pop_back();
+        L.ref_count[phys]++;
         return phys;
     }
 
-    // Освободить страницу. Закэшированную страницу (с валидным hash в
-    // page_hash_of) НЕ возвращаем в общий пул free_pages — она остаётся
-    // кэшированной и вытесняемой через LRU (иначе возможен double-allocate:
-    // страница одновременно в free_pages и в page_cache).
+    // v3.1.2: Освободить страницу (per-layer). Закэшированную страницу (с валидным
+    // hash в page_hash_of) НЕ возвращаем в free_pages — она остаётся кэшированной
+    // и вытесняемой через LRU (иначе возможен double-allocate).
     void free_page(int layer_idx, int phys) {
-        (void)layer_idx;
-        if (ref_count[phys] > 0) ref_count[phys]--;
-        if (ref_count[phys] == 0) {
-            if (page_hash_of.find(phys) == page_hash_of.end()) {
-                free_pages.push_back(phys);
+        auto& L = layers[layer_idx];
+        if (L.ref_count[phys] > 0) L.ref_count[phys]--;
+        if (L.ref_count[phys] == 0) {
+            if (L.page_hash_of.find(phys) == L.page_hash_of.end()) {
+                L.free_pages.push_back(phys);
             }
         }
     }
@@ -320,18 +329,17 @@ public:
     void destroy() {
         GLIM_HIP_CHECK(hipSetDevice(gpu_id));
         for (auto& l : layers) {
-            if (l.d_k_pool) hipFree(l.d_k_pool);
+            if (l.d_k_pool) hipFree(l.d_k_pool);  // v3.1.2: d_scales внутри d_k_pool, не освобождать отдельно
             if (l.d_v_pool) hipFree(l.d_v_pool);
-            if (l.d_scales) hipFree(l.d_scales);
             if (l.d_block_table) hipFree(l.d_block_table);
+            l.free_pages.clear();
+            l.ref_count.clear();
+            l.page_cache.clear();
+            l.page_hash_of.clear();
+            l.lru_order.clear();
+            l.lru_pos.clear();
         }
         layers.clear();
-        free_pages.clear();
-        ref_count.clear();
-        page_cache.clear();
-        page_hash_of.clear();
-        lru_order.clear();
-        lru_pos.clear();
     }
 };
 
