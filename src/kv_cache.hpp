@@ -61,6 +61,11 @@ public:
     int cur_seq_len = 0;
     std::vector<PagedKVLayer> layers;
 
+    // v3.1.2: Per-instance множество уже замапленных (layer, logical) страниц.
+    // Общее для prefill / decode / speculative одного инстанса — иначе decode
+    // перераспределял страницы, замапленные prefill'ом (сиротение KV prefill'а).
+    std::unordered_set<uint64_t> mapped_pages;
+
     // v3.1.2: Общие поля пула страниц удалены — всё переехало в PagedKVLayer (per-layer).
 
     // v3.1.2: Per-layer touch_page (перенос в хвост LRU)
@@ -204,29 +209,42 @@ public:
         return pos % layers[layer_idx].max_slots;
     }
 
-    // v3.1.1: маппинг логических страниц [start_page, ...) последовательности на
-    // физические с учётом prefix cache. page_hashes[p] — FNV-1a хеш логической
-    // страницы p (цепочка prev_hash). Для SWA-слоёв логические страницы кольцевые:
-    // logical = p & (max_pages_per_seq - 1). Возвращает число новых маппингов
-    // (требующих upload_block_table) или -1 при нехватке страниц.
-    // mapped — host-множество уже выполненных маппингов (layer*1e6 + logical),
-    // чтобы не аллоцировать заново на каждом forward-шаге.
-    int ensure_pages_for_range(int end_pos, const std::vector<uint64_t>& page_hashes,
-                               std::unordered_set<uint64_t>& mapped) {
+    // v3.1.2: маппинг логических страниц [0, end_pos) на физические с учётом prefix cache.
+    // page_hashes[j] — FNV-1a хеш чанк-страницы j (токены base_pos + j*16 .. +15),
+    // т.е. индексируется ОТ base_pos (абсолютная страница p = base_pos/16 + j).
+    // base_pos — абсолютная позиция начала чанка/декода.
+    // Для страниц с неизвестным хешем (граничные страницы decode/speculative, где
+    // ещё не набрано 16 токенов) используется уникальный sentinel на (layer,
+    // logical) с установленным MSB — это НЕ даёт всем страницам схлопнуться в
+    // одну физическую через page_cache[0] (баг v3.1.1 с empty_hashes).
+    // Для SWA-слоёв логические страницы кольцевые: logical = p & (max_pages_per_seq - 1).
+    // mapped_pages — член класса (per-instance), общий для prefill/decode/spec:
+    // страница, замапленная на prefill'е, не перераспределяется на decode.
+    // Возвращает число новых маппингов или -1 при нехватке страниц.
+    int ensure_pages_for_range(int end_pos, int base_pos, const std::vector<uint64_t>& page_hashes) {
         int uploads = 0;
+        const int base_page = base_pos / KV_PAGE_SIZE;
         for (int i = 0; i < (int)layers.size(); ++i) {
             auto& L = layers[i];
             int cap = L.max_pages_per_seq;
             for (int p = 0; p * KV_PAGE_SIZE < end_pos; ++p) {
                 int logical = L.is_global ? p : (p & (cap - 1));
                 uint64_t key = (uint64_t)i * 1000000ull + (uint64_t)logical;
-                if (mapped.count(key)) continue;  // уже замаплено
-                uint64_t h = (p < (int)page_hashes.size()) ? page_hashes[p] : 0;
+                if (mapped_pages.count(key)) continue;  // уже замаплено
+                int chunk_page = p - base_page;
+                uint64_t h;
+                if (chunk_page >= 0 && chunk_page < (int)page_hashes.size()) {
+                    h = page_hashes[chunk_page];
+                } else {
+                    // Уникальный sentinel на (layer, logical): MSB установлен,
+                    // коллизия с реальным FNV-1a хешем пренебрежимо мала (2^-64).
+                    h = 0x8000000000000000ull ^ ((uint64_t)i << 40) ^ (uint64_t)logical;
+                }
                 bool hit = false;
                 int phys = get_or_allocate_page(i, h, &hit);
                 if (phys < 0) return -1;  // пул исчерпан
                 L.h_block_table[logical] = phys;
-                mapped.insert(key);
+                mapped_pages.insert(key);
                 ++uploads;
             }
         }

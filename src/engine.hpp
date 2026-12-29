@@ -397,11 +397,14 @@ public:
             GLIM_HIP_CHECK(hipMemcpyAsync(d_x[d], emb_buf.data(), HIDDEN_SIZE * sizeof(__half), hipMemcpyHostToDevice, streams[d]));
         }
 
-        // v3.1.1: PagedKV — гарантировать страницу под позицию pos (batch=1, hash=0)
+        // v3.1.2: PagedKV — гарантировать страницы под позицию pos на ОБЕИХ GPU.
+        // mapped_pages — член каждого инстанса (общий для prefill/decode/spec).
+        // Граничная страница decode получает уникальный sentinel-хеш внутри
+        // ensure_pages_for_range (не hash=0, который схлопывал все страницы в одну).
         {
-            std::vector<uint64_t> empty_hashes;
-            static std::unordered_set<uint64_t> mapped_tokens;
-            if (kv[0].ensure_pages_for_range(pos + 1, empty_hashes, mapped_tokens) >= 0) {
+            bool ok0 = kv[0].ensure_pages_for_range(pos + 1, pos, {}) >= 0;
+            bool ok1 = kv[1].ensure_pages_for_range(pos + 1, pos, {}) >= 0;
+            if (ok0 && ok1) {
                 kv[0].upload_all_block_tables();
                 kv[1].upload_all_block_tables();
             }
@@ -633,8 +636,10 @@ public:
         comm.begin_step(streams);
         int base_pos = kv[0].cur_seq_len;
 
-        // v3.1.1: PagedKV — построить FNV-1a цепочку хешей 16-токенных страниц чанка
-        // и гарантировать маппинг страниц под [base_pos, base_pos + count).
+        // v3.1.2: PagedKV — построить FNV-1a цепочку хешей 16-токенных страниц чанка
+        // и гарантировать маппинг страниц под [base_pos, base_pos + count) на ОБЕИХ GPU.
+        // chunk_hashes индексируются ОТ base_pos (ensure_pages_for_range вычисляет
+        // chunk_page = p - base_pos/16). mapped_pages — член каждого инстанса.
         std::vector<uint64_t> chunk_hashes;
         {
             chunk_hashes.reserve(count / 16 + 1);
@@ -645,8 +650,9 @@ public:
                 h = PagedKVCache::hash_kv_page(h, page_buf);
                 chunk_hashes.push_back(h);
             }
-            static std::unordered_set<uint64_t> mapped_prefill;
-            if (kv[0].ensure_pages_for_range(base_pos + count, chunk_hashes, mapped_prefill) >= 0) {
+            bool ok0 = kv[0].ensure_pages_for_range(base_pos + count, base_pos, chunk_hashes) >= 0;
+            bool ok1 = kv[1].ensure_pages_for_range(base_pos + count, base_pos, chunk_hashes) >= 0;
+            if (ok0 && ok1) {
                 kv[0].upload_all_block_tables();
                 kv[1].upload_all_block_tables();
             }
@@ -787,11 +793,12 @@ public:
         batch_toks[0] = cur_tok;
         for (int i = 0; i < num_draft; ++i) batch_toks[i + 1] = draft_tokens[i];
 
-        // v3.1.1: PagedKV — гарантировать страницы под [verify_pos, verify_pos + batch_size)
+        // v3.1.2: PagedKV — гарантировать страницы под [verify_pos, verify_pos + batch_size)
+        // на ОБЕИХ GPU. Граничные страницы получают sentinel-хеш внутри ensure_pages.
         {
-            std::vector<uint64_t> empty_hashes;
-            static std::unordered_set<uint64_t> mapped_spec;
-            if (kv[0].ensure_pages_for_range(verify_pos + batch_size, empty_hashes, mapped_spec) >= 0) {
+            bool ok0 = kv[0].ensure_pages_for_range(verify_pos + batch_size, verify_pos, {}) >= 0;
+            bool ok1 = kv[1].ensure_pages_for_range(verify_pos + batch_size, verify_pos, {}) >= 0;
+            if (ok0 && ok1) {
                 kv[0].upload_all_block_tables();
                 kv[1].upload_all_block_tables();
             }
