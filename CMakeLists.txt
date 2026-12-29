@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_COMPILER /opt/rocm/bin/hipcc)
 
-add_compile_options(-O3 --offload-arch=gfx906 -Wall -Wextra -fno-math-errno -Rpass-analysis=kernel-resource-usage)
+add_compile_options(-O3 --offload-arch=gfx906 -Wall -Wextra -fno-math-errno)
 set_source_files_properties(src/kernels_wave64.hip src/kernels_dflash.hip PROPERTIES LANGUAGE CXX)
 
 add_executable(test_layer0 tests/test_layer0.cpp src/kernels_wave64.hip src/kernels_dflash.hip)
