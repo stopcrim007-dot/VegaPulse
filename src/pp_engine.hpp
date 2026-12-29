@@ -1,4 +1,3 @@
-#include <rocblas/rocblas.h>
 #pragma once
 
 #include <hip/hip_runtime.h>
@@ -49,7 +48,6 @@ __global__ void gated_attn_decode_f16_kernel(const __half*, const __half*, const
     __half*, int, int, int, int);
 __global__ void apply_logit_scale_softcap_kernel(__half*, int, float, float);
 __global__ void apply_logit_scale_kernel(__half*, int, float);
-__global__ void dequant_q4_w64_to_f16_kernel(const BlockQ4W64*, __half*, int);
 
 struct PPShardWeights {
     GlimHeader header{};
@@ -123,8 +121,6 @@ public:
     PPKVCache kv[2];
     __half* d_up_mlp[2] = {nullptr, nullptr};
     hipStream_t streams[2]{};
-    rocblas_handle blas_handles[2]{};
-    __half* d_w_f16[2]{};
 
     // Batch buffers per GPU: [batch, rows]
     __half *d_x[2]{}, *d_h[2]{}, *d_q[2]{}, *d_k[2]{}, *d_v[2]{}, *d_gate[2]{};
@@ -133,10 +129,20 @@ public:
     __half *d_logits[2]{};
     float *d_topk_pvals_1 = nullptr, *d_topk_vals_1 = nullptr;
     int *d_topk_pids_1 = nullptr, *d_topk_ids_1 = nullptr;  // GPU1 only: [MAX_BATCH, VOCAB_SIZE]
+    // v4.0.0: Zero-CPU Top-16 Coherent — Top-16 кандидаты GPU1 пишутся напрямую
+    // в Host-Mapped Coherent буферы (hipHostMallocMapped | hipHostMallocCoherent);
+    // dflash_lattice_walk_kernel на GPU0 читает их zero-copy по PCIe (без D2H/H2D
+    // на каждом шаге драфтера). Паттерн из GlimmerEngine::h_topk_ids[2] (v1.8.5).
+    int* h_topk_ids_1 = nullptr;    // [16 * 16] ID кандидатов
+    float* h_topk_vals_1 = nullptr; // [16 * 16] unary scores кандидатов
     __half *d_hidden_snap[2]{};  // [MAX_BATCH, NUM_TARGET_LAYERS, HIDDEN_SIZE]
     std::vector<__half> h_logits_all;    // [VOCAB_SIZE]
     std::vector<__half> h_logits_batch;  // [batch, VOCAB_SIZE]
     std::vector<__half> h_hidden_snap;   // [batch, NUM_TARGET_LAYERS, HIDDEN_SIZE]
+    // v4.0.0 (Этап 3): предвыделенный staging для merge_hidden_snaps /
+    // host-staging fallback merge_hidden_snaps_dev0 (ранее std::vector
+    // выделялся на каждом шаге драфтера).
+    std::vector<__half> tmp_snap_buf;
     bool capture_hidden = false;
     __half* h_transfer = nullptr;  // pinned host, [MAX_BATCH, HIDDEN_SIZE]
 
@@ -266,9 +272,6 @@ public:
             // v2.3.0: детерминированная инициализация позиции (ptr-ядра читают d_pos_pp
             // при первом же запуске до первого hipMemcpyAsync из forward_speculative).
             GLIM_HIP_CHECK(hipMemset(d_pos_pp[d], 0, sizeof(int)));
-            rocblas_create_handle(&blas_handles[d]);
-            rocblas_set_stream(blas_handles[d], streams[d]);
-            GLIM_HIP_CHECK(hipMalloc(&d_w_f16[d], static_cast<size_t>(INTERMEDIATE_SIZE) * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_x[d], static_cast<size_t>(MAX_BATCH) * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_h[d], static_cast<size_t>(MAX_BATCH) * HIDDEN_SIZE * sizeof(__half)));
             GLIM_HIP_CHECK(hipMalloc(&d_q[d], static_cast<size_t>(MAX_BATCH) * 4096 * sizeof(__half)));
@@ -303,6 +306,12 @@ public:
         // v2.4.0 (Этап 2): device-буфер токенов для GPU-native embedding на GPU0.
         GLIM_HIP_CHECK(hipSetDevice(0));
         GLIM_HIP_CHECK(hipMalloc(&d_toks_pp, MAX_BATCH * sizeof(int)));
+        // v4.0.0: Zero-CPU Top-16 Coherent буферы (Этап 3) — GPU1 пишет слитый
+        // Top-16 сюда, драфтер на GPU0 читает zero-copy по PCIe.
+        GLIM_HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&h_topk_ids_1), 16 * 16 * sizeof(int),
+                                     hipHostMallocMapped | hipHostMallocCoherent));
+        GLIM_HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&h_topk_vals_1), 16 * 16 * sizeof(float),
+                                     hipHostMallocMapped | hipHostMallocCoherent));
         // v2.4.0 (Этап 3): peer access GPU0<->GPU1 для прямого D2D-merge hidden snaps
         // (zero-CPU DFlash). Паттерн из comm_b760.hpp: AlreadyEnabled не является ошибкой.
         {
@@ -353,18 +362,10 @@ public:
         for (int k = 0; k < HIDDEN_SIZE; ++k) emb[k] = __float2half(__half2float(emb[k]) * inv);
     }
 
-    inline void gemm_prefill_rocblas(int gpu, const BlockQ4W64* w, const __half* x_f16, __half* y_f16, int rows, int cols, int batch_size) {
-        int total_blocks = (rows * cols) >> 6;
-        hipLaunchKernelGGL(dequant_q4_w64_to_f16_kernel, dim3((total_blocks + 3) / 4), dim3(256), 0, streams[gpu], w, d_w_f16[gpu], total_blocks);
-        float alpha = 1.0f, beta = 0.0f;
-        rocblas_gemm_ex(blas_handles[gpu], rocblas_operation_transpose, rocblas_operation_none,
-                        rows, batch_size, cols, &alpha,
-                        d_w_f16[gpu], rocblas_datatype_f16_r, cols,
-                        x_f16, rocblas_datatype_f16_r, cols,
-                        &beta, y_f16, rocblas_datatype_f16_r, rows,
-                        y_f16, rocblas_datatype_f16_r, rows,
-                        rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
-    }
+    // v4.0.0 (Этап 1): gemm_prefill_rocblas + rocBLAS-хендлы + d_w_f16 удалены —
+    // Prefill (batch >= 32) в PP=2 переведён на собственный 32×32 LDS MMQ sdot4
+    // GEMM (gemm_q4_q8_mmq_32x32_kernel) поверх Q8-квантованных активаций;
+    // деквант весов в FP16 (126.8 МБ VRAM на карту) больше не нужен.
 
     int forward_prefill_batch(const int* toks, int count, bool compute_next_tok) {
         int base_pos = kv[0].cur_seq_len;
@@ -416,7 +417,10 @@ public:
                 q, k_cache, v_cache, gate, out, NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots, nullptr, 0);
             return;
         }
-        int num_splits = std::min(std::max((128 + 16 * batch_size - 1) / (16 * batch_size), 2), 16);
+        // v4.0.0 (Этап 1): базовых блоков = NUM_HEADS * batch_size (32 Q-головы,
+        // а не 16) — формула num_splits исправлена под NUM_HEADS = 32.
+        int base_blocks = NUM_HEADS * batch_size;
+        int num_splits = std::min(std::max((128 + base_blocks - 1) / base_blocks, 2), 16);
         num_splits = std::min(num_splits, (seq_max + 255) / 256);
         // stage1: gridDim.x = n_q_heads = 16 (один q-head на блок); blockDim.x = 512
         // (8 волн wave64, 4 подгруппы по 16 потоков, 4 слота KV на волну)
@@ -469,10 +473,19 @@ public:
                 quantize(d_h[gpu], d_x_q8[gpu], HIDDEN_SIZE, batch_size, streams[gpu]);
             }
             if (batch_size >= 32) {
-                gemm_prefill_rocblas(gpu, L.attn_q, d_h[gpu], d_q[gpu], 4096, HIDDEN_SIZE, batch_size);
-                gemm_prefill_rocblas(gpu, L.attn_k, d_h[gpu], d_k[gpu], 256, HIDDEN_SIZE, batch_size);
-                gemm_prefill_rocblas(gpu, L.attn_v, d_h[gpu], d_v[gpu], 256, HIDDEN_SIZE, batch_size);
-                gemm_prefill_rocblas(gpu, L.attn_gate, d_h[gpu], d_gate[gpu], 4096, HIDDEN_SIZE, batch_size);
+                // v4.0.0 (Этап 1): 32×32 LDS MMQ sdot4 GEMM вместо rocBLAS + FP16-декванта.
+                // d_x_q8[gpu] уже квантован в начале слоя (ветка !fused_int8:
+                // rmsnorm_f16_kernel + quantize_f16_to_q8_w64_kernel).
+                const dim3 mmq_q((4096 + 31) / 32, (batch_size + 31) / 32);
+                const dim3 mmq_kv((256 + 31) / 32, (batch_size + 31) / 32);
+                hipLaunchKernelGGL(gemm_q4_q8_mmq_32x32_kernel, mmq_q, dim3(256), 0, streams[gpu],
+                                   L.attn_q, d_x_q8[gpu], d_q[gpu], 4096, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(gemm_q4_q8_mmq_32x32_kernel, mmq_kv, dim3(256), 0, streams[gpu],
+                                   L.attn_k, d_x_q8[gpu], d_k[gpu], 256, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(gemm_q4_q8_mmq_32x32_kernel, mmq_kv, dim3(256), 0, streams[gpu],
+                                   L.attn_v, d_x_q8[gpu], d_v[gpu], 256, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(gemm_q4_q8_mmq_32x32_kernel, mmq_q, dim3(256), 0, streams[gpu],
+                                   L.attn_gate, d_x_q8[gpu], d_gate[gpu], 4096, HIDDEN_SIZE, batch_size);
             } else if (batch_size >= 2 && batch_size <= 4) {
                 hipLaunchKernelGGL(fused_qkvg_2row_reg_kernel, dim3((4096 + 2 * 256 + 4096 + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[gpu],
                                    L.attn_q, L.attn_k, L.attn_v, L.attn_gate, d_x_q8[gpu],
@@ -514,7 +527,9 @@ public:
 
             quantize(d_attn_act[gpu], d_attn_q8[gpu], 4096, batch_size, streams[gpu]);
             if (batch_size >= 32) {
-                gemm_prefill_rocblas(gpu, L.attn_out, d_attn_act[gpu], d_branch[gpu], HIDDEN_SIZE, 4096, batch_size);
+                // v4.0.0 (Этап 1): MMQ поверх d_attn_q8 (квантован строкой выше)
+                hipLaunchKernelGGL(gemm_q4_q8_mmq_32x32_kernel, dim3((HIDDEN_SIZE + 31) / 32, (batch_size + 31) / 32), dim3(256), 0, streams[gpu],
+                                   L.attn_out, d_attn_q8[gpu], d_branch[gpu], HIDDEN_SIZE, 4096, batch_size);
             } else if (batch_size >= 2 && batch_size <= 4) {
                 hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((HIDDEN_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[gpu],
                                    L.attn_out, d_attn_q8[gpu], d_branch[gpu], HIDDEN_SIZE, 4096, batch_size);
@@ -542,11 +557,18 @@ public:
             // pf8-цепочка из GlimmerEngine: gate/up 2row_pf8 + fused_swiglu_quantize_q8
             // (SwiGLU+Q8 одним ядром — БЕЗ отдельного quantize, SwiGLU не двойится).
             if (batch_size >= 32) {
-                gemm_prefill_rocblas(gpu, L.ffn_gate, d_h[gpu], d_fact[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
-                gemm_prefill_rocblas(gpu, L.ffn_up, d_h[gpu], d_up_mlp[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
-                hipLaunchKernelGGL(swiglu_mul_f16_kernel, dim3((batch_size * INTERMEDIATE_SIZE + 255) / 256), dim3(256), 0, streams[gpu],
-                                   d_fact[gpu], d_up_mlp[gpu], d_fact[gpu], batch_size * INTERMEDIATE_SIZE);
-                gemm_prefill_rocblas(gpu, L.ffn_down, d_fact[gpu], d_branch[gpu], HIDDEN_SIZE, INTERMEDIATE_SIZE, batch_size);
+                // v4.0.0 (Этап 1): MMQ gate/up поверх d_x_q8 + fused SwiGLU+Q8
+                // (d_fact_q8 готов для ffn_down без отдельного quantize — как в
+                // ветке 5..8, но тайлы 32×32 для крупных чанков Prefill).
+                const dim3 mmq_ffn((INTERMEDIATE_SIZE + 31) / 32, (batch_size + 31) / 32);
+                hipLaunchKernelGGL(gemm_q4_q8_mmq_32x32_kernel, mmq_ffn, dim3(256), 0, streams[gpu],
+                                   L.ffn_gate, d_x_q8[gpu], d_fact[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(gemm_q4_q8_mmq_32x32_kernel, mmq_ffn, dim3(256), 0, streams[gpu],
+                                   L.ffn_up, d_x_q8[gpu], d_up_mlp[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
+                hipLaunchKernelGGL(fused_swiglu_quantize_q8_kernel, dim3((INTERMEDIATE_SIZE / 64 + 3) / 4, batch_size), dim3(256), 0, streams[gpu],
+                                   d_fact[gpu], d_up_mlp[gpu], d_fact_q8[gpu], INTERMEDIATE_SIZE);
+                hipLaunchKernelGGL(gemm_q4_q8_mmq_32x32_kernel, dim3((HIDDEN_SIZE + 31) / 32, (batch_size + 31) / 32), dim3(256), 0, streams[gpu],
+                                   L.ffn_down, d_fact_q8[gpu], d_branch[gpu], HIDDEN_SIZE, INTERMEDIATE_SIZE, batch_size);
             } else if (batch_size >= 2 && batch_size <= 4) {
                 hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((INTERMEDIATE_SIZE + 7) / 8, (batch_size + 3) / 4), dim3(256), 0, streams[gpu],
                                    L.ffn_gate, d_x_q8[gpu], d_fact[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
@@ -627,20 +649,21 @@ public:
     // Merge per-GPU hidden snaps into host batch-major layout [batch, 5, HIDDEN]
     void merge_hidden_snaps(int batch_size) {
         h_hidden_snap.resize(static_cast<size_t>(batch_size) * NUM_TARGET_LAYERS * HIDDEN_SIZE);
+        // v4.0.0 (Этап 3): предвыделенный буфер вместо std::vector на каждом шаге.
+        tmp_snap_buf.resize(static_cast<size_t>(batch_size) * NUM_TARGET_LAYERS * HIDDEN_SIZE);
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));
             GLIM_HIP_CHECK(hipStreamSynchronize(streams[d]));
             // GPU0 holds target layers 2,14 (t=0,1); GPU1 holds 26,38,50 (t=2,3,4).
             // d_hidden_snap[d] is already in the same (b*5+t)*HIDDEN layout, but
             // only its own slots are valid; copy slot-by-slot to be safe.
-            std::vector<__half> tmp_snap(static_cast<size_t>(batch_size) * NUM_TARGET_LAYERS * HIDDEN_SIZE);
-            GLIM_HIP_CHECK(hipMemcpy(tmp_snap.data(), d_hidden_snap[d], tmp_snap.size() * sizeof(__half), hipMemcpyDeviceToHost));
+            GLIM_HIP_CHECK(hipMemcpy(tmp_snap_buf.data(), d_hidden_snap[d], tmp_snap_buf.size() * sizeof(__half), hipMemcpyDeviceToHost));
             for (int b = 0; b < batch_size; ++b) {
                 for (int t = 0; t < NUM_TARGET_LAYERS; ++t) {
                     bool mine = (d == 0) ? (TARGET_LAYERS[t] < split_layer) : (TARGET_LAYERS[t] >= split_layer);
                     if (!mine) continue;
                     size_t off = (static_cast<size_t>(b) * NUM_TARGET_LAYERS + t) * HIDDEN_SIZE;
-                    std::memcpy(h_hidden_snap.data() + off, tmp_snap.data() + off, HIDDEN_SIZE * sizeof(__half));
+                    std::memcpy(h_hidden_snap.data() + off, tmp_snap_buf.data() + off, HIDDEN_SIZE * sizeof(__half));
                 }
             }
         }
@@ -662,10 +685,20 @@ public:
                                        d_hidden_snap[1] + 2 * HIDDEN_SIZE, pitch,
                                        width, static_cast<size_t>(batch_size), hipMemcpyDeviceToDevice));
         } else {
-            merge_hidden_snaps(batch_size);  // host merge в h_hidden_snap
-            GLIM_HIP_CHECK(hipMemcpy(d_hidden_snap[0], h_hidden_snap.data(),
-                                     static_cast<size_t>(batch_size) * NUM_TARGET_LAYERS * HIDDEN_SIZE * sizeof(__half),
-                                     hipMemcpyHostToDevice));
+            // v4.0.0 (Этап 3): host-staging копирует ТОЛЬКО слоты t=2,3,4
+            // (слои >= split_layer) с GPU1 на хост и с хоста на GPU0 — слоты
+            // t=0,1 (слои 2,14) уже лежат в d_hidden_snap[0] и НЕ затираются.
+            const size_t pitch = static_cast<size_t>(NUM_TARGET_LAYERS) * HIDDEN_SIZE * sizeof(__half);
+            const size_t width = 3 * HIDDEN_SIZE * sizeof(__half);
+            tmp_snap_buf.resize(static_cast<size_t>(batch_size) * 3 * HIDDEN_SIZE);
+            GLIM_HIP_CHECK(hipSetDevice(1));
+            GLIM_HIP_CHECK(hipMemcpy2D(tmp_snap_buf.data(), width,
+                                       d_hidden_snap[1] + 2 * HIDDEN_SIZE, pitch,
+                                       width, static_cast<size_t>(batch_size), hipMemcpyDeviceToHost));
+            GLIM_HIP_CHECK(hipSetDevice(0));
+            GLIM_HIP_CHECK(hipMemcpy2D(d_hidden_snap[0] + 2 * HIDDEN_SIZE, pitch,
+                                       tmp_snap_buf.data(), width,
+                                       width, static_cast<size_t>(batch_size), hipMemcpyHostToDevice));
         }
     }
 
@@ -720,7 +753,9 @@ public:
     void compute_batch_topk16_from_dev(const __half* d_dev_on_gpu1, int count, VIds& out_ids, VVals& out_vals) {
         GLIM_HIP_CHECK(hipSetDevice(1));
         quantize(d_dev_on_gpu1, d_x_q8[1], HIDDEN_SIZE, count, streams[1]);
-        if (count >= 2 && count <= 6) {
+        // v4.0.0 (Этап 3): ветка 2row_reg расширена с count <= 6 до count <= 8
+        // (grid.y = (count + 3) / 4 поддерживает любой count; --max-draft 6).
+        if (count >= 2 && count <= 8) {
             hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((VOCAB_SIZE + 7) / 8, (count + 3) / 4), dim3(256), 0, streams[1],
                                shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, count);
         } else {
@@ -751,7 +786,9 @@ public:
         GLIM_HIP_CHECK(hipMemcpyAsync(d_x[1], h_host, static_cast<size_t>(count) * HIDDEN_SIZE * sizeof(__half),
                                        hipMemcpyHostToDevice, streams[1]));
         quantize(d_x[1], d_x_q8[1], HIDDEN_SIZE, count, streams[1]);
-        if (count >= 2 && count <= 6) {
+        // v4.0.0 (Этап 3): ветка 2row_reg расширена с count <= 6 до count <= 8
+        // (grid.y = (count + 3) / 4 поддерживает любой count; --max-draft 6).
+        if (count >= 2 && count <= 8) {
             hipLaunchKernelGGL(gemm_q4_q8_2row_reg_kernel, dim3((VOCAB_SIZE + 7) / 8, (count + 3) / 4), dim3(256), 0, streams[1],
                                shards[1].output_head, d_x_q8[1], d_logits[1], VOCAB_SIZE, HIDDEN_SIZE, count);
         } else {
@@ -779,6 +816,13 @@ public:
             for (int k = 0; k < 16; ++k) {
                 out_vals[b][k] = h_vals[b * 16 + k];
                 out_ids[b][k] = h_ids[b * 16 + k];
+                // v4.0.0 (Этап 3): Zero-CPU Top-16 — дублируем слитый Top-16 в
+                // Coherent Host-Mapped буферы, чтобы dflash_lattice_walk_kernel
+                // на GPU0 читал кандидатов zero-copy по PCIe (без H2D на шаг).
+                if (b < 16 && h_topk_ids_1 != nullptr && h_topk_vals_1 != nullptr) {
+                    h_topk_ids_1[b * 16 + k] = h_ids[b * 16 + k];
+                    h_topk_vals_1[b * 16 + k] = h_vals[b * 16 + k];
+                }
             }
         }
     }
@@ -856,7 +900,10 @@ public:
 
         GLIM_HIP_CHECK(hipSetDevice(1));
         int top_ids[MAX_BATCH];
-        if (batch_size <= 4) {
+        // v4.0.0 (Этап 2): быстрая ветка встроенного Argmax расширена с batch <= 4
+        // до batch <= 8 — при --max-draft 6 (batch = 7) верификатор сразу выдаёт
+        // готовый int ID без записи 1.4 млн логитов в HBM2 и без softcap.
+        if (batch_size <= 8) {
             // v2.3.0: встроенный Argmax в LM Head — gemm_q4_q8_2row_argmax_kernel
             // (grid_lm = (VOCAB_SIZE + 7) / 8 = 25256) считает частичный argmax
             // по блокам строк словаря, verifier_top1_stage2_kernel редуцирует их

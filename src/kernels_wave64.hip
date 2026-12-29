@@ -1920,7 +1920,11 @@ __global__ void gemm_q4_q8_2row_reg_kernel(
 // v1.5.1: Fused LM Head + Top-1 Argmax (GEMM + частичный argmax в одном ядре)
 // Математика 1-в-1 идентична gemm_q4_q8_2row_reg_kernel, но вместо записи
 // logits в HBM2 (808 КБ) каждый блок пишет лишь свой локальный максимум.
-// Эпилог: 4 волны -> s_v/s_i[4][4] -> tid 0..3 выбирают максимум по волнам.
+// v4.0.0 (Этап 2): окно расширено с batch <= 4 до batch <= 8 (--max-draft 6 ->
+// batch = 7): acc[2][8] = 16 float-аккумуляторов (~38 VGPR <= 64, 0 spill),
+// s_v/s_i[8][4], эпилог tid = 0..7. Для batch <= 4 (путь TP=2) математика
+// и раскладка part_vals/part_ids [batch, grid_lm] не изменились.
+// Эпилог: 4 волны -> s_v/s_i[8][4] -> tid 0..7 выбирают максимум по волнам.
 // ============================================================================
 __global__ void gemm_q4_q8_2row_argmax_kernel(
     const BlockQ4W64* __restrict__ W, const BlockQ8W64* __restrict__ X,
@@ -1929,10 +1933,10 @@ __global__ void gemm_q4_q8_2row_argmax_kernel(
 ) {
     int tid = threadIdx.x, wave_id = tid >> 6, lane = tid & 63;
     int row_base = (blockIdx.x * 4 + wave_id) * 2;
-    // grid.y == 1: m_base = 0, batch_size <= 4 покрывается m = 0..3
+    // grid.y == 1: m_base = 0, batch_size <= 8 покрывается m = 0..7
 
     int num_blocks = cols >> 6, sub_blk = lane >> 3, sub_lane = lane & 7, byte_off = sub_lane * 4;
-    float acc[2][4] = {{0.0f}};
+    float acc[2][8] = {{0.0f}};
 
     for (int b = sub_blk; b < num_blocks; b += 8) {
         int32_t w_lo[2], w_hi[2]; float dw[2];
@@ -1947,7 +1951,7 @@ __global__ void gemm_q4_q8_2row_argmax_kernel(
             } else { dw[r] = 0.0f; w_lo[r] = 0; w_hi[r] = 0; }
         }
         #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 8; ++m) {
             int gm = m;  // m_base = 0
             if (gm < batch_size) {
                 const BlockQ8W64* xb = X + static_cast<size_t>(gm) * num_blocks + b;
@@ -1965,13 +1969,13 @@ __global__ void gemm_q4_q8_2row_argmax_kernel(
     }
 
     // Редукция по волне (как в 2row_reg), затем локальный argmax по своим 2 строкам
-    __shared__ float s_v[4][4];
-    __shared__ int s_i[4][4];
+    __shared__ float s_v[8][4];
+    __shared__ int s_i[8][4];
 
     #pragma unroll
     for (int r = 0; r < 2; ++r) if (row_base + r < rows) {
         #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 8; ++m) {
             if (m < batch_size) {
                 for (int o = 32; o > 0; o >>= 1) acc[r][m] += __shfl_down(acc[r][m], o, 64);
             }
@@ -1980,7 +1984,7 @@ __global__ void gemm_q4_q8_2row_argmax_kernel(
 
     if (lane == 0) {
         #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 8; ++m) {
             float bv = -1e30f; int bi = 0;
             if (m < batch_size) {
                 if (row_base + 0 < rows) { bv = acc[0][m]; bi = row_base + 0 + id_offset; }
@@ -1992,7 +1996,7 @@ __global__ void gemm_q4_q8_2row_argmax_kernel(
     }
     __syncthreads();
 
-    // Потоки tid = 0..3 (по одному на каждый m < batch_size) выбирают максимум из 4 волн
+    // Потоки tid = 0..7 (по одному на каждый m < batch_size) выбирают максимум из 4 волн
     if (tid < batch_size) {
         float bv = -1e30f; int bi = 0;
         #pragma unroll

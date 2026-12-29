@@ -759,8 +759,10 @@ public:
 
     void compute_gate_from_dev(int active_block, __half* out_16x256) {
         GLIM_HIP_CHECK(hipSetDevice(gpu_id));
-        // Патч 1.4.1: Q8×Q8 sdot4 GEMM вместо FP16 GEMV (при active_block 2..4)
-        if (active_block >= 2 && active_block <= 4 && selector_hidden_q8 != nullptr) {
+        // Патч 1.4.1: Q8×Q8 sdot4 GEMM вместо FP16 GEMV (при active_block 2..8)
+        // v4.0.0 (Этап 3): окно расширено с 4 до 8 — gemm_q8_q8_2row_reg_kernel
+        // тайлится по blockIdx.y * 4 и покрывает active_block <= 8 с 0 spill.
+        if (active_block >= 2 && active_block <= 8 && selector_hidden_q8 != nullptr) {
             hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, active_block), dim3(256), 0, stream,
                                d_block_norm, d_q8_buf, HIDDEN_SIZE);
             hipLaunchKernelGGL(gemm_q8_q8_2row_reg_kernel, dim3((DFLASH_SELECTOR_RANK + 7) / 8, (active_block + 3) / 4), dim3(256), 0, stream,
@@ -777,8 +779,9 @@ public:
     // Launches quantize + GEMM kernels on GPU0 stream, leaves d_gate on device for lattice walk kernel.
     void compute_gate_async(int active_block) {
         GLIM_HIP_CHECK(hipSetDevice(gpu_id));
-        // Q8×Q8 sdot4 GEMM for active_block 2..4 (same as compute_gate_from_dev)
-        if (active_block >= 2 && active_block <= 4 && selector_hidden_q8 != nullptr) {
+        // Q8×Q8 sdot4 GEMM for active_block 2..8 (same as compute_gate_from_dev)
+        // v4.0.0 (Этап 3): окно расширено с 4 до 8 (--max-draft 6 -> active_block 7).
+        if (active_block >= 2 && active_block <= 8 && selector_hidden_q8 != nullptr) {
             hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, active_block), dim3(256), 0, stream,
                                d_block_norm, d_q8_buf, HIDDEN_SIZE);
             hipLaunchKernelGGL(gemm_q8_q8_2row_reg_kernel, dim3((DFLASH_SELECTOR_RANK + 7) / 8, (active_block + 3) / 4), dim3(256), 0, stream,
@@ -804,7 +807,7 @@ public:
                                  const __half* mask_embd_6656, int pos, int anchor_id = 0,
                                  TopK16Fn topk_fn = nullptr, float p_min = 0.01f, int max_draft = 3,
                                  bool softcap_post = false) {
-        int active_block = std::min(DFLASH_BLOCK_SIZE, max_draft + 1); // 1 anchor + max_draft draft (max_draft=3 → 4 токена, batch 4 в 2row_reg без VGPR spill)
+        int active_block = std::min(DFLASH_BLOCK_SIZE, max_draft + 1); // 1 anchor + max_draft draft (v4.0.0: --max-draft 6 -> batch 7, окно Top-16/gate до 8)
 
         // 1. Encoder + 2. Inject
         if (target_feats_on_dev) {
@@ -863,8 +866,10 @@ public:
             return h_draft_tokens;
         }
 
-        // 6. GPU Top-16 по первым 8 позициям (1 проход 8-way GEMM при полном окне 16 в драфтере)
-        int eval_block = std::min(active_block, 6);
+        // 6. GPU Top-16 по первым позициям черновика
+        // v4.0.0 (Этап 3): обрезание снято с 6 до 8 — при --max-draft 6
+        // (active_block = 7) все 6 черновых позиций получают Top-16 кандидатов.
+        int eval_block = std::min(active_block, 8);
         constexpr int TOP_K = DFLASH_SELECTOR_TOP_K; // 16
         std::vector<std::vector<int>> cand_ids(active_block, std::vector<int>(TOP_K, 0));
         std::vector<std::vector<float>> cand_unary(active_block, std::vector<float>(TOP_K, -1e30f));

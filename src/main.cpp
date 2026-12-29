@@ -149,6 +149,12 @@ int main(int argc, char** argv) {
             // enc_out round-trip (2 синхронизации на каждый принятый токен).
             drafter.target_feats_on_dev = true;
             drafter.anchor_on_dev = true;
+            // v4.0.0 (Этап 4): Zero-CPU Top-16 — dflash_lattice_walk_kernel на GPU0
+            // читает кандидатов напрямую из Coherent Host-Mapped буфера PPEngine
+            // (h_topk_ids_1/h_topk_vals_1, которые compute_batch_topk16_from_hidden
+            // пишет на GPU1) — без синхронных D2H/H2D кандидатов на каждом шаге.
+            drafter.cand_ids_hostmap = pp_engine.h_topk_ids_1;
+            drafter.cand_unary_hostmap = pp_engine.h_topk_vals_1;
             pp_engine.get_raw_token_embd(glimmer::DFLASH_MASK_TOKEN, mask_embd);  // mask: host (H2D внутри draft_block)
         }
 
@@ -170,10 +176,14 @@ int main(int argc, char** argv) {
                 }
                 if (is_last && cnt > 1) {
                     // Последний снап в начало буфера (D2D — драфтер читает слот 0)
+                    // v4.0.0 (Этап 4): stream-safe — асинхронная копия на drafter.stream
+                    // (том же, что писал снапшоты encode_inject_batch_dev) с явной
+                    // синхронизацией перед первым декодирующим шагом (pp_engine.streams[0]).
                     GLIM_HIP_CHECK(hipSetDevice(0));
-                    GLIM_HIP_CHECK(hipMemcpy(pp_engine.d_hidden_snap[0],
+                    GLIM_HIP_CHECK(hipMemcpyAsync(pp_engine.d_hidden_snap[0],
                                              pp_engine.d_hidden_snap[0] + (cnt - 1) * 5 * glimmer::HIDDEN_SIZE,
-                                             5 * glimmer::HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice));
+                                             5 * glimmer::HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice, drafter.stream));
+                    GLIM_HIP_CHECK(hipStreamSynchronize(drafter.stream));
                 }
             }
         }
@@ -202,33 +212,21 @@ int main(int argc, char** argv) {
             };
             std::vector<int> accepted;
             int cur_tok = next_tok;
-            // Адаптивная спекуляция: EMA числа принятых токенов на шаг. При низкой
-            // предсказуемости текста (acc_ema < 1.55) переключаемся на 16 шагов
-            // чистого bs=1 без драфтера — не тратим время на batch=4 верификацию.
+            // v4.0.0 (Этап 4): мягкий Dynamic Verify Batch (как в TP=2 v3.2.0) —
+            // адаптивная глубина черновика по acc_ema вместо жёсткого fallback на
+            // 16 шагов bs=1. В PP=2 межкарточный обмен всего 1 раз за шаг (стык
+            // слоёв GPU0 -> GPU1), поэтому широкое окно --max-draft 6 (batch = 7)
+            // не ограничено шиной B760.
             float acc_ema = 2.5f;
-            int fallback_rem = 0;
 
             while (generated < gen_tokens) {
                 printf("%s", vocab.decode_token(cur_tok).c_str());
                 if (static_cast<uint32_t>(cur_tok) == vocab.eos_id || cur_tok == 200008) break;
 
-                if (fallback_rem > 0) {
-                    // bs=1 шаг без драфтера
-                    auto t0 = std::chrono::high_resolution_clock::now();
-                    int tok_pos = pp_engine.kv[0].cur_seq_len;
-                    pp_engine.capture_hidden = true;
-                    int next_t = pp_engine.forward_token(cur_tok);
-                    pp_engine.capture_hidden = false;
-                    // v2.4.0 (Этап 3): Zero-CPU инжект из VRAM GPU0 (encode_inject_dev)
-                    drafter.encode_inject_dev(pp_engine.d_hidden_snap[0], tok_pos);
-                    auto t1 = std::chrono::high_resolution_clock::now();
-                    decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-                    fallback_rem--;
-                    if (fallback_rem == 0) acc_ema = 2.0f;  // чистый рестарт статистики драфтера
-                    cur_tok = next_t;
-                    generated++;
-                    continue;
-                }
+                // v4.0.0: адаптивная глубина черновика по acc_ema (Dynamic Verify Batch).
+                int cur_max_draft = (acc_ema < 1.35f) ? 1
+                                  : (acc_ema < 1.75f) ? std::min(max_draft, 2)
+                                  : max_draft;
 
                 auto t0 = std::chrono::high_resolution_clock::now();
                 int inject_pos = pp_engine.kv[0].cur_seq_len;
@@ -239,12 +237,11 @@ int main(int argc, char** argv) {
                 // v2.0.0: фиксированный p_min = 0.05f для полной глубины спекуляции на длинном контексте
                 auto draft = drafter.draft_block(pp_engine.d_hidden_snap[0], anchor_dev,
                                                  mask_embd.data(), inject_pos, cur_tok, lm_cb,
-                                                 0.05f, max_draft);
+                                                 0.05f, cur_max_draft);
                 int n_acc = pp_engine.forward_speculative(cur_tok, draft, accepted);
 
                 // EMA-трекинг эффективности драфтера (n_acc >= 1 всегда: верифицированный токен)
                 acc_ema = 0.85f * acc_ema + 0.15f * static_cast<float>(n_acc);
-                if (acc_ema < 1.25f) fallback_rem = 16;
 
                 // v2.4.0 (Этап 3): батчевый encode+inject всех принятых draft-токенов
                 // на GPU (encode_inject_batch_dev — без per-token CPU-синхронизаций).
@@ -254,10 +251,14 @@ int main(int argc, char** argv) {
                 }
                 if (n_acc > 1) {
                     // Последний снап в начало буфера (D2D — драфтер читает слот 0)
+                    // v4.0.0 (Этап 4): stream-safe — асинхронная копия на drafter.stream
+                    // (encode_inject_batch_dev писал снапшоты на том же stream) с явной
+                    // синхронизацией перед следующим шагом (запуск pp_engine.streams[0]).
                     const __half* last_snap = pp_engine.d_hidden_snap[0] + static_cast<size_t>(n_acc - 1) * 5 * glimmer::HIDDEN_SIZE;
                     GLIM_HIP_CHECK(hipSetDevice(0));
-                    GLIM_HIP_CHECK(hipMemcpy(pp_engine.d_hidden_snap[0], last_snap,
-                                             5 * glimmer::HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice));
+                    GLIM_HIP_CHECK(hipMemcpyAsync(pp_engine.d_hidden_snap[0], last_snap,
+                                             5 * glimmer::HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice, drafter.stream));
+                    GLIM_HIP_CHECK(hipStreamSynchronize(drafter.stream));
                 }
                 auto t1 = std::chrono::high_resolution_clock::now();
                 decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();

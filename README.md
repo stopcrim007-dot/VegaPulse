@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v3.2.0](https://img.shields.io/badge/Release-v3.2.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v3.2.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v4.0.0](https://img.shields.io/badge/Release-v4.0.0-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v4.0.0) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.04 tok/s](https://img.shields.io/badge/Decode-56.04_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -31,6 +31,19 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 * **36-byte aligned `BlockQ4W64` in VRAM** during `.glim` load: disk format stays 34 bytes (`BlockQ4W64Disk`), but weights are unpacked to 36-byte `BlockQ4W64` with `uint16_t pad` for single `global_load_dword` (32-bit) reads instead of paired 16-bit `global_load_ushort` — better HBM2 coalescing on `gfx906`.
 * **Fused inter-layer Norm+Q8 (`fused_post_res_pre_norm_q8_kernel`):** merges `post_attn_norm + ffn_norm + Q8` within a layer and `post_ffw_norm(i) + attn_norm(i+1) + Q8` across layers `0..50` — saves **154 kernel launches** and **154 HBM2 passes** per speculative step.
 * **Accelerated `DFlash-2` drafter on `GPU0`:** offline quantization of conv matrices (`attn_conv_proj`, `ffn_conv_proj`) and `selector_hidden` to `Q8_W64` (`sdot4`), plus single-GPU `HIP Graph` capture for 5 drafter layers (`g_draft_exec[17]` cache, `d_pos_info` on GPU0).
+
+---
+
+### 🆕 v4.0.0 — PP=2 Overhaul: rocBLAS Removed, 32×32 MMQ Prefill, LM Head Argmax batch ≤ 8, Zero-CPU Top-16, `--max-draft 6`, Stream-Safe DFlash
+
+* **rocBLAS removed from `PP=2` (`src/pp_engine.hpp`):** `gemm_prefill_rocblas`, `blas_handles[2]`, `d_w_f16[2]` (126.8 MB VRAM saved per card) and `<rocblas/rocblas.h>` are gone; batch ≥ 32 Prefill (all 8 layer projections: `attn_q/k/v/gate`, `attn_out`, `ffn_gate/up/down`) now runs on our own `gemm_q4_q8_mmq_32x32_kernel` (32×32 LDS MMQ `sdot4`, 63 VGPR, 0 spill) over Q8-quantized activations, with fused SwiGLU+Q8 before `ffn_down`. The `num_splits` formula in `launch_pp_gated_attn` is fixed for `NUM_HEADS = 32` (`base_blocks = 32·batch` instead of `16·batch`).
+* **Built-in LM Head Argmax extended to batch ≤ 8 (`gemm_q4_q8_2row_argmax_kernel`):** `acc[2][8]` + `s_v/s_i[8][4]`, epilogue `tid = 0..7` (42 VGPR, ScratchSize = 0, 0 spill) — with `--max-draft 6` (`batch = 7`) the verifier emits 7 ready `int` IDs immediately, without writing 1.4M logits to HBM2 and without softcap.
+* **Drafter window widened (`src/dflash.hpp`):** the `eval_block` cap is lifted from 6 to 8; the Q8×Q8 `sdot4` GEMM in `compute_gate_async`/`compute_gate_from_dev` is extended to `active_block ≤ 8` (`gemm_q8_q8_2row_reg_kernel`, 33 VGPR, `blockIdx.y * 4` tiling).
+* **Zero-CPU Top-16 Coherent in `PP=2`:** `h_topk_ids_1`/`h_topk_vals_1` (`hipHostMallocMapped | hipHostMallocCoherent`, 16×16) — `compute_batch_topk16_from_hidden` (branch extended to `count ≤ 8`) writes the merged Top-16 there and `dflash_lattice_walk_kernel` on GPU0 reads it zero-copy over PCIe (no synchronous D2H/H2D candidate copies per drafter step); the per-step `std::vector<__half>` allocation in `merge_hidden_snaps` is gone (pre-allocated `tmp_snap_buf`); the host-staging fallback in `merge_hidden_snaps_dev0` copies only slots `t = 2,3,4` (layers ≥ split), never overwriting `t = 0,1` already resident on GPU0.
+* **DFlash-2 stream race fixed (`src/main.cpp`):** every `last_snap → d_hidden_snap[0]` copy (prefill and per-step) now runs asynchronously on `drafter.stream` with an explicit `hipStreamSynchronize(drafter.stream)` — previously a synchronous `hipMemcpy` on the default stream raced with `encode_inject_batch_dev` and the speculative graph launches (the cause of `readyreadyready...` repeats in `PP=2` runs).
+* **Soft Dynamic Verify Batch in `PP=2`** (same as `TP=2` v3.2.0): the hard `fallback_rem = 16` is replaced by adaptive `cur_max_draft` from `acc_ema` (`< 1.35f → 1`, `< 1.75f → min(max_draft, 2)`, else `max_draft`) with continuous EMA and no `bs=1` reset. `PP=2` has exactly one inter-GPU exchange per step (the layer boundary), so the `--max-draft 6` window (`batch = 7`) is not bounded by the B760 bus.
+* **`TP=2` path untouched** (reference v3.2.0: 53.97 tok/s peak, 32.06 tok/s @ 8K, 205.58–208.95 tok/s Prefill, 97.2% block Prefix Cache).
+* **All 5 targets: `BUILD_EXIT=0`**; changed kernels **VGPR ≤ 64, ScratchSize = 0, 0 spill** (`gemm_q4_q8_2row_argmax` — 42 VGPR, `gemm_q4_q8_mmq_32x32` — 63 VGPR, `gemm_q8_q8_2row_reg` — 33 VGPR, `gemm_q4_q8_2row_reg` — 35 VGPR; `-Rpass-analysis=kernel-resource-usage`). Hardware benchmarks — after the owner's run on 2× MI50.
 
 ---
 
