@@ -901,15 +901,22 @@ public:
                 }
             }
 
-            // v1.8.5: Zero-CPU Top-16 — если задан Coherent Host-Mapped указатель движка,
-            // ядро читает кандидатов напрямую из host-памяти по PCIe (без hipMemcpyAsync H2D).
-            // compute_batch_topk16_from_hidden уже пишет сюда слитый top-16; перезаписываем
-            // h_cand_flat для надёжности (те же данные, независимость от пути topk).
+            // v3.3.0 (Этап 3): Zero-copy DFlash-2.
+            // Если Coherent Host-Mapped указатели заданы, device-Top-16 движка
+            // (compute_batch_topk16_from_hidden, вызывается через topk_fn/topk_dev_fn)
+            // УЖЕ записал слитый top-16 прямо в эти буферы (engine.hpp:
+            // h_topk_ids[0]/h_topk_vals[0] == cand_ids_hostmap/cand_unary_hostmap,
+            // идентичный layout [b*16+j] и диапазон 0..active_block-2). Избыточный
+            // std::memcpy из cand_ids/cand_unary удалён — он также устранял гонку
+            // CPU/GPU-записи в один и тот же Coherent буфер.
+            // NOTE: условие ТЗ включало `topk_dev_fn != nullptr`, но этот член нигде
+            // не присваивается (всегда nullptr) — буквальный триплет был бы мёртвым
+            // кодом. Реальная гарантия — сам hostmap-указатель (задан ⟺ device-Top-16
+            // движка является источником и уже заполнил буфер).
             const int* k_cand_ids = d_cand_ids;
             const float* k_cand_unary = d_cand_unary;
             if (cand_ids_hostmap != nullptr && cand_unary_hostmap != nullptr) {
-                std::memcpy(const_cast<int*>(cand_ids_hostmap), h_cand_flat.data(), h_cand_flat.size() * sizeof(int));
-                std::memcpy(const_cast<float*>(cand_unary_hostmap), h_unary_flat.data(), h_unary_flat.size() * sizeof(float));
+                // Device-Top-16 уже записал hostmap — решётка читает напрямую, без memcpy.
                 k_cand_ids = cand_ids_hostmap;
                 k_cand_unary = cand_unary_hostmap;
             } else {

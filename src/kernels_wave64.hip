@@ -809,11 +809,18 @@ __global__ void qk_norm_rope_kv_batch_kernel(
     for (int o = 32; o > 0; o >>= 1) ss += __shfl_down(ss, o, 64);
     float rms = rsqrtf(__shfl(ss, 0, 64) / 128.0f + eps);
     v0 *= rms * nw[lane * 2]; v1 *= rms * nw[lane * 2 + 1];
-    // v3.2.1: double-precision RoPE phase reduction — устраняет потерю точности
-    // фазы в FP32 на позициях >= 65536 (pos*inv_freq переполняет mantissa float).
-    double inv_freq = pow(static_cast<double>(theta), -static_cast<double>(lane * 2) / 128.0);
-    double ang_d = remainder(static_cast<double>(base_pos + b) * inv_freq, 6.283185307179586);
-    float ang = static_cast<float>(ang_d);
+    // v3.3.0: Hybrid float/double RoPE — быстрый float-путь для pos < 32768
+    // (сохраняет пик 54-56 tok/s), точный double+remainder для pos >= 32768
+    // (устраняет потерю точности фазы в FP32 на 64K-128K).
+    int rope_pos = base_pos + b;
+    float ang;
+    if (rope_pos < 32768) {
+        ang = static_cast<float>(rope_pos) * powf(theta, -static_cast<float>(lane * 2) / 128.0f);
+    } else {
+        double inv_freq = pow(static_cast<double>(theta), -static_cast<double>(lane * 2) / 128.0);
+        double ang_d = remainder(static_cast<double>(rope_pos) * inv_freq, 6.283185307179586);
+        ang = static_cast<float>(ang_d);
+    }
     float cs = cosf(ang), sn = sinf(ang);
     float r0 = v0 * cs - v1 * sn, r1 = v0 * sn + v1 * cs;
     vec[lane * 2] = __float2half(r0); vec[lane * 2 + 1] = __float2half(r1);
@@ -824,7 +831,7 @@ __global__ void qk_norm_rope_kv_batch_kernel(
         // Legacy-путь (block_table == nullptr): K по hidx*128, scales в конце K-пула.
         size_t k_off, sc_off, v_off;
         if (block_table) {
-            int pos = base_pos + b;
+            int pos = rope_pos;
             int logical_page = page_mask ? ((pos >> 4) & page_mask) : (pos >> 4);
             int phys_page = block_table[logical_page];
             size_t hp = static_cast<size_t>(phys_page) * n_kv_heads + h_local;
@@ -866,63 +873,154 @@ __global__ void gated_attn_batch_f16_kernel(
 ) {
     int qh = blockIdx.x, b = blockIdx.y, tid = threadIdx.x, wave_id = tid >> 6, lane = tid & 63;
     int kvh = qh / (n_q_heads / n_kv_heads);
-    size_t q_off2 = (static_cast<size_t>(b) * n_q_heads + qh) * 64;
-    float2 qf = __half22float2(reinterpret_cast<const __half2*>(q)[q_off2 + lane]);
-    float scale = rsqrtf(128.0f), max_s = -1e30f, sum_e = 0.0f, a0 = 0.0f, a1 = 0.0f;
+    // v3.3.0 (Этап 3.2): 4-слотовый uint2 паттерн (образец gated_attn_splitk_uint2_stage1_kernel).
+    // sub_lane = lane & 15 (0..15) — позиция внутри 128-элементной головы (8 элементов на поток).
+    // slot_sub = lane >> 4 (0..3) — KV-слот внутри волны. 4 слота на волну wave64, шаг t_base += 32.
+    int sub_lane = lane & 15;
+    int slot_sub = lane >> 4;
     int seq_len = attn_len_base + b + 1;
-    const char2* kb = reinterpret_cast<const char2*>(k_cache);
-    const char2* vb = reinterpret_cast<const char2*>(v_cache);
+
+    // Загрузка Q в FP32 регистры: 8 элементов на поток (sub_lane * 8)
+    float q_reg[8];
+    {
+        size_t q_off = (static_cast<size_t>(b) * n_q_heads + qh) * 128 + sub_lane * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) q_reg[i] = __half2float(q[q_off + i]);
+    }
+
+    float max_s = -1e30f, sum_s = 0.0f;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float inv_sqrt_d = rsqrtf(128.0f);
+    const uint2* vb_u2 = reinterpret_cast<const uint2*>(v_cache);
     // v3.2.0: указатель scales нужен только legacy-пути (block_table == nullptr);
     // в paged-пути scales читаются вплотную внутри страницы (Scales-in-Page).
     const __half2* sc = block_table ? nullptr
         : reinterpret_cast<const __half2*>(reinterpret_cast<const int8_t*>(k_cache)
               + static_cast<size_t>(max_slots) * n_kv_heads * 128);
-    // v3.1.3: регистровый кэш phys_page — при шаге t += 8 и размере страницы 16
-    // токенов logical_page меняется лишь каждые 2 итерации, т.е. половина чтений
-    // block_table[logical_page] из глобальной памяти заменяется регистровым хитом.
+
+    // v3.1.3: регистровый кэш phys_page — 4 последовательных слота t_base+0..3
+    // волны в 75% случаев лежат на одной странице t_base >> 4.
     int cached_lp = -1;
     int cached_phys = 0;
-    for (int t = wave_id; t < seq_len; t += 8) {
+    // v3.3.0: 4-слотовый цикл — 8 волн × 4 слота = 32 KV-слота за шаг t_base += 32.
+    for (int t_base = wave_id * 4; t_base < seq_len; t_base += 32) {
+        int t = t_base + slot_sub;
+        bool active = (t < seq_len);
+
         // v3.2.0: Scales-in-Page — paged-путь читает K и scales из смежной
         // 2112-байтной записи на (страница, голова); раскладка V-пула не изменена.
+        const uint2* kb_u2;
+        uint32_t vidx;
         float2 s2;
-        char2 kc, vc;
         if (block_table) {
             int logical_page = page_mask ? ((t >> 4) & page_mask) : (t >> 4);
             if (logical_page != cached_lp) {
                 cached_lp = logical_page;
                 cached_phys = block_table[logical_page];
             }
-            size_t hp = static_cast<size_t>(cached_phys) * n_kv_heads + kvh;
-            size_t slot = t & 15;
-            const int8_t* kp = reinterpret_cast<const int8_t*>(k_cache) + hp * PAGE_HEAD_STRIDE;
+            uint32_t hp = static_cast<uint32_t>(cached_phys) * static_cast<uint32_t>(n_kv_heads) + kvh;
+            uint32_t slot = static_cast<uint32_t>(t & 15);
+            const int8_t* kp = reinterpret_cast<const int8_t*>(k_cache) + static_cast<size_t>(hp) * PAGE_HEAD_STRIDE;
             s2 = __half22float2(*reinterpret_cast<const __half2*>(kp + 16 * 128 + slot * sizeof(__half2)));
-            kc = *reinterpret_cast<const char2*>(kp + slot * 128 + lane * 2);
-            vc = vb[(hp * 16 + slot) * 64 + lane];
+            kb_u2 = reinterpret_cast<const uint2*>(kp + slot * 128);
+            vidx = (hp * 16 + slot) * 16;
         } else {
             size_t hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kvh;
             s2 = __half22float2(sc[hidx]);
-            kc = kb[hidx * 64 + lane];
-            vc = vb[hidx * 64 + lane];
+            kb_u2 = reinterpret_cast<const uint2*>(k_cache) + hidx * 16;
+            vidx = static_cast<uint32_t>(hidx * 16);
         }
-        float dot = (qf.x * kc.x + qf.y * kc.y) * (s2.x * scale);
-        for (int o = 32; o > 0; o >>= 1) dot += __shfl_down(dot, o, 64);
-        float s = __shfl(dot, 0, 64), nm = fmaxf(max_s, s), ed = exp2f((max_s - nm) * 1.44269504f), p = exp2f((s - nm) * 1.44269504f);
-        sum_e = sum_e * ed + p; a0 = a0 * ed + p * (vc.x * s2.y); a1 = a1 * ed + p * (vc.y * s2.y); max_s = nm;
+        float k_scale = s2.x * inv_sqrt_d;
+        float v_scale = s2.y;
+
+        // Чтение 8 байт (uint2 = 8 элементов int8) за одну 64-битную транзакцию
+        uint2 k_u2 = make_uint2(0, 0);
+        if (active) k_u2 = kb_u2[sub_lane];
+
+        // Распаковка 8 байт int8 в float и накопление dot
+        float dot = 0.0f;
+        {
+            const int8_t* k_bytes = reinterpret_cast<const int8_t*>(&k_u2);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) dot += q_reg[i] * static_cast<float>(k_bytes[i]);
+        }
+        // Редукция dot по 16 потокам подгруппы (width=16)
+        for (int o = 8; o > 0; o >>= 1) dot += __shfl_xor(dot, o, 16);
+
+        float score = dot * k_scale;
+
+        // Онлайн-softmax: обновление max_s, sum_s при active
+        if (active) {
+            float new_max = fmaxf(max_s, score);
+            float rescale = exp2f((max_s - new_max) * 1.44269504f);
+            float w = exp2f((score - new_max) * 1.44269504f);
+            sum_s = sum_s * rescale + w;
+            max_s = new_max;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] *= rescale;
+            // Чтение V и накопление acc
+            uint2 v_u2 = vb_u2[vidx + sub_lane];
+            const int8_t* v_bytes = reinterpret_cast<const int8_t*>(&v_u2);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] += w * v_scale * static_cast<float>(v_bytes[i]);
+        }
     }
-    __shared__ float s_max[8], s_sum[8]; __shared__ float2 s_out[8][64];
-    if (lane == 0) { s_max[wave_id] = max_s; s_sum[wave_id] = sum_e; }
-    s_out[wave_id][lane] = make_float2(a0, a1); __syncthreads();
+
+    // v3.3.0: Объединение 4 слотов внутри волны (slot_sub = 0..3):
+    // 2 шага __shfl_xor(..., 16, 64) и __shfl_xor(..., 32, 64) с защитой от -1e30f - (-1e30f)
+    #pragma unroll
+    for (int shift = 16; shift <= 32; shift <<= 1) {
+        float other_max = __shfl_xor(max_s, shift, 64);
+        float m = fmaxf(max_s, other_max);
+        if (m > -1e29f) {
+            float rescale_self = exp2f((max_s - m) * 1.44269504f);
+            float rescale_other = exp2f((other_max - m) * 1.44269504f);
+            float other_sum = __shfl_xor(sum_s, shift, 64);
+            sum_s = sum_s * rescale_self + other_sum * rescale_other;
+            max_s = m;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float other_acc = __shfl_xor(acc[i], shift, 64);
+                acc[i] = acc[i] * rescale_self + other_acc * rescale_other;
+            }
+        }
+    }
+
+    // Cross-wave редукция 8 волн в LDS (всего ~4.1 КБ LDS)
+    __shared__ float s_max[8], s_sum[8];
+    __shared__ float s_acc[8][128];
+    // Все потоки пишут свой sub_lane-срез acc[8] (после 4-slot merge одинаково
+    // для всех slot_sub — дублирующая запись в тот же адрес тем же значением)
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) s_acc[wave_id][sub_lane * 8 + i] = acc[i];
+    if (lane == 0) { s_max[wave_id] = max_s; s_sum[wave_id] = sum_s; }
+    __syncthreads();
+
+    // Финальная редукция + gating + запись out (волна 0)
     if (wave_id == 0) {
         float m_all = -1e30f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, s_max[w]);
-        float ts = 0.0f, f0 = 0.0f, f1 = 0.0f;
+        float ts = 0.0f;
+        float f[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll
-        for (int w = 0; w < 8; ++w) if (s_sum[w] > 0.0f) { float c = exp2f((s_max[w] - m_all) * 1.44269504f); ts += s_sum[w] * c; f0 += s_out[w][lane].x * c; f1 += s_out[w][lane].y * c; }
+        for (int w = 0; w < 8; ++w) {
+            if (s_sum[w] > 0.0f) {
+                float c = exp2f((s_max[w] - m_all) * 1.44269504f);
+                ts += s_sum[w] * c;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) f[i] += s_acc[w][sub_lane * 8 + i] * c;
+            }
+        }
         float inv = (ts > 0.0f) ? (1.0f / ts) : 0.0f;
-        float2 gf = __half22float2(reinterpret_cast<const __half2*>(gate)[q_off2 + lane]);
-        reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn((f0 * inv) / (1.0f + expf(-gf.x)), (f1 * inv) / (1.0f + expf(-gf.y)));
+        // Gating: gate/out — плоские [b, n_q_heads, 128] half. Читаю 8 элементов на sub_lane.
+        size_t o_off = (static_cast<size_t>(b) * n_q_heads + qh) * 128 + sub_lane * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float g = __half2float(gate[o_off + i]);
+            float sigmoid = 1.0f / (1.0f + expf(-g));
+            out[o_off + i] = __float2half((f[i] * inv) * sigmoid);
+        }
     }
 }
 
@@ -1507,10 +1605,16 @@ __global__ void qk_norm_rope_kv_batch_ptr_kernel(
     for (int o = 32; o > 0; o >>= 1) ss += __shfl_down(ss, o, 64);
     float rms = rsqrtf(__shfl(ss, 0, 64) / 128.0f + eps);
     v0 *= rms * nw[lane * 2]; v1 *= rms * nw[lane * 2 + 1];
-    // v3.2.1: double-precision RoPE phase reduction (см. qk_norm_rope_kv_batch_kernel).
-    double inv_freq = pow(static_cast<double>(theta), -static_cast<double>(lane * 2) / 128.0);
-    double ang_d = remainder(static_cast<double>(base_pos + b) * inv_freq, 6.283185307179586);
-    float ang = static_cast<float>(ang_d);
+    // v3.3.0: Hybrid float/double RoPE (см. qk_norm_rope_kv_batch_kernel).
+    int rope_pos = base_pos + b;
+    float ang;
+    if (rope_pos < 32768) {
+        ang = static_cast<float>(rope_pos) * powf(theta, -static_cast<float>(lane * 2) / 128.0f);
+    } else {
+        double inv_freq = pow(static_cast<double>(theta), -static_cast<double>(lane * 2) / 128.0);
+        double ang_d = remainder(static_cast<double>(rope_pos) * inv_freq, 6.283185307179586);
+        ang = static_cast<float>(ang_d);
+    }
     float cs = cosf(ang), sn = sinf(ang);
     float r0 = v0 * cs - v1 * sn, r1 = v0 * sn + v1 * cs;
     vec[lane * 2] = __float2half(r0); vec[lane * 2 + 1] = __float2half(r1);
@@ -1788,7 +1892,11 @@ __global__ void fused_post_res_pre_norm_q8_kernel(
 
     // Проход 3: квантование residual * inv_rms2 * next_pre_weight в BlockQ8W64
     // 4 волны по 64 потока: wave_id = tid >> 6, lane = tid & 63, blk = wave_id; blk += 4
+    // v3.3.0: nullptr-guard — межслоевой вызов (между слоями i и i+1) передаёт
+    // (nullptr, nullptr) для чистого residual-add; норм+квант следующего слоя
+    // выполняет fused_rmsnorm_quantize_q8_kernel в начале итерации.
     int num_blocks = hidden_size >> 6;
+    if (next_pre_weight != nullptr && out_q8 != nullptr)
     for (int blk = wave_id; blk < num_blocks; blk += 4) {
         int c = blk * 64 + lane_id;
         float r_val = __half2float(residual[c]);
@@ -2287,11 +2395,12 @@ __global__ void gemm_q4_q8_mmq_32x32_kernel(
 
             if (global_token < batch_size && global_blk < num_blocks) {
                 const BlockQ8W64* xblk = X + static_cast<size_t>(global_token) * num_blocks + global_blk;
-                // Читаем 2 слова (qs[xg] и qs[xg+8]) из 16-словего массива
-                int32_t xlo = xblk->qs[xg];
-                int32_t xhi = xblk->qs[xg + 8];
-                s_x_qs[xm][bk * 16 + xg] = xlo;
-                s_x_qs[xm][bk * 16 + xg + 8] = xhi;
+                // v3.3.0: 64-bit uint2 global_load_dwordx2 — qs[2*xg] и qs[2*xg+1] смежны
+                // (qs[2j]=эл.0..31, qs[2j+1]=эл.32..63). Даёт корректную пару (x_lo, x_hi)
+                // для weight-слова xg и вдвое fewer global transactions.
+                uint2 xpair = *reinterpret_cast<const uint2*>(&xblk->qs[xg * 2]);
+                s_x_qs[xm][bk * 16 + xg] = static_cast<int32_t>(xpair.x);
+                s_x_qs[xm][bk * 16 + xg + 8] = static_cast<int32_t>(xpair.y);
                 if (xg == 0) {
                     s_x_d[xm][bk] = __half2float(__ushort_as_half(xblk->d_fp16));
                 }
@@ -2377,6 +2486,166 @@ __global__ void gemm_q4_q8_mmq_32x32_kernel(
         }
         if (global_wr1 < rows && global_xm1 < batch_size) {
             Y[static_cast<size_t>(global_xm1) * rows + global_wr1] = __float2half(acc[1][1]);
+        }
+    }
+}
+
+// v3.3.0: Fused QKVGate 32×32 MMQ GEMM — ОДИН запуск вместо четырёх отдельных
+// gemm_q4_q8_mmq_32x32_kernel (attn_q / attn_k / attn_v / attn_gate).
+// Сетка: dim3((4352+31)/32, (count+31)/32), blockDim.x = 256.
+// Границы проекций (rq=2048, rq+rkv=2176, rq+2*rkv=2304) кратны 32, поэтому
+// каждый 32-строчный блок целиком принадлежит одной проекции: w_mat/y_mat
+// выбираются ОДИН раз до цикла bb (селектор по global row row_base+wr).
+// s_x_qs грузится в LDS один раз на K-tile и переиспользуется всеми 32 строками
+// блока — устраняется 4-кратный redundant X-трафик и недогрузка CU на K/V
+// (128 строк = всего 4 блока при separable-запусках).
+__global__ void fused_qkvg_mmq_32x32_kernel(
+    const BlockQ4W64* __restrict__ wq, const BlockQ4W64* __restrict__ wk,
+    const BlockQ4W64* __restrict__ wv, const BlockQ4W64* __restrict__ wg,
+    const BlockQ8W64* __restrict__ X,
+    __half* __restrict__ yq, __half* __restrict__ yk, __half* __restrict__ yv, __half* __restrict__ yg,
+    int rq, int rkv, int rg, int cols, int batch_size
+) {
+    int tid = threadIdx.x;  // 0..255
+
+    int row_base = blockIdx.x * 32;   // базовая глобальная строка (0..4351)
+    int m_base = blockIdx.y * 32;     // базовый токен X
+
+    // Селектор проекции по global row — ОДИН раз до цикла bb (границы кратны 32).
+    const BlockQ4W64* W;
+    __half* Y;
+    int local_row_base, rows_mat;
+    if (row_base < rq) {
+        W = wq; Y = yq; local_row_base = row_base;           rows_mat = rq;
+    } else if (row_base < rq + rkv) {
+        W = wk; Y = yk; local_row_base = row_base - rq;      rows_mat = rkv;
+    } else if (row_base < rq + 2 * rkv) {
+        W = wv; Y = yv; local_row_base = row_base - rq - rkv; rows_mat = rkv;
+    } else {
+        W = wg; Y = yg; local_row_base = row_base - rq - 2 * rkv; rows_mat = rg;
+    }
+
+    int num_blocks = cols >> 6;       // количество 64-элементных блоков по K
+
+    // LDS с padding от bank conflicts (~14 КБ на блок -> 4 блока на 64 КБ CU)
+    __shared__ uint32_t s_w_qs[32][33]; // +1 padding против bank conflicts
+    __shared__ float    s_w_d[32][4];
+    __shared__ int32_t  s_x_qs[32][65]; // +1 padding против bank conflicts
+    __shared__ float    s_x_d[32][4];
+
+    // Кооперативная загрузка в LDS (256 потоков)
+    for (int bb = 0; bb < num_blocks; bb += 4) {
+        // Загрузка W: каждый поток грузит 4 слова (по одному на каждый bk)
+        #pragma unroll
+        for (int bk = 0; bk < 4; ++bk) {
+            int wr = tid >> 3;        // 0..31 — строка W
+            int wgrp = tid & 7;       // 0..7 — группа слов внутри блока
+            int local_row = local_row_base + wr;
+            int global_blk = bb + bk;
+
+            if (local_row < rows_mat && global_blk < num_blocks) {
+                const BlockQ4W64* blk = W + static_cast<size_t>(local_row) * num_blocks + global_blk;
+                uint32_t packed = *reinterpret_cast<const uint32_t*>(blk->qs + wgrp * 4);
+                s_w_qs[wr][bk * 8 + wgrp] = packed;
+                if (wgrp == 0) {
+                    s_w_d[wr][bk] = __half2float(__ushort_as_half(blk->d_fp16));
+                }
+            } else {
+                s_w_qs[wr][bk * 8 + wgrp] = 0x88888888u;
+                if (wgrp == 0) s_w_d[wr][bk] = 0.0f;
+            }
+        }
+
+        // Загрузка X_q8: каждый поток грузит 8 слов (по 2 на каждый bk)
+        #pragma unroll
+        for (int bk = 0; bk < 4; ++bk) {
+            int xm = tid >> 3;        // 0..31 — токен X
+            int xg = tid & 7;         // 0..7 — группа слов внутри блока
+            int global_token = m_base + xm;
+            int global_blk = bb + bk;
+
+            if (global_token < batch_size && global_blk < num_blocks) {
+                const BlockQ8W64* xblk = X + static_cast<size_t>(global_token) * num_blocks + global_blk;
+                // v3.3.0: 64-bit uint2 global_load_dwordx2 (qs[2*xg], qs[2*xg+1] смежны)
+                uint2 xpair = *reinterpret_cast<const uint2*>(&xblk->qs[xg * 2]);
+                s_x_qs[xm][bk * 16 + xg] = static_cast<int32_t>(xpair.x);
+                s_x_qs[xm][bk * 16 + xg + 8] = static_cast<int32_t>(xpair.y);
+                if (xg == 0) {
+                    s_x_d[xm][bk] = __half2float(__ushort_as_half(xblk->d_fp16));
+                }
+            } else {
+                s_x_qs[xm][bk * 16 + xg] = 0;
+                s_x_qs[xm][bk * 16 + xg + 8] = 0;
+                if (xg == 0) s_x_d[xm][bk] = 0.0f;
+            }
+        }
+
+        __syncthreads();
+
+        // Вычислительный микротайл 2×2 (идентичен gemm_q4_q8_mmq_32x32_kernel)
+        int wr0 = (tid >> 4) * 2;  // 0, 2, 4, ..., 30
+        int wr1 = wr0 + 1;
+        int xm0 = (tid & 15) * 2;  // 0, 2, 4, ..., 30
+        int xm1 = xm0 + 1;
+
+        float acc[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+
+        // Цикл по K-tile (НЕ ставь #pragma unroll на внешний цикл bk,
+        // чтобы компилятор не раздул VGPR выше 64!)
+        for (int bk = 0; bk < 4; ++bk) {
+            int32_t isum00 = 0, isum01 = 0, isum10 = 0, isum11 = 0;
+
+            // Внутренний цикл по 8 словам (unroll 1 — при unroll 2 компилятор
+            // держит 2 итерации загрузок одновременно и spill-ит VGPR)
+            #pragma unroll 1
+            for (int k = 0; k < 8; ++k) {
+                uint32_t w_pk0 = s_w_qs[wr0][bk * 8 + k];
+                uint32_t w_pk1 = s_w_qs[wr1][bk * 8 + k];
+                int32_t w_lo0 = static_cast<int32_t>(((w_pk0 & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                int32_t w_hi0 = static_cast<int32_t>((((w_pk0 >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                int32_t w_lo1 = static_cast<int32_t>(((w_pk1 & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                int32_t w_hi1 = static_cast<int32_t>((((w_pk1 >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+
+                int32_t x_lo0 = s_x_qs[xm0][bk * 16 + k];
+                int32_t x_hi0 = s_x_qs[xm0][bk * 16 + k + 8];
+                int32_t x_lo1 = s_x_qs[xm1][bk * 16 + k];
+                int32_t x_hi1 = s_x_qs[xm1][bk * 16 + k + 8];
+
+                isum00 = __builtin_amdgcn_sdot4(w_lo0, x_lo0, isum00, false);
+                isum00 = __builtin_amdgcn_sdot4(w_hi0, x_hi0, isum00, false);
+                isum01 = __builtin_amdgcn_sdot4(w_lo0, x_lo1, isum01, false);
+                isum01 = __builtin_amdgcn_sdot4(w_hi0, x_hi1, isum01, false);
+                isum10 = __builtin_amdgcn_sdot4(w_lo1, x_lo0, isum10, false);
+                isum10 = __builtin_amdgcn_sdot4(w_hi1, x_hi0, isum10, false);
+                isum11 = __builtin_amdgcn_sdot4(w_lo1, x_lo1, isum11, false);
+                isum11 = __builtin_amdgcn_sdot4(w_hi1, x_hi1, isum11, false);
+            }
+
+            float dw0 = s_w_d[wr0][bk], dx0 = s_x_d[xm0][bk];
+            float dw1 = s_w_d[wr1][bk], dx1 = s_x_d[xm1][bk];
+            acc[0][0] += (dw0 * dx0) * static_cast<float>(isum00);
+            acc[0][1] += (dw0 * dx1) * static_cast<float>(isum01);
+            acc[1][0] += (dw1 * dx0) * static_cast<float>(isum10);
+            acc[1][1] += (dw1 * dx1) * static_cast<float>(isum11);
+        }
+
+        __syncthreads();
+
+        // Эпилог: запись 4 элементов FP16 в Y[(m_base + xm) * rows_mat + local_row_base + wr]
+        int glwr0 = local_row_base + wr0, glwr1 = local_row_base + wr1;
+        int gxm0 = m_base + xm0, gxm1 = m_base + xm1;
+
+        if (glwr0 < rows_mat && gxm0 < batch_size) {
+            Y[static_cast<size_t>(gxm0) * rows_mat + glwr0] = __float2half(acc[0][0]);
+        }
+        if (glwr0 < rows_mat && gxm1 < batch_size) {
+            Y[static_cast<size_t>(gxm1) * rows_mat + glwr0] = __float2half(acc[0][1]);
+        }
+        if (glwr1 < rows_mat && gxm0 < batch_size) {
+            Y[static_cast<size_t>(gxm0) * rows_mat + glwr1] = __float2half(acc[1][0]);
+        }
+        if (glwr1 < rows_mat && gxm1 < batch_size) {
+            Y[static_cast<size_t>(gxm1) * rows_mat + glwr1] = __float2half(acc[1][1]);
         }
     }
 }
