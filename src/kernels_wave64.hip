@@ -2650,6 +2650,212 @@ __global__ void fused_qkvg_mmq_32x32_kernel(
     }
 }
 
+// v3.4.0: Специализированный LDS-тайловый MMQ 32x8 для спекулятивного окна batch = 5..8
+// (--max-draft 4..6). Сетка: dim3((rows+31)/32, (batch_size+7)/8), блок dim3(256) — 4 волны.
+// Каждый поток считает ОДИН выходной элемент Y[token][row] (acc = 1 VGPR -> <= 42 VGPR,
+// 0 spill), в отличие от 32x32 (2x2 микротайл, 4 acc). LDS с padding +1 против bank
+// conflicts (~7 КБ на блок). K-tile = 4 блока по 64 элемента (256 K за итерацию), то же
+// Q4/Q8-распаковка и sdot4, что и в gemm_q4_q8_mmq_32x32_kernel.
+__global__ void gemm_q4_q8_mmq_32x8_kernel(
+    const BlockQ4W64* __restrict__ W,
+    const BlockQ8W64* __restrict__ X,
+    __half* __restrict__ Y,
+    int rows, int cols, int batch_size
+) {
+    const int tid = threadIdx.x;                 // 0..255
+    const int row_base = blockIdx.x * 32;        // 32 строки W на блок
+    const int m_base = blockIdx.y * 8;           // 8 токенов X на блок
+    if (row_base >= rows || m_base >= batch_size) return;
+
+    const int num_blocks = cols >> 6;
+
+    // LDS с padding +1 против bank conflicts
+    __shared__ uint32_t s_w_qs[32][33];
+    __shared__ float    s_w_d[32][4];
+    __shared__ int32_t  s_x_qs[8][65];
+    __shared__ float    s_x_d[8][4];
+
+    for (int bb = 0; bb < num_blocks; bb += 4) {
+        // Кооперативная загрузка W: 32 строки x 4 блока, 4 слова uint32_t на поток
+        {
+            int wr = tid >> 3;        // 0..31 — строка W
+            int wgrp = tid & 7;       // 0..7 — группа слов внутри блока
+            #pragma unroll
+            for (int bk = 0; bk < 4; ++bk) {
+                int local_row = row_base + wr;
+                int global_blk = bb + bk;
+                if (local_row < rows && global_blk < num_blocks) {
+                    const BlockQ4W64* blk = W + static_cast<size_t>(local_row) * num_blocks + global_blk;
+                    uint32_t packed = *reinterpret_cast<const uint32_t*>(blk->qs + wgrp * 4);
+                    s_w_qs[wr][bk * 8 + wgrp] = packed;
+                    if (wgrp == 0) s_w_d[wr][bk] = __half2float(__ushort_as_half(blk->d_fp16));
+                } else {
+                    s_w_qs[wr][bk * 8 + wgrp] = 0x88888888u;
+                    if (wgrp == 0) s_w_d[wr][bk] = 0.0f;
+                }
+            }
+        }
+        // Кооперативная загрузка X: 8 токенов x 4 блока = 32 пары uint2, 1 uint2 на поток
+        {
+            int xm = tid >> 5;        // 0..7 — токен X
+            int xg = tid & 7;         // 0..7 — группа uint2 внутри блока
+            int bk = (tid >> 3) & 3;  // 0..3 — блок внутри K-tile
+            int global_token = m_base + xm;
+            int global_blk = bb + bk;
+            if (global_token < batch_size && global_blk < num_blocks) {
+                const BlockQ8W64* xblk = X + static_cast<size_t>(global_token) * num_blocks + global_blk;
+                // 64-bit uint2 global_load_dwordx2 (qs[2*xg], qs[2*xg+1] смежны)
+                uint2 xpair = *reinterpret_cast<const uint2*>(&xblk->qs[xg * 2]);
+                s_x_qs[xm][bk * 16 + xg] = static_cast<int32_t>(xpair.x);
+                s_x_qs[xm][bk * 16 + xg + 8] = static_cast<int32_t>(xpair.y);
+                if (xg == 0) s_x_d[xm][bk] = __half2float(__ushort_as_half(xblk->d_fp16));
+            } else {
+                s_x_qs[xm][bk * 16 + xg] = 0;
+                s_x_qs[xm][bk * 16 + xg + 8] = 0;
+                if (xg == 0) s_x_d[xm][bk] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        // Вычисление: каждый поток — 1 выходной элемент (wr = строка W, xm = токен X)
+        int wr = tid >> 3;   // 0..31
+        int xm = tid & 7;    // 0..7
+        float acc = 0.0f;
+        // Внешний цикл bk БЕЗ #pragma unroll ( VGPR-бюджет ), внутренний k — unroll 1
+        for (int bk = 0; bk < 4; ++bk) {
+            int32_t isum = 0;
+            #pragma unroll 1
+            for (int k = 0; k < 8; ++k) {
+                uint32_t w_pk = s_w_qs[wr][bk * 8 + k];
+                int32_t w_lo = static_cast<int32_t>(((w_pk & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                int32_t w_hi = static_cast<int32_t>((((w_pk >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                int32_t x_lo = s_x_qs[xm][bk * 16 + k];
+                int32_t x_hi = s_x_qs[xm][bk * 16 + k + 8];
+                isum = __builtin_amdgcn_sdot4(w_lo, x_lo, isum, false);
+                isum = __builtin_amdgcn_sdot4(w_hi, x_hi, isum, false);
+            }
+            acc += (s_w_d[wr][bk] * s_x_d[xm][bk]) * static_cast<float>(isum);
+        }
+        __syncthreads();
+
+        int glwr = row_base + wr, gxm = m_base + xm;
+        if (glwr < rows && gxm < batch_size) {
+            Y[static_cast<size_t>(gxm) * rows + glwr] = __float2half(acc);
+        }
+    }
+}
+
+// v3.4.0: Fused QKVGate MMQ 32x8 для спекулятивного окна batch = 5..8 — та же схема,
+// что и gemm_q4_q8_mmq_32x8_kernel, но W/Y выбираются по row-блоку (Q/K/V/Gate).
+// Сетка: dim3((rq + 2*rkv + rg + 31)/32, (batch_size+7)/8), блок dim3(256) — 4 волны.
+// Границы 2048/128 кратны 32, поэтому каждый 32-строчный блок принадлежит одной проекции.
+__global__ void fused_qkvg_mmq_32x8_kernel(
+    const BlockQ4W64* __restrict__ wq,
+    const BlockQ4W64* __restrict__ wk,
+    const BlockQ4W64* __restrict__ wv,
+    const BlockQ4W64* __restrict__ wg,
+    const BlockQ8W64* __restrict__ X,
+    __half* __restrict__ yq,
+    __half* __restrict__ yk,
+    __half* __restrict__ yv,
+    __half* __restrict__ yg,
+    int rq, int rkv, int rg,
+    int cols, int batch_size
+) {
+    const int tid = threadIdx.x;
+    const int row_base = blockIdx.x * 32;
+    const int m_base = blockIdx.y * 8;
+    if (m_base >= batch_size) return;
+
+    // Селектор проекции по row-блоку (идентичен fused_qkvg_mmq_32x32_kernel)
+    const BlockQ4W64* W;
+    __half* Y;
+    int local_row_base, rows_mat;
+    if (row_base < rq) {
+        W = wq; Y = yq; local_row_base = row_base;          rows_mat = rq;
+    } else if (row_base < rq + rkv) {
+        W = wk; Y = yk; local_row_base = row_base - rq;      rows_mat = rkv;
+    } else if (row_base < rq + 2 * rkv) {
+        W = wv; Y = yv; local_row_base = row_base - rq - rkv; rows_mat = rkv;
+    } else {
+        W = wg; Y = yg; local_row_base = row_base - rq - 2 * rkv; rows_mat = rg;
+    }
+
+    int num_blocks = cols >> 6;
+
+    __shared__ uint32_t s_w_qs[32][33];
+    __shared__ float    s_w_d[32][4];
+    __shared__ int32_t  s_x_qs[8][65];
+    __shared__ float    s_x_d[8][4];
+
+    for (int bb = 0; bb < num_blocks; bb += 4) {
+        // Кооперативная загрузка W (4 слова uint32_t на поток)
+        {
+            int wr = tid >> 3;
+            int wgrp = tid & 7;
+            #pragma unroll
+            for (int bk = 0; bk < 4; ++bk) {
+                int local_row = local_row_base + wr;
+                int global_blk = bb + bk;
+                if (local_row < rows_mat && global_blk < num_blocks) {
+                    const BlockQ4W64* blk = W + static_cast<size_t>(local_row) * num_blocks + global_blk;
+                    uint32_t packed = *reinterpret_cast<const uint32_t*>(blk->qs + wgrp * 4);
+                    s_w_qs[wr][bk * 8 + wgrp] = packed;
+                    if (wgrp == 0) s_w_d[wr][bk] = __half2float(__ushort_as_half(blk->d_fp16));
+                } else {
+                    s_w_qs[wr][bk * 8 + wgrp] = 0x88888888u;
+                    if (wgrp == 0) s_w_d[wr][bk] = 0.0f;
+                }
+            }
+        }
+        // Кооперативная загрузка X (1 пара uint2 на поток)
+        {
+            int xm = tid >> 5;
+            int xg = tid & 7;
+            int bk = (tid >> 3) & 3;
+            int global_token = m_base + xm;
+            int global_blk = bb + bk;
+            if (global_token < batch_size && global_blk < num_blocks) {
+                const BlockQ8W64* xblk = X + static_cast<size_t>(global_token) * num_blocks + global_blk;
+                uint2 xpair = *reinterpret_cast<const uint2*>(&xblk->qs[xg * 2]);
+                s_x_qs[xm][bk * 16 + xg] = static_cast<int32_t>(xpair.x);
+                s_x_qs[xm][bk * 16 + xg + 8] = static_cast<int32_t>(xpair.y);
+                if (xg == 0) s_x_d[xm][bk] = __half2float(__ushort_as_half(xblk->d_fp16));
+            } else {
+                s_x_qs[xm][bk * 16 + xg] = 0;
+                s_x_qs[xm][bk * 16 + xg + 8] = 0;
+                if (xg == 0) s_x_d[xm][bk] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        // Вычисление: 1 выходной элемент на поток
+        int wr = tid >> 3;
+        int xm = tid & 7;
+        float acc = 0.0f;
+        for (int bk = 0; bk < 4; ++bk) {
+            int32_t isum = 0;
+            #pragma unroll 1
+            for (int k = 0; k < 8; ++k) {
+                uint32_t w_pk = s_w_qs[wr][bk * 8 + k];
+                int32_t w_lo = static_cast<int32_t>(((w_pk & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                int32_t w_hi = static_cast<int32_t>((((w_pk >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                int32_t x_lo = s_x_qs[xm][bk * 16 + k];
+                int32_t x_hi = s_x_qs[xm][bk * 16 + k + 8];
+                isum = __builtin_amdgcn_sdot4(w_lo, x_lo, isum, false);
+                isum = __builtin_amdgcn_sdot4(w_hi, x_hi, isum, false);
+            }
+            acc += (s_w_d[wr][bk] * s_x_d[xm][bk]) * static_cast<float>(isum);
+        }
+        __syncthreads();
+
+        int glwr = local_row_base + wr, gxm = m_base + xm;
+        if (glwr < rows_mat && gxm < batch_size) {
+            Y[static_cast<size_t>(gxm) * rows_mat + glwr] = __float2half(acc);
+        }
+    }
+}
+
 // v1.9.0: 16-строчное Prefill GEMM (1row_pf16) — удвоение скорости Prefill.
 // Каждая волна wave64 обрабатывает 1 строку W и 16 токенов X (M=16), переиспользуя
 // каждую строку весов на 16 токенов. Читает Q4-веса напрямую (без декванта в FP16,

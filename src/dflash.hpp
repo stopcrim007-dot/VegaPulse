@@ -864,7 +864,7 @@ public:
         }
 
         // 6. GPU Top-16 по первым 8 позициям (1 проход 8-way GEMM при полном окне 16 в драфтере)
-        int eval_block = std::min(active_block, 6);
+        int eval_block = std::min(active_block, 8);  // v3.4.0: --max-draft 5..6 (batch 6..7) оценивает все кандидаты
         constexpr int TOP_K = DFLASH_SELECTOR_TOP_K; // 16
         std::vector<std::vector<int>> cand_ids(active_block, std::vector<int>(TOP_K, 0));
         std::vector<std::vector<float>> cand_unary(active_block, std::vector<float>(TOP_K, -1e30f));
@@ -901,22 +901,20 @@ public:
                 }
             }
 
-            // v3.3.0 (Этап 3): Zero-copy DFlash-2.
-            // Если Coherent Host-Mapped указатели заданы, device-Top-16 движка
-            // (compute_batch_topk16_from_hidden, вызывается через topk_fn/topk_dev_fn)
-            // УЖЕ записал слитый top-16 прямо в эти буферы (engine.hpp:
-            // h_topk_ids[0]/h_topk_vals[0] == cand_ids_hostmap/cand_unary_hostmap,
-            // идентичный layout [b*16+j] и диапазон 0..active_block-2). Избыточный
-            // std::memcpy из cand_ids/cand_unary удалён — он также устранял гонку
-            // CPU/GPU-записи в один и тот же Coherent буфер.
-            // NOTE: условие ТЗ включало `topk_dev_fn != nullptr`, но этот член нигде
-            // не присваивается (всегда nullptr) — буквальный триплет был бы мёртвым
-            // кодом. Реальная гарантия — сам hostmap-указатель (задан ⟺ device-Top-16
-            // движка является источником и уже заполнил буфер).
+            // v3.4.0 BUGFIX: восстановлена безусловная синхронизация кандидатов в Coherent
+            // Host-Mapped буферы. В v3.3.0 std::memcpy здесь был удалён под предлогом, что
+            // device-Top-16 движка всегда пишет слитый top-16 прямо в эти буферы, — но в живом
+            // прогоне это не выполнялось для части topk_fn-путей, и dflash_lattice_walk_kernel
+            // читал УСТАРЕВШИЕ кандидаты из h_topk_ids[0] (падение tok/step на 4K/64K).
+            // Копия всего 4*16*4 = 256 байт (~0.1 мкс) и гарантирует 100% актуальность
+            // кандидатов при любом topk_fn.
             const int* k_cand_ids = d_cand_ids;
             const float* k_cand_unary = d_cand_unary;
             if (cand_ids_hostmap != nullptr && cand_unary_hostmap != nullptr) {
-                // Device-Top-16 уже записал hostmap — решётка читает напрямую, без memcpy.
+                // Безусловная запись свежих кандидатов в Coherent Host-Mapped буферы
+                std::memcpy(const_cast<int*>(cand_ids_hostmap), h_cand_flat.data(), h_cand_flat.size() * sizeof(int));
+                std::memcpy(const_cast<float*>(cand_unary_hostmap), h_unary_flat.data(), h_unary_flat.size() * sizeof(float));
+                // Zero-copy: решётка читает кандидатов напрямую из host-mapped памяти
                 k_cand_ids = cand_ids_hostmap;
                 k_cand_unary = cand_unary_hostmap;
             } else {
