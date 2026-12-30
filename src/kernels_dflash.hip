@@ -295,7 +295,9 @@ __global__ void dflash_rope_ptr_kernel(__half* __restrict__ vec, const int* __re
     float v0 = __half2float(vec[off + i0]);
     float v1 = __half2float(vec[off + i1]);
 
-    // v3.3.0: Hybrid float/double RoPE (см. dflash_rope_kernel).
+    // v3.3.0: Hybrid float/double RoPE — быстрый float-путь для pos < 32768
+    // (сохраняет скорость драфтера), точный double+remainder для pos >= 32768
+    // (устраняет потерю точности фазы в FP32 на 64K-128K).
     int rope_pos = pos + b;
     float angle;
     if (rope_pos < 32768) {
