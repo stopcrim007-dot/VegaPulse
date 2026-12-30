@@ -2307,12 +2307,14 @@ __global__ void gemm_q4_q8_mmq_32x32_kernel(
 
             if (global_token < batch_size && global_blk < num_blocks) {
                 const BlockQ8W64* xblk = X + static_cast<size_t>(global_token) * num_blocks + global_blk;
-                // v3.3.0: 64-bit uint2 global_load_dwordx2 — qs[2*xg] и qs[2*xg+1] смежны
-                // (qs[2j]=эл.0..31, qs[2j+1]=эл.32..63). Даёт корректную пару (x_lo, x_hi)
-                // для weight-слова xg и вдвое fewer global transactions.
-                uint2 xpair = *reinterpret_cast<const uint2*>(&xblk->qs[xg * 2]);
-                s_x_qs[xm][bk * 16 + xg] = static_cast<int32_t>(xpair.x);
-                s_x_qs[xm][bk * 16 + xg + 8] = static_cast<int32_t>(xpair.y);
+                // v3.4.5: восстановлено чтение X из эталона v3.2.0 (b50a229) — скалярные
+                // qs[xg] и qs[xg+8] (identity-разкладка в LDS, сочетющаяся с W-загрузкой
+                // и вычислительным микротайлом). v3.3.0 uint2-пары qs[2*xg]/qs[2*xg+1]
+                // (interleaved) рассогласовывали слова X с W → численное расхождение.
+                int32_t xlo = xblk->qs[xg];
+                int32_t xhi = xblk->qs[xg + 8];
+                s_x_qs[xm][bk * 16 + xg] = xlo;
+                s_x_qs[xm][bk * 16 + xg + 8] = xhi;
                 if (xg == 0) {
                     s_x_d[xm][bk] = __half2float(__ushort_as_half(xblk->d_fp16));
                 }
