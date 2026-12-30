@@ -864,7 +864,7 @@ public:
         }
 
         // 6. GPU Top-16 по первым 8 позициям (1 проход 8-way GEMM при полном окне 16 в драфтере)
-        int eval_block = std::min(active_block, 8);  // v3.4.0: --max-draft 5..6 (batch 6..7) оценивает все кандидаты
+        int eval_block = std::min(active_block, 6);  // v3.4.2: Инвариант №3 — обученное окно DFlash-2 (max 5 draft tokens при --max-draft 5)
         constexpr int TOP_K = DFLASH_SELECTOR_TOP_K; // 16
         std::vector<std::vector<int>> cand_ids(active_block, std::vector<int>(TOP_K, 0));
         std::vector<std::vector<float>> cand_unary(active_block, std::vector<float>(TOP_K, -1e30f));
