@@ -684,9 +684,6 @@ int main(int argc, char** argv) {
                 // при низкой предсказуемости не тратим вычисления на 3-й черновой
                 // токен, но сохраняем возможность принять 2 токена за шаг.
                 float acc_ema = 2.5f;
-                // v3.3.0 (Этап 3.1b): скользящий указатель на последний снапшот —
-                // драфтер читает его напрямую, без D2D hipMemcpy в слот 0 на принятом шаге.
-                const __half* cur_snap_ptr = engine.d_hidden_snap[0];
 
                 while (gen < max_toks) {
                     if (static_cast<uint32_t>(cur_tok) == vocab.eos_id || cur_tok == 200008) break;
@@ -705,7 +702,9 @@ int main(int argc, char** argv) {
                     int inject_pos = engine.kv[0].cur_seq_len;
                     const __half* anchor_dev = engine.get_raw_token_embd_dev0_ptr(cur_tok);
                     // v2.0.0: фиксированный p_min = 0.05f для полной глубины спекуляции на длинном контексте
-                    auto draft = srv_drafter.draft_block(cur_snap_ptr, anchor_dev,
+                    // v3.4.6: эталон b50a229 — драфтер читает слот 0 (не скользящий указатель,
+                    // который мог пересекаться со стримом drafter.stream).
+                    auto draft = srv_drafter.draft_block(engine.d_hidden_snap[0], anchor_dev,
                                                          srv_mask_embd.data(), inject_pos, cur_tok, lm_cb,
                                                          0.05f, cur_max_draft);
                     int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
@@ -718,12 +717,9 @@ int main(int argc, char** argv) {
                         srv_drafter.encode_inject_batch_dev(engine.d_hidden_snap[0] + 5 * glimmer::HIDDEN_SIZE, inject_pos + 1, n_acc - 1);
                     }
                     if (n_acc > 1) {
-                        // v3.3.0 (Этап 3.1b): скользящий указатель — драфтер читает последний
-                        // снапшот напрямую (без синхронного D2D hipMemcpy 66 КБ в слот 0).
-                        cur_snap_ptr = engine.d_hidden_snap[0] + static_cast<size_t>(n_acc - 1) * 5 * glimmer::HIDDEN_SIZE;
-                    } else {
-                        // n_acc == 1: forward_speculative записал свежий снапшот в слот 0.
-                        cur_snap_ptr = engine.d_hidden_snap[0];
+                        // v3.4.6: восстановлен эталон b50a229 — D2D-копия последнего снапшота
+                        // в слот 0 (драфтер читает слот 0 на следующем шаге).
+                        GLIM_HIP_CHECK(hipMemcpy(engine.d_hidden_snap[0], engine.d_hidden_snap[0] + (n_acc - 1) * 5 * glimmer::HIDDEN_SIZE, 5 * glimmer::HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice));
                     }
 
                     for (int a = 0; a < n_acc - 1 && gen < max_toks; ++a) {
@@ -919,9 +915,6 @@ int main(int argc, char** argv) {
         // при низкой предсказуемости не тратим вычисления на 3-й черновой
         // токен, но сохраняем возможность принять 2 токена за шаг.
         float acc_ema = 2.5f;
-        // v3.3.0 (Этап 3.1b): скользящий указатель на последний снапшот — драфтер
-        // читает его напрямую, без D2D hipMemcpy в слот 0 на принятом шаге.
-        const __half* cur_snap_ptr = engine.d_hidden_snap[0];
 
         while (generated < gen_tokens) {
             printf("%s", vocab.decode_token(cur_tok).c_str());
@@ -937,7 +930,9 @@ int main(int argc, char** argv) {
             const __half* anchor_dev = engine.get_raw_token_embd_dev0_ptr(cur_tok);
 
             // v2.0.0: фиксированный p_min = 0.05f для полной глубины спекуляции на длинном контексте
-            auto draft = drafter.draft_block(cur_snap_ptr, anchor_dev,
+            // v3.4.6: эталон b50a229 — драфтер читает слот 0 (не скользящий указатель,
+            // который мог пересекаться со стримом drafter.stream).
+            auto draft = drafter.draft_block(engine.d_hidden_snap[0], anchor_dev,
                                              mask_embd.data(), inject_pos, cur_tok, lm_cb,
                                              0.05f, cur_max_draft);
             int n_acc = engine.forward_speculative(cur_tok, draft, accepted);
@@ -950,12 +945,9 @@ int main(int argc, char** argv) {
                 drafter.encode_inject_batch_dev(engine.d_hidden_snap[0] + 5 * glimmer::HIDDEN_SIZE, inject_pos + 1, n_acc - 1);
             }
             if (n_acc > 1) {
-                // v3.3.0 (Этап 3.1b): скользящий указатель — драфтер читает последний
-                // снапшот напрямую (без синхронного D2D hipMemcpy 66 КБ в слот 0).
-                cur_snap_ptr = engine.d_hidden_snap[0] + static_cast<size_t>(n_acc - 1) * 5 * glimmer::HIDDEN_SIZE;
-            } else {
-                // n_acc == 1: forward_speculative записал свежий снапшот в слот 0.
-                cur_snap_ptr = engine.d_hidden_snap[0];
+                // v3.4.6: восстановлен эталон b50a229 — D2D-копия последнего снапшота
+                // в слот 0 (драфтер читает слот 0 на следующем шаге).
+                GLIM_HIP_CHECK(hipMemcpy(engine.d_hidden_snap[0], engine.d_hidden_snap[0] + (n_acc - 1) * 5 * glimmer::HIDDEN_SIZE, 5 * glimmer::HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice));
             }
             auto t1 = std::chrono::high_resolution_clock::now();
 
