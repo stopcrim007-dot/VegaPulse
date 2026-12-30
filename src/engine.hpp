@@ -644,7 +644,7 @@ public:
         {
             chunk_hashes.reserve(count / 16 + 1);
             uint64_t h = 0xcbf29ce484222325ULL;
-            for (int p = 0; p < count; p += 16) {
+            for (int p = 0; p * 16 < count; p += 16) {
                 int page_buf[16] = {};
                 for (int j = 0; j < 16 && p + j < count; ++j) page_buf[j] = toks[p + j];
                 h = PagedKVCache::hash_kv_page(h, page_buf);
