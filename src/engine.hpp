@@ -647,7 +647,10 @@ public:
         {
             chunk_hashes.reserve(count / 16 + 1);
             uint64_t h = 0xcbf29ce484222325ULL;
-            for (int p = 0; p * 16 < count; p += 16) {
+            // v3.4.4 (audit fix): условие `p * 16 < count` хешировало только ПЕРВУЮ страницу
+            // чанка (p=16 → 256 < count уже ложь) — страницы 1..15 получали sentinel-хеш
+            // и никогда не переиспользовались prefix-кэшем. Теперь хешируются все count/16 страниц.
+            for (int p = 0; p < count; p += 16) {
                 int page_buf[16] = {};
                 for (int j = 0; j < 16 && p + j < count; ++j) page_buf[j] = toks[p + j];
                 h = PagedKVCache::hash_kv_page(h, page_buf);
@@ -850,8 +853,14 @@ public:
                     // v3.1.1: PagedKV — ring-safe block_table + page_mask
                     const int* bt = kv[d].layers[i].d_block_table;
                     int pm = kv[d].layers[i].page_mask;
-                    // Патч 1.4.2a: rmsnorm + quantize только при i == 0 (для i > 0 d_x_q8_tp заполнен в конце слоя i-1)
-                    if (i == 0) {
+                    // v3.4.4 (audit fix): для batch 5..8 fused_post_res_pre_norm_f16_kernel(..., nullptr, nullptr)
+                    // в конце слоя i-1 НЕ обновляет d_h_batch/d_x_q8_tp — attn RMSNorm+quantize
+                    // должны выполняться на КАЖДОМ слое i = 0..num_layers-1, иначе
+                    // quantize_f16_to_q8_w64_kernel квантует устаревший d_h_batch предыдущего
+                    // слоя (мусор на слоях i = 1..51 при --max-draft 5).
+                    // Для batch 2..4 d_x_q8_tp при i > 0 заполнен fused_post_res_pre_norm_q8_kernel
+                    // в конце слоя i-1 (Патч 1.4.2a) — rmsnorm+quantize только при i == 0.
+                    if (i == 0 || (batch_size >= 5 && batch_size <= 8)) {
                         hipLaunchKernelGGL(rmsnorm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d], d_x_batch[d], L.attn_norm, d_h_batch[d], HIDDEN_SIZE, RMS_EPS);
                         if (batch_size >= 2 && batch_size <= 4) {
                             hipLaunchKernelGGL(quantize_f16_to_q8_w64_kernel, dim3((HIDDEN_SIZE / 64 + 3) / 4, batch_size), dim3(256), 0, streams[d], d_h_batch[d], d_x_q8_tp[d], HIDDEN_SIZE);
