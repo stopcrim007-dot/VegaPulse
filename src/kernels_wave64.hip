@@ -1801,7 +1801,11 @@ __global__ void fused_post_res_pre_norm_q8_kernel(
 
     // Проход 3: квантование residual * inv_rms2 * next_pre_weight в BlockQ8W64
     // 4 волны по 64 потока: wave_id = tid >> 6, lane = tid & 63, blk = wave_id; blk += 4
+    // v3.5.0 (перенос из 923a493): nullptr-guard — межслоевой вызов (между слоями i и i+1) передаёт
+    // (nullptr, nullptr) для чистого residual-add; норм+квант следующего слоя
+    // выполняет fused_rmsnorm_quantize_q8_kernel в начале итерации.
     int num_blocks = hidden_size >> 6;
+    if (next_pre_weight != nullptr && out_q8 != nullptr)
     for (int blk = wave_id; blk < num_blocks; blk += 4) {
         int c = blk * 64 + lane_id;
         float r_val = __half2float(residual[c]);
@@ -2391,6 +2395,167 @@ __global__ void gemm_q4_q8_mmq_32x32_kernel(
         if (global_wr1 < rows && global_xm1 < batch_size) {
             Y[static_cast<size_t>(global_xm1) * rows + global_wr1] = __float2half(acc[1][1]);
         }
+    }
+}
+
+// ============================================================================
+// v3.5.0: Fused QKVGate 32x32 MMQ — перенос Prefill-ускорения из 923a493
+// (фикс acc[2][2] ДО цикла bb + запись Y ПОСЛЕ, как в 09fc607; эталонное
+// identity-чтение X qs[xg]/qs[xg+8], как в gemm_q4_q8_mmq_32x32_kernel 17f133a).
+// Четыре проекции Q/K/V/G одним запуском; сетка dim3((rq+2*rkv+rg+31)/32,
+// (batch+31)/32), блок 256. ScratchSize = 0 (acc[2][2] + #pragma unroll 1).
+// ============================================================================
+__global__ void fused_qkvg_mmq_32x32_kernel(
+    const BlockQ4W64* __restrict__ wq, const BlockQ4W64* __restrict__ wk,
+    const BlockQ4W64* __restrict__ wv, const BlockQ4W64* __restrict__ wg,
+    const BlockQ8W64* __restrict__ X,
+    __half* __restrict__ yq, __half* __restrict__ yk, __half* __restrict__ yv, __half* __restrict__ yg,
+    int rq, int rkv, int rg, int cols, int batch_size
+) {
+    int tid = threadIdx.x;  // 0..255
+
+    int row_base = blockIdx.x * 32;   // базовая глобальная строка (0..4351)
+    int m_base = blockIdx.y * 32;     // базовый токен X
+
+    // Селектор проекции по global row — ОДИН раз до цикла bb (границы кратны 32).
+    const BlockQ4W64* W;
+    __half* Y;
+    int local_row_base, rows_mat;
+    if (row_base < rq) {
+        W = wq; Y = yq; local_row_base = row_base;           rows_mat = rq;
+    } else if (row_base < rq + rkv) {
+        W = wk; Y = yk; local_row_base = row_base - rq;      rows_mat = rkv;
+    } else if (row_base < rq + 2 * rkv) {
+        W = wv; Y = yv; local_row_base = row_base - rq - rkv; rows_mat = rkv;
+    } else {
+        W = wg; Y = yg; local_row_base = row_base - rq - 2 * rkv; rows_mat = rg;
+    }
+
+    int num_blocks = cols >> 6;       // количество 64-элементных блоков по K
+
+    // LDS с padding от bank conflicts (~14 КБ на блок -> 4 блока на 64 КБ CU)
+    __shared__ uint32_t s_w_qs[32][33]; // +1 padding против bank conflicts
+    __shared__ float    s_w_d[32][4];
+    __shared__ int32_t  s_x_qs[32][65]; // +1 padding против bank conflicts
+    __shared__ float    s_x_d[32][4];
+
+    // Кооперативная загрузка в LDS (256 потоков)
+    // v3.4.3: acc[2][2] вынесен ДО цикла bb — в v3.3.0 он обнулялся и Y записывалась
+    // каждый K-tile, поэтому в результате оставался только последний тайл (cols > 256).
+    float acc[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+    for (int bb = 0; bb < num_blocks; bb += 4) {
+        // Загрузка W: каждый поток грузит 4 слова (по одному на каждый bk)
+        #pragma unroll
+        for (int bk = 0; bk < 4; ++bk) {
+            int wr = tid >> 3;        // 0..31 — строка W
+            int wgrp = tid & 7;       // 0..7 — группа слов внутри блока
+            int local_row = local_row_base + wr;
+            int global_blk = bb + bk;
+
+            if (local_row < rows_mat && global_blk < num_blocks) {
+                const BlockQ4W64* blk = W + static_cast<size_t>(local_row) * num_blocks + global_blk;
+                uint32_t packed = *reinterpret_cast<const uint32_t*>(blk->qs + wgrp * 4);
+                s_w_qs[wr][bk * 8 + wgrp] = packed;
+                if (wgrp == 0) {
+                    s_w_d[wr][bk] = __half2float(__ushort_as_half(blk->d_fp16));
+                }
+            } else {
+                s_w_qs[wr][bk * 8 + wgrp] = 0x88888888u;
+                if (wgrp == 0) s_w_d[wr][bk] = 0.0f;
+            }
+        }
+
+        // Загрузка X_q8: каждый поток грузит 8 слов (по 2 на каждый bk)
+        #pragma unroll
+        for (int bk = 0; bk < 4; ++bk) {
+            int xm = tid >> 3;        // 0..31 — токен X
+            int xg = tid & 7;         // 0..7 — группа слов внутри блока
+            int global_token = m_base + xm;
+            int global_blk = bb + bk;
+
+            if (global_token < batch_size && global_blk < num_blocks) {
+                const BlockQ8W64* xblk = X + static_cast<size_t>(global_token) * num_blocks + global_blk;
+                // v3.5.0: эталонное identity-чтение X (как в gemm_q4_q8_mmq_32x32_kernel, 17f133a);
+                // uint2-пары qs[2*xg]/qs[2*xg+1] из v3.3.0 рассинхронизировали слова X со словами W.
+                s_x_qs[xm][bk * 16 + xg] = xblk->qs[xg];
+                s_x_qs[xm][bk * 16 + xg + 8] = xblk->qs[xg + 8];
+                if (xg == 0) {
+                    s_x_d[xm][bk] = __half2float(__ushort_as_half(xblk->d_fp16));
+                }
+            } else {
+                s_x_qs[xm][bk * 16 + xg] = 0;
+                s_x_qs[xm][bk * 16 + xg + 8] = 0;
+                if (xg == 0) s_x_d[xm][bk] = 0.0f;
+            }
+        }
+
+        __syncthreads();
+
+        // Вычислительный микротайл 2×2 (идентичен gemm_q4_q8_mmq_32x32_kernel;
+        // acc[2][2] вынесен ДО цикла bb — v3.4.3)
+        int wr0 = (tid >> 4) * 2;  // 0, 2, 4, ..., 30
+        int wr1 = wr0 + 1;
+        int xm0 = (tid & 15) * 2;  // 0, 2, 4, ..., 30
+        int xm1 = xm0 + 1;
+
+        // Цикл по K-tile (НЕ ставь #pragma unroll на внешний цикл bk,
+        // чтобы компилятор не раздул VGPR выше 64!)
+        for (int bk = 0; bk < 4; ++bk) {
+            int32_t isum00 = 0, isum01 = 0, isum10 = 0, isum11 = 0;
+
+            // Внутренний цикл по 8 словам (unroll 1 — при unroll 2 компилятор
+            // держит 2 итерации загрузок одновременно и spill-ит VGPR)
+            #pragma unroll 1
+            for (int k = 0; k < 8; ++k) {
+                uint32_t w_pk0 = s_w_qs[wr0][bk * 8 + k];
+                uint32_t w_pk1 = s_w_qs[wr1][bk * 8 + k];
+                int32_t w_lo0 = static_cast<int32_t>(((w_pk0 & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                int32_t w_hi0 = static_cast<int32_t>((((w_pk0 >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                int32_t w_lo1 = static_cast<int32_t>(((w_pk1 & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+                int32_t w_hi1 = static_cast<int32_t>((((w_pk1 >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+
+                int32_t x_lo0 = s_x_qs[xm0][bk * 16 + k];
+                int32_t x_hi0 = s_x_qs[xm0][bk * 16 + k + 8];
+                int32_t x_lo1 = s_x_qs[xm1][bk * 16 + k];
+                int32_t x_hi1 = s_x_qs[xm1][bk * 16 + k + 8];
+
+                isum00 = __builtin_amdgcn_sdot4(w_lo0, x_lo0, isum00, false);
+                isum00 = __builtin_amdgcn_sdot4(w_hi0, x_hi0, isum00, false);
+                isum01 = __builtin_amdgcn_sdot4(w_lo0, x_lo1, isum01, false);
+                isum01 = __builtin_amdgcn_sdot4(w_hi0, x_hi1, isum01, false);
+                isum10 = __builtin_amdgcn_sdot4(w_lo1, x_lo0, isum10, false);
+                isum10 = __builtin_amdgcn_sdot4(w_hi1, x_hi0, isum10, false);
+                isum11 = __builtin_amdgcn_sdot4(w_lo1, x_lo1, isum11, false);
+                isum11 = __builtin_amdgcn_sdot4(w_hi1, x_hi1, isum11, false);
+            }
+
+            float dw0 = s_w_d[wr0][bk], dx0 = s_x_d[xm0][bk];
+            float dw1 = s_w_d[wr1][bk], dx1 = s_x_d[xm1][bk];
+            acc[0][0] += (dw0 * dx0) * static_cast<float>(isum00);
+            acc[0][1] += (dw0 * dx1) * static_cast<float>(isum01);
+            acc[1][0] += (dw1 * dx0) * static_cast<float>(isum10);
+            acc[1][1] += (dw1 * dx1) * static_cast<float>(isum11);
+        }
+
+        __syncthreads();
+    }
+    // v3.4.3: запись Y ОДИН раз ПОСЛЕ цикла bb (acc накоплен по всем K-tile).
+    int wr0 = (tid >> 4) * 2, wr1 = wr0 + 1;
+    int xm0 = (tid & 15) * 2, xm1 = xm0 + 1;
+    int glwr0 = local_row_base + wr0, glwr1 = local_row_base + wr1;
+    int gxm0 = m_base + xm0, gxm1 = m_base + xm1;
+
+    if (glwr0 < rows_mat && gxm0 < batch_size) {
+        Y[static_cast<size_t>(gxm0) * rows_mat + glwr0] = __float2half(acc[0][0]);
+    }
+    if (glwr0 < rows_mat && gxm1 < batch_size) {
+        Y[static_cast<size_t>(gxm1) * rows_mat + glwr0] = __float2half(acc[0][1]);
+    }
+    if (glwr1 < rows_mat && gxm0 < batch_size) {
+        Y[static_cast<size_t>(gxm0) * rows_mat + glwr1] = __float2half(acc[1][0]);
+    }
+    if (glwr1 < rows_mat && gxm1 < batch_size) {
+        Y[static_cast<size_t>(gxm1) * rows_mat + glwr1] = __float2half(acc[1][1]);
     }
 }
 
