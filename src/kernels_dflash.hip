@@ -263,7 +263,11 @@ __global__ void dflash_rope_kernel(__half* __restrict__ vec, int pos, float thet
     float v0 = __half2float(vec[off + i0]);
     float v1 = __half2float(vec[off + i1]);
 
-    float angle = static_cast<float>(pos + b) / powf(theta, static_cast<float>(lane) / 64.0f);
+    // v3.2.1: double-precision RoPE phase reduction — устраняет потерю точности
+    // фазы в FP32 на позициях >= 65536 (remainder по 2π до каста в float).
+    double inv_freq = pow(static_cast<double>(theta), -static_cast<double>(lane * 2) / 128.0);
+    double ang_d = remainder(static_cast<double>(pos + b) * inv_freq, 6.283185307179586);
+    float angle = static_cast<float>(ang_d);
     float cos_a = cosf(angle), sin_a = sinf(angle);
 
     vec[off + i0] = __float2half(v0 * cos_a - v1 * sin_a);
@@ -284,7 +288,11 @@ __global__ void dflash_rope_ptr_kernel(__half* __restrict__ vec, const int* __re
     float v0 = __half2float(vec[off + i0]);
     float v1 = __half2float(vec[off + i1]);
 
-    float angle = static_cast<float>(pos + b) / powf(theta, static_cast<float>(lane) / 64.0f);
+    // v3.2.1: double-precision RoPE phase reduction — устраняет потерю точности
+    // фазы в FP32 на позициях >= 65536 (remainder по 2π до каста в float).
+    double inv_freq = pow(static_cast<double>(theta), -static_cast<double>(lane * 2) / 128.0);
+    double ang_d = remainder(static_cast<double>(pos + b) * inv_freq, 6.283185307179586);
+    float angle = static_cast<float>(ang_d);
     float cos_a = cosf(angle), sin_a = sinf(angle);
 
     vec[off + i0] = __float2half(v0 * cos_a - v1 * sin_a);
@@ -305,7 +313,11 @@ __global__ void dflash_rope_single_ptr_kernel(__half* __restrict__ vec, const in
     float v0 = __half2float(vec[off + i0]);
     float v1 = __half2float(vec[off + i1]);
 
-    float angle = static_cast<float>(pos) / powf(theta, static_cast<float>(lane) / 64.0f);
+    // v3.2.1: double-precision RoPE phase reduction — устраняет потерю точности
+    // фазы в FP32 на позициях >= 65536 (remainder по 2π до каста в float).
+    double inv_freq = pow(static_cast<double>(theta), -static_cast<double>(lane * 2) / 128.0);
+    double ang_d = remainder(static_cast<double>(pos) * inv_freq, 6.283185307179586);
+    float angle = static_cast<float>(ang_d);
     float cos_a = cosf(angle), sin_a = sinf(angle);
 
     vec[off + i0] = __float2half(v0 * cos_a - v1 * sin_a);

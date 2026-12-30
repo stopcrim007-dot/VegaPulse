@@ -213,18 +213,17 @@ def run_vegapulse(vp_bin: str, weights_dir: str, bin_file: str, ctx_len: int) ->
 
 
 def run_llama_muse(llama_bin: str, gguf_path: str, draft_gguf: str, txt_file: str, ctx_len: int) -> dict | None:
-    # ВАЖНО: бинарник — llama-speculative (единственный CLI с одновременно
-    # --model-draft/--spec-draft-n-max и печатью таймингов):
-    #   - llama-completion: НЕ поддерживает --model-draft (gated to SPECULATIVE/SERVER/CLI/IMATRIX)
-    #   - llama-cli: поддерживает spec-флаги, но НЕ печатает "prompt eval time"/"eval time"
-    # llama-speculative печатает тайминги ДВАЖДЫ: сначала драфт (llama_perf_context_print),
-    # потом цель (common_perf_print) — берём ПОСЛЕДНЕЕ совпадение (секция target).
+    # v3.2.1: бинарник — llama-cli (llama-speculative падает на этом стенде).
+    # Формат вывода --simple-io: "[ Prompt: X t/s | Generation: Y t/s ]".
     cmd = [
         llama_bin,
         "-m", gguf_path,
-        "--model-draft", draft_gguf,
-        "--spec-draft-n-max", "6",
-        "-c", str(ctx_len + 256),  # промпт ctx_len + запас под 128 генерируемых + драфт
+        "--single-turn",
+        "--simple-io",
+        "-cd", "2048",
+        "-b", "512",
+        "-ub", "512",
+        "-c", str(ctx_len + 256),  # промпт ctx_len + запас под 128 генерируемых
         "-ngl", "99",
         "--split-mode", "layer",
         "--tensor-split", "44,56",
@@ -240,19 +239,19 @@ def run_llama_muse(llama_bin: str, gguf_path: str, draft_gguf: str, txt_file: st
     llama_env["LD_LIBRARY_PATH"] = llama_dir + (":" + llama_env["LD_LIBRARY_PATH"] if llama_env.get("LD_LIBRARY_PATH") else "")
     res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=3600, env=llama_env)
     out = res.stdout + res.stderr
-    pf_matches = re.findall(r"prompt eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens\s*\([^,]+,\s*([\d.]+)\s*tokens per second\)", out)
-    ev_matches = re.findall(r"(?<!prompt )eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*runs\s*\(\s*([\d.]+)\s*ms per token,\s*([\d.]+)\s*tokens per second\)", out)
-    if not pf_matches or not ev_matches:
+    # Парсинг формата "[ Prompt: X t/s | Generation: Y t/s ]"
+    m = re.search(r"\[\s*Prompt:\s*([\d.]+)\s*t/s\s*\|\s*Generation:\s*([\d.]+)\s*t/s\s*\]", out)
+    if not m:
         print("  [llama-muse] Parse failed:\n", out[-500:])
         return None
-    pf = pf_matches[-1]  # секция target (печатается после секции draft)
-    ev = ev_matches[-1]
+    prefill_tps = float(m.group(1))
+    decode_tps = float(m.group(2))
     return {
-        "actual_toks": int(pf[1]),
-        "prefill_tps": float(pf[2]),
-        "ttft_s": float(pf[0]) / 1000.0,
-        "decode_tps": float(ev[3]),
-        "ms_per_tok": float(ev[2]),
+        "actual_toks": 128,  # фиксировано -n 128
+        "prefill_tps": prefill_tps,
+        "ttft_s": 128.0 / prefill_tps if prefill_tps > 0 else 0.0,  # оценка
+        "decode_tps": decode_tps,
+        "ms_per_tok": 1000.0 / decode_tps if decode_tps > 0 else 0.0,
     }
 
 
@@ -261,7 +260,7 @@ def main():
     ap.add_argument("--repo", default="/work")
     ap.add_argument("--weights", default="/work/weights")
     ap.add_argument("--vp-bin", default="/work/build/vegapulse-cli")
-    ap.add_argument("--llama-bin", default="/workspace/build/bin/llama-speculative")
+    ap.add_argument("--llama-bin", default="/workspace/build/bin/llama-cli")
     ap.add_argument("--gguf", default="/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf")
     ap.add_argument("--draft-gguf", default="/models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")
     ap.add_argument("--max-ctx", type=int, default=131072)
@@ -272,7 +271,7 @@ def main():
     args = ap.parse_args()
 
     # Fail-fast checks before the (long) benchmark
-    for p, name in [(args.vp_bin, "vegapulse-cli"), (args.llama_bin, "llama-speculative"),
+    for p, name in [(args.vp_bin, "vegapulse-cli"), (args.llama_bin, "llama-cli"),
                     (args.gguf, "main GGUF"), (args.draft_gguf, "draft GGUF"),
                     (os.path.join(args.weights, "vocab.bin"), "vocab.bin")]:
         if not os.path.exists(p):

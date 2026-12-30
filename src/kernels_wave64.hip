@@ -809,7 +809,11 @@ __global__ void qk_norm_rope_kv_batch_kernel(
     for (int o = 32; o > 0; o >>= 1) ss += __shfl_down(ss, o, 64);
     float rms = rsqrtf(__shfl(ss, 0, 64) / 128.0f + eps);
     v0 *= rms * nw[lane * 2]; v1 *= rms * nw[lane * 2 + 1];
-    float ang = static_cast<float>(base_pos + b) * powf(theta, -static_cast<float>(lane * 2) / 128.0f);
+    // v3.2.1: double-precision RoPE phase reduction — устраняет потерю точности
+    // фазы в FP32 на позициях >= 65536 (pos*inv_freq переполняет mantissa float).
+    double inv_freq = pow(static_cast<double>(theta), -static_cast<double>(lane * 2) / 128.0);
+    double ang_d = remainder(static_cast<double>(base_pos + b) * inv_freq, 6.283185307179586);
+    float ang = static_cast<float>(ang_d);
     float cs = cosf(ang), sn = sinf(ang);
     float r0 = v0 * cs - v1 * sn, r1 = v0 * sn + v1 * cs;
     vec[lane * 2] = __float2half(r0); vec[lane * 2 + 1] = __float2half(r1);
@@ -1503,7 +1507,10 @@ __global__ void qk_norm_rope_kv_batch_ptr_kernel(
     for (int o = 32; o > 0; o >>= 1) ss += __shfl_down(ss, o, 64);
     float rms = rsqrtf(__shfl(ss, 0, 64) / 128.0f + eps);
     v0 *= rms * nw[lane * 2]; v1 *= rms * nw[lane * 2 + 1];
-    float ang = static_cast<float>(base_pos + b) * powf(theta, -static_cast<float>(lane * 2) / 128.0f);
+    // v3.2.1: double-precision RoPE phase reduction (см. qk_norm_rope_kv_batch_kernel).
+    double inv_freq = pow(static_cast<double>(theta), -static_cast<double>(lane * 2) / 128.0);
+    double ang_d = remainder(static_cast<double>(base_pos + b) * inv_freq, 6.283185307179586);
+    float ang = static_cast<float>(ang_d);
     float cs = cosf(ang), sn = sinf(ang);
     float r0 = v0 * cs - v1 * sn, r1 = v0 * sn + v1 * cs;
     vec[lane * 2] = __float2half(r0); vec[lane * 2 + 1] = __float2half(r1);
