@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-VegaPulse v1.5.0 Benchmark Comparison Script
-Compares VegaPulse v1.5.0 with llama.cpp reference benchmarks.
+VegaPulse v0.85 Benchmark Comparison Script
+Compares VegaPulse v0.85 with llama.cpp reference benchmarks.
 """
 
 import argparse
@@ -238,11 +238,11 @@ def run_http_server_test(weights_dir: str, bin_path: str) -> dict | None:
 def generate_markdown_table(vegapulse_results: list, llama_results: dict, http_test: dict | None) -> str:
     """Generate Markdown comparison table."""
     lines = [
-        "# VegaPulse v1.5.0 vs llama.cpp Benchmark Comparison",
+        "# VegaPulse v0.85 vs llama.cpp Benchmark Comparison",
         "",
         f"**Date:** {time.strftime('%Y-%m-%d %H:%M:%S')}",
         "",
-        "## VegaPulse v1.5.0 Results",
+        "## VegaPulse v0.85 Results",
         "",
         "| Context | Prefill tok/s | TTFT (s) | Gen tokens | Decode tok/s | ms/tok | tok/step |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -284,7 +284,7 @@ def generate_markdown_table(vegapulse_results: list, llama_results: dict, http_t
 
 
 def main():
-    parser = argparse.ArgumentParser(description="VegaPulse v1.5.0 Benchmark Comparison")
+    parser = argparse.ArgumentParser(description="VegaPulse v0.85 Benchmark Comparison")
     parser.add_argument("--weights", default="/weights", help="Weights directory")
     parser.add_argument("--bin", default="/work/build/vegapulse-cli", help="vegapulse-cli binary path")
     parser.add_argument("--gguf", help="GGUF model path for llama-muse comparison")
@@ -295,7 +295,7 @@ def main():
     args = parser.parse_args()
     
     print("=" * 60)
-    print("VegaPulse v1.5.0 Benchmark Comparison")
+    print("VegaPulse v0.85 Benchmark Comparison")
     print("=" * 60)
     print(f"Weights: {args.weights}")
     print(f"Binary: {args.bin}")

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Fair 1K -> 128K Context Benchmark: VegaPulse v3.2.0 (TP=2) vs llama-muse (llama.cpp-rocm7 + DFlash-2)
+Fair 1K -> 128K Context Benchmark: VegaPulse v0.85 (TP=2) vs llama-muse (llama.cpp-rocm7 + DFlash-2)
 Uses identical source-code prompts from the VegaPulse repository for both engines.
 
 Запуск (всё внутри контейнера ruby-gfx906:2.2.2 — в нём ROCm 7.14,
@@ -213,7 +213,7 @@ def run_vegapulse(vp_bin: str, weights_dir: str, bin_file: str, ctx_len: int) ->
 
 
 def run_llama_muse(llama_bin: str, gguf_path: str, draft_gguf: str, txt_file: str, ctx_len: int) -> dict | None:
-    # v3.2.1: бинарник — llama-cli (llama-speculative падает на этом стенде).
+    # v0.25: бинарник — llama-cli (llama-speculative падает на этом стенде).
     # Формат вывода --simple-io: "[ Prompt: X t/s | Generation: Y t/s ]".
     cmd = [
         llama_bin,
@@ -292,7 +292,7 @@ def main():
         rows.append((ctx, vp, lm))
 
     lines = [
-        "# Fair Head-to-Head Benchmark: VegaPulse v3.2.0 (TP=2) vs llama-muse (1K -> 128K)",
+        "# Fair Head-to-Head Benchmark: VegaPulse v0.85 (TP=2) vs llama-muse (1K -> 128K)",
         "",
         f"**Date:** {time.strftime('%Y-%m-%d %H:%M:%S')}  ",
         "**Corpus:** Identical C++20/HIP repository source code tokenized to exact lengths (`1024` .. `131072` tokens).  ",
