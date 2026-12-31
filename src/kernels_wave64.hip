@@ -2265,6 +2265,14 @@ __global__ void gemm_q4_q8_mmq_32x32_kernel(
     // Кооперативная загрузка в LDS (256 потоков)
     // W: 32 × 32 = 1024 слова uint32_t -> по 4 слова на поток tid = 0..255
     // X_q8: 32 × 64 = 2048 слов int32_t -> по 8 слов на поток tid = 0..255
+    // v0.85-fix: acc[2][2] вынесен ДО цикла bb — в v0.85 он обнулялся и Y записывалась
+    // каждый K-tile, поэтому в результате оставался только последний тайл (cols > 256).
+    // Координаты потока (wr0/wr1/xm0/xm1) зависят только от tid — вынесены до цикла для эпилога.
+    float acc[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+    int wr0 = (tid >> 4) * 2;  // 0, 2, 4, ..., 30
+    int wr1 = wr0 + 1;
+    int xm0 = (tid & 15) * 2;  // 0, 2, 4, ..., 30
+    int xm1 = xm0 + 1;
     for (int bb = 0; bb < num_blocks; bb += 4) {
         // Загрузка W: каждый поток грузит 4 слова (по одному на каждый bk)
         #pragma unroll
@@ -2300,11 +2308,11 @@ __global__ void gemm_q4_q8_mmq_32x32_kernel(
 
             if (global_token < batch_size && global_blk < num_blocks) {
                 const BlockQ8W64* xblk = X + static_cast<size_t>(global_token) * num_blocks + global_blk;
-                // Читаем 2 слова (qs[xg] и qs[xg+8]) из 16-словего массива
-                int32_t xlo = xblk->qs[xg];
-                int32_t xhi = xblk->qs[xg + 8];
-                s_x_qs[xm][bk * 16 + xg] = xlo;
-                s_x_qs[xm][bk * 16 + xg + 8] = xhi;
+                // v0.85-fix2: чередующаяся укладка BlockQ8W64 — qs[xg*2] (чётные слова)
+                // = элементы 0..31 (пары с w_lo), qs[xg*2+1] (нечётные) = элементы 32..63
+                // (пары с w_hi). Совпадает с эталонным 2row_pf8 (qs[sub_lane*2]/[sub_lane*2+1]).
+                s_x_qs[xm][bk * 16 + xg]     = xblk->qs[xg * 2];
+                s_x_qs[xm][bk * 16 + xg + 8] = xblk->qs[xg * 2 + 1];
                 if (xg == 0) {
                     s_x_d[xm][bk] = __half2float(__ushort_as_half(xblk->d_fp16));
                 }
@@ -2321,12 +2329,7 @@ __global__ void gemm_q4_q8_mmq_32x32_kernel(
         // Вычислительный микротайл 2×2 (4 аккумулятора float acc[2][2])
         // Поток tid (0..255) вычисляет строки wr0 = (tid >> 4) * 2, wr1 = wr0 + 1
         // и токены xm0 = (tid & 15) * 2, xm1 = xm0 + 1.
-        int wr0 = (tid >> 4) * 2;  // 0, 2, 4, ..., 30
-        int wr1 = wr0 + 1;
-        int xm0 = (tid & 15) * 2;  // 0, 2, 4, ..., 30
-        int xm1 = xm0 + 1;
-
-        float acc[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+        // (wr0/wr1/xm0/xm1 объявлены перед циклом bb — зависят только от tid)
 
         // Цикл по K-tile (НЕ ставь #pragma unroll на внешний цикл bk,
         // чтобы компилятор не раздул VGPR выше 64!)
@@ -2374,30 +2377,29 @@ __global__ void gemm_q4_q8_mmq_32x32_kernel(
         }
 
         __syncthreads();
+    }
+    // v0.85-fix: запись Y ОДИН раз ПОСЛЕ цикла bb (acc накоплен по всем K-tile).
+    int global_wr0 = row_base + wr0, global_wr1 = row_base + wr1;
+    int global_xm0 = m_base + xm0, global_xm1 = m_base + xm1;
 
-        // Эпилог: запись 4 элементов FP16 в Y[(m_base + xm) * rows + row_base + wr]
-        int global_wr0 = row_base + wr0, global_wr1 = row_base + wr1;
-        int global_xm0 = m_base + xm0, global_xm1 = m_base + xm1;
-
-        if (global_wr0 < rows && global_xm0 < batch_size) {
-            Y[static_cast<size_t>(global_xm0) * rows + global_wr0] = __float2half(acc[0][0]);
-        }
-        if (global_wr0 < rows && global_xm1 < batch_size) {
-            Y[static_cast<size_t>(global_xm1) * rows + global_wr0] = __float2half(acc[0][1]);
-        }
-        if (global_wr1 < rows && global_xm0 < batch_size) {
-            Y[static_cast<size_t>(global_xm0) * rows + global_wr1] = __float2half(acc[1][0]);
-        }
-        if (global_wr1 < rows && global_xm1 < batch_size) {
-            Y[static_cast<size_t>(global_xm1) * rows + global_wr1] = __float2half(acc[1][1]);
-        }
+    if (global_wr0 < rows && global_xm0 < batch_size) {
+        Y[static_cast<size_t>(global_xm0) * rows + global_wr0] = __float2half(acc[0][0]);
+    }
+    if (global_wr0 < rows && global_xm1 < batch_size) {
+        Y[static_cast<size_t>(global_xm1) * rows + global_wr0] = __float2half(acc[0][1]);
+    }
+    if (global_wr1 < rows && global_xm0 < batch_size) {
+        Y[static_cast<size_t>(global_xm0) * rows + global_wr1] = __float2half(acc[1][0]);
+    }
+    if (global_wr1 < rows && global_xm1 < batch_size) {
+        Y[static_cast<size_t>(global_xm1) * rows + global_wr1] = __float2half(acc[1][1]);
     }
 }
 
 // ============================================================================
 // v3.5.0: Fused QKVGate 32x32 MMQ — перенос Prefill-ускорения из 923a493
-// (фикс acc[2][2] ДО цикла bb + запись Y ПОСЛЕ, как в 09fc607; эталонное
-// identity-чтение X qs[xg]/qs[xg+8], как в gemm_q4_q8_mmq_32x32_kernel 17f133a).
+// (фикс acc[2][2] ДО цикла bb + запись Y ПОСЛЕ, как в 09fc607; v0.85-fix2:
+// чередующееся чтение X qs[xg*2]/qs[xg*2+1], как в эталонном 2row_pf8).
 // Четыре проекции Q/K/V/G одним запуском; сетка dim3((rq+2*rkv+rg+31)/32,
 // (batch+31)/32), блок 256. ScratchSize = 0 (acc[2][2] + #pragma unroll 1).
 // ============================================================================
@@ -2471,10 +2473,12 @@ __global__ void fused_qkvg_mmq_32x32_kernel(
 
             if (global_token < batch_size && global_blk < num_blocks) {
                 const BlockQ8W64* xblk = X + static_cast<size_t>(global_token) * num_blocks + global_blk;
-                // v3.5.0: эталонное identity-чтение X (как в gemm_q4_q8_mmq_32x32_kernel, 17f133a);
-                // uint2-пары qs[2*xg]/qs[2*xg+1] из v3.3.0 рассинхронизировали слова X со словами W.
-                s_x_qs[xm][bk * 16 + xg] = xblk->qs[xg];
-                s_x_qs[xm][bk * 16 + xg + 8] = xblk->qs[xg + 8];
+                // v0.85-fix2: чередующаяся укладка BlockQ8W64 — qs[xg*2] (чётные слова)
+                // = элементы 0..31 (пары с w_lo), qs[xg*2+1] (нечётные) = элементы 32..63
+                // (пары с w_hi). Совпадает с эталонным 2row_pf8. uint2 qs[2*xg]/qs[2*xg+1]
+                // из v3.3.0 был индексно верен — настоящей ошибкой было обнуление acc в цикле bb.
+                s_x_qs[xm][bk * 16 + xg]     = xblk->qs[xg * 2];
+                s_x_qs[xm][bk * 16 + xg + 8] = xblk->qs[xg * 2 + 1];
                 if (xg == 0) {
                     s_x_d[xm][bk] = __half2float(__ushort_as_half(xblk->d_fp16));
                 }
