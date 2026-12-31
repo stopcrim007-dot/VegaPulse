@@ -13,6 +13,15 @@
 
 ---
 
+### 🆕 v1.00 — Универсальный `ModelConfig` (`.glim` v2): инфраструктура для Qwen 2.5/3 и Gemma 3
+
+* **Универсальный `ModelConfig`** (ровно **128 байт**, `.glim` v2, проверено `static_assert`): `ArchFlags` (8 флагов архитектуры — `ATTN_GATE` / `POST_NORM` / `QK_NORM` / `FFN_GEGLU` / `EMBD_RMSNORM` / `EMBD_SCALE_SQRT` / `NORM_PLUS1` / `QKV_BIAS`) + размеры / RoPE / norm / logit-параметры + `global_layer_mask` (u64) — единое описание для **Muse-Glimmer-30B**, **Qwen 2.5/3 (32B)** и **Gemma 3 (27B)** без перекомпиляции движка.
+* **Конвертер `gguf2glim` → `.glim` v2**: извлекает архитектуру из GGUF KV-метаданных (`general.architecture`, `*.embedding_length`, `*.feed_forward_length`, `*.block_count`, `*.attention.head_count[_kv]`, `*.attention.key_length`, `*.rope.freq_base`, `*.attention.sliding_window`, `*.attention.layer_norm_rms_epsilon`, `*.final_logit_softcapping`, `*.logit_scale`) и автоматически строит `ModelConfig` — Qwen → все слои Global, без SWA (Qwen 3 добавляет `QK_NORM`); Gemma 3 → `GeGLU` + SWA-паттерн `5:1` (`(i%6)==5`) + norm хранится как `w−1`; неизвестная/Muse → проверенные дефолты. **Обратная совместимость** с `.glim` v1 (Muse-Glimmer) сохранена.
+* **Движок**: `GlimmerEngine` теперь читает `.glim` v2 (`ModelConfig` загружается из блока заголовка); путь **v1 (Muse-Glimmer) не тронут** — 100% обратная совместимость, все 5 целей `BUILD_EXIT=0`.
+* **Статус / объём:** конвертер + универсальный конфиг + фундамент v2-загрузки — **готово и проверено сборкой**. **Полная forward-диспетчеризация** (размеры GEMM / Attention / FFN от `cfg.*`, `GeGLU`, `gate==nullptr`, условный logit soft-cap), необходимая для фактического *запуска* Qwen / Gemma, — **в работе** и требует верификации на реальном железе (2× MI50); сейчас движок запускает **Muse-Glimmer (v1)** как прежде.
+
+---
+
 ### 🤖 Бенчмарк реального агентского цикла IDE (Cline / Roo Code, лоб в лоб vs `llama-muse`)
 
 Прямое сравнение на одном стенде (2× AMD Instinct MI50 / Radeon Pro VII, B760 без P2P) на реальном двухшаговом агентском цикле (OpenAI SSE streaming, ~`2 519` токенов C++20/HIP кода) + масштабирование рабочего окна агента `4K–16K`:

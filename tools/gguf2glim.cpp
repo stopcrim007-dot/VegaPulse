@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -14,6 +15,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include "model_spec.hpp"  // glimmer::ModelConfig, glimmer::ArchFlags (v1.00 .glim v2)
 
 // ============================================================================
 // GGUF v2/v3 parser (minimal, no external libraries)
@@ -409,10 +411,12 @@ struct GlimTensor {
 };
 
 static void write_glim_file(const std::string& path, uint32_t shard_id, uint32_t num_shards,
-                            uint32_t num_layers, const std::vector<GlimTensor>& tensors) {
-    // Header: 24 bytes (magic 4s + 5 u32)
-    // Tensor index: 92 bytes per tensor (64s name + 3 u32 + 2 u64)
-    size_t cur_offset = 24 + tensors.size() * 92;
+                            uint32_t num_layers, const std::vector<GlimTensor>& tensors,
+                            const glimmer::ModelConfig* cfg = nullptr) {
+    // v2: header(24) + ModelConfig(128) + tensor_index(92*n) + pad + data
+    // v1: header(24) + tensor_index(92*n) + pad + data   (обратная совместимость)
+    const size_t cfg_size = cfg ? sizeof(glimmer::ModelConfig) : 0;
+    size_t cur_offset = 24 + cfg_size + tensors.size() * 92;
     size_t pad0 = (64 - (cur_offset % 64)) % 64;
     cur_offset += pad0;
 
@@ -422,15 +426,20 @@ static void write_glim_file(const std::string& path, uint32_t shard_id, uint32_t
         return;
     }
 
-    // Write header
+    // Write header (version=2 when a ModelConfig is supplied)
     f.write("GLIM", 4);
-    uint32_t version = 1;
+    uint32_t version = cfg ? 2 : 1;
     f.write(reinterpret_cast<const char*>(&version), 4);
     f.write(reinterpret_cast<const char*>(&shard_id), 4);
     f.write(reinterpret_cast<const char*>(&num_shards), 4);
     f.write(reinterpret_cast<const char*>(&num_layers), 4);
     uint32_t num_tensors = static_cast<uint32_t>(tensors.size());
     f.write(reinterpret_cast<const char*>(&num_tensors), 4);
+
+    // Write ModelConfig block (v2 only) — сразу после GlimHeader, перед таблицей тензоров
+    if (cfg) {
+        f.write(reinterpret_cast<const char*>(cfg), sizeof(glimmer::ModelConfig));
+    }
 
     // Write tensor index
     for (const auto& t : tensors) {
@@ -463,7 +472,8 @@ static void write_glim_file(const std::string& path, uint32_t shard_id, uint32_t
     }
 
     f.close();
-    std::cout << "[gguf2glim] Wrote " << path << " (" << (tensors.size()) << " tensors)\n";
+    std::cout << "[gguf2glim] Wrote " << path << " (v" << version << ", "
+              << (tensors.size()) << " tensors)\n";
 }
 
 // ============================================================================
@@ -481,7 +491,97 @@ struct GGUFFile {
     uint32_t alignment = 32;
     std::vector<GGMLTensorInfo> tensors;
     uint64_t data_offset = 0;
+
+    // ---- v1.00: architecture metadata for universal ModelConfig (.glim v2) ----
+    // Extracted from GGUF KV pairs: general.architecture + <arch>.* keys.
+    std::string architecture;                 // general.architecture
+    uint32_t embedding_length      = 0;       // <arch>.embedding_length
+    uint32_t feed_forward_length   = 0;       // <arch>.feed_forward_length
+    uint32_t block_count           = 0;       // <arch>.block_count
+    uint32_t attention_head_count     = 0;    // <arch>.attention.head_count
+    uint32_t attention_head_count_kv  = 0;    // <arch>.attention.head_count_kv
+    uint32_t attention_key_length     = 0;    // <arch>.attention.key_length
+    float    rope_freq_base          = 0.0f;  // <arch>.rope.freq_base
+    uint32_t sliding_window          = 0;     // <arch>.attention.sliding_window
+    std::vector<uint32_t> sliding_window_pattern;  // <arch>.attention.sliding_window_pattern
+    float    layer_norm_rms_epsilon  = 0.0f;  // <arch>.attention.layer_norm_rms_epsilon
+    float    final_logit_softcapping = 0.0f;  // <arch>.final_logit_softcapping
+    float    logit_scale_kv          = 0.0f;  // <arch>.logit_scale
 };
+
+// ---- v1.00 helpers: GGUF KV suffix-match + typed getters ----
+static bool kv_ends_with(const std::string& s, const char* suffix) {
+    size_t ns = std::strlen(suffix);
+    return s.size() >= ns && s.compare(s.size() - ns, ns, suffix) == 0;
+}
+static bool kv_get_u32(const std::vector<uint8_t>& v, uint32_t type, uint32_t& out) {
+    if ((type == 4 || type == 5) && v.size() >= 4) { std::memcpy(&out, v.data(), 4); return true; }
+    if (type == 6 && v.size() >= 4) { float f; std::memcpy(&f, v.data(), 4); out = (uint32_t)f; return true; }
+    return false;
+}
+static bool kv_get_f32(const std::vector<uint8_t>& v, uint32_t type, float& out) {
+    if (type == 6 && v.size() >= 4) { std::memcpy(&out, v.data(), 4); return true; }
+    if (type == 12 && v.size() >= 8) { double d; std::memcpy(&d, v.data(), 8); out = (float)d; return true; }
+    if (type == 4 && v.size() >= 4) { uint32_t u; std::memcpy(&u, v.data(), 4); out = (float)u; return true; }
+    return false;
+}
+
+// ---- v1.00: build universal ModelConfig from GGUF architecture metadata ----
+// Qwen 2.5 / Qwen 3 / Gemma 3 -> flags + mask per spec; unknown/Muse -> defaults.
+static glimmer::ModelConfig build_model_config(const GGUFFile& g) {
+    using namespace glimmer;
+    std::string arch = g.architecture;
+    for (auto& c : arch) c = (char)std::tolower((unsigned char)c);
+
+    const bool is_qwen   = (arch.find("qwen3") != std::string::npos) ||
+                           (arch.find("qwen2") != std::string::npos);
+    const bool is_gemma3 = (arch.find("gemma3") != std::string::npos);
+
+    ModelConfig cfg{};
+    if (is_qwen || is_gemma3) {
+        cfg.hidden_size       = g.embedding_length;
+        cfg.intermediate_size = g.feed_forward_length;
+        cfg.n_layers          = g.block_count;
+        cfg.n_heads           = g.attention_head_count;
+        cfg.n_kv_heads        = g.attention_head_count_kv;
+        cfg.head_dim          = g.attention_key_length > 0
+                                ? g.attention_key_length
+                                : (g.attention_head_count > 0
+                                       ? g.embedding_length / g.attention_head_count : 128u);
+        cfg.vocab_size        = static_cast<uint32_t>(g.tokens.size());
+        cfg.rope_theta        = g.rope_freq_base > 0.0f ? g.rope_freq_base : 500000.0f;
+        cfg.rope_theta_swa    = cfg.rope_theta;
+        cfg.rms_norm_eps      = g.layer_norm_rms_epsilon > 0.0f ? g.layer_norm_rms_epsilon : 1e-5f;
+        cfg.logit_scale       = g.logit_scale_kv > 0.0f ? g.logit_scale_kv : 1.0f;
+        cfg.logit_softcap     = g.final_logit_softcapping;   // 0 = выключен
+        cfg.d2t_size          = 0;                            // DFlash-драфтер только для Muse
+        cfg.dflash_softcap_post = 0;
+        for (int i = 0; i < 5; ++i) cfg.target_layers[i] = 0;
+
+        if (is_qwen) {
+            // Qwen 2.5 / Qwen 3: все слои Global, без SWA, без attn_gate, без post_norm.
+            cfg.global_layer_mask = ~0ULL;
+            cfg.swa_window = 0;
+            // spec: "для qwen3 выставить ARCH_HAS_QK_NORM"; qwen2 QK-norm не имеет.
+            cfg.arch_flags = (arch.find("qwen3") != std::string::npos) ? ARCH_HAS_QK_NORM : 0u;
+        } else {  // gemma3
+            cfg.arch_flags = ARCH_FFN_GEGLU | ARCH_EMBD_SCALE_SQRT | ARCH_NORM_PLUS1 |
+                             ARCH_HAS_POST_NORM | ARCH_HAS_QK_NORM;
+            cfg.swa_window = g.sliding_window > 0 ? g.sliding_window : 1024u;
+            // Паттерн слоёв 5:1 -> (i % 6) == 5 -> Global
+            uint64_t mask = 0;
+            for (uint32_t i = 0; i < cfg.n_layers; ++i)
+                if ((i % 6) == 5) mask |= (1ULL << i);
+            cfg.global_layer_mask = mask;
+        }
+    } else {
+        // Неизвестная архитектура / Muse-Glimmer: проверенные дефолты (v1-совместимость).
+        cfg = ModelConfig::default_muse_glimmer();
+        std::cerr << "[gguf2glim] WARNING: unknown architecture '" << g.architecture
+                  << "' — using Muse-Glimmer defaults\n";
+    }
+    return cfg;
+}
 
 static uint32_t read_gguf_value(std::istream& f, uint32_t type, std::vector<uint8_t>& out) {
     switch (type) {
@@ -648,6 +748,43 @@ static bool parse_gguf(const std::string& path, GGUFFile& gguf) {
         } else if (key == "general.alignment" && type == 4) {
             std::memcpy(&gguf.alignment, value.data(), 4);
         }
+        // ---- v1.00: architecture metadata extraction (suffix-match, arch-agnostic) ----
+        else if (key == "general.architecture" && type == 8) {
+            gguf.architecture.assign(value.begin(), value.end());
+        }
+        else if (kv_ends_with(key, ".embedding_length")) {
+            kv_get_u32(value, type, gguf.embedding_length);
+        }
+        else if (kv_ends_with(key, ".feed_forward_length")) {
+            kv_get_u32(value, type, gguf.feed_forward_length);
+        }
+        else if (kv_ends_with(key, ".block_count")) {
+            kv_get_u32(value, type, gguf.block_count);
+        }
+        else if (kv_ends_with(key, ".attention.head_count_kv")) {
+            kv_get_u32(value, type, gguf.attention_head_count_kv);
+        }
+        else if (kv_ends_with(key, ".attention.head_count")) {
+            kv_get_u32(value, type, gguf.attention_head_count);
+        }
+        else if (kv_ends_with(key, ".attention.key_length")) {
+            kv_get_u32(value, type, gguf.attention_key_length);
+        }
+        else if (kv_ends_with(key, ".rope.freq_base")) {
+            kv_get_f32(value, type, gguf.rope_freq_base);
+        }
+        else if (kv_ends_with(key, ".attention.sliding_window")) {
+            kv_get_u32(value, type, gguf.sliding_window);
+        }
+        else if (kv_ends_with(key, ".attention.layer_norm_rms_epsilon")) {
+            kv_get_f32(value, type, gguf.layer_norm_rms_epsilon);
+        }
+        else if (kv_ends_with(key, ".final_logit_softcapping")) {
+            kv_get_f32(value, type, gguf.final_logit_softcapping);
+        }
+        else if (kv_ends_with(key, ".logit_scale")) {
+            kv_get_f32(value, type, gguf.logit_scale_kv);
+        }
     }
 
     // Read tensor info
@@ -788,6 +925,19 @@ int main(int argc, char** argv) {
         std::cerr << "[gguf2glim] ERROR: failed to parse GGUF\n";
         return 1;
     }
+
+    // v1.00: build universal ModelConfig from architecture metadata (.glim v2)
+    glimmer::ModelConfig model_cfg = build_model_config(gguf);
+    std::cout << "[gguf2glim] arch='" << gguf.architecture << "' -> ModelConfig{"
+              << "hidden=" << model_cfg.hidden_size
+              << ", inter=" << model_cfg.intermediate_size
+              << ", layers=" << model_cfg.n_layers
+              << ", heads=" << model_cfg.n_heads
+              << ", kv_heads=" << model_cfg.n_kv_heads
+              << ", head_dim=" << model_cfg.head_dim
+              << ", vocab=" << model_cfg.vocab_size
+              << ", swa=" << model_cfg.swa_window
+              << ", flags=0x" << std::hex << model_cfg.arch_flags << std::dec << "}\n";
 
     std::cout << "[gguf2glim] Parsed " << gguf.tensors.size() << " tensors, " 
               << gguf.tokens.size() << " tokens, " << gguf.merges.size() << " merges\n";
@@ -1001,12 +1151,12 @@ int main(int argc, char** argv) {
             }
         }
         
-        write_glim_file(out_dir + "/pp_shard0.glim", 0, 2, split_layer, pp0_tensors);
-        write_glim_file(out_dir + "/pp_shard1.glim", 1, 2, 52 - split_layer, pp1_tensors);
+        write_glim_file(out_dir + "/pp_shard0.glim", 0, 2, split_layer, pp0_tensors, &model_cfg);
+        write_glim_file(out_dir + "/pp_shard1.glim", 1, 2, model_cfg.n_layers - split_layer, pp1_tensors, &model_cfg);
     } else {
         // TP=2 mode (default)
-        write_glim_file(out_dir + "/main_shard0.glim", 0, 2, 1, shard0_tensors);
-        write_glim_file(out_dir + "/main_shard1.glim", 1, 2, 1, shard1_tensors);
+        write_glim_file(out_dir + "/main_shard0.glim", 0, 2, 1, shard0_tensors, &model_cfg);
+        write_glim_file(out_dir + "/main_shard1.glim", 1, 2, 1, shard1_tensors, &model_cfg);
     }
 
     // Handle draft model if provided

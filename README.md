@@ -16,6 +16,15 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 
 ---
 
+### 🆕 v1.00 — Universal `ModelConfig` (`.glim` v2): infrastructure for Qwen 2.5/3 & Gemma 3
+
+* **Universal `ModelConfig`** (exactly **128 bytes**, `.glim` v2, `static_assert`-verified): `ArchFlags` (8 architecture flags — `ATTN_GATE` / `POST_NORM` / `QK_NORM` / `FFN_GEGLU` / `EMBD_RMSNORM` / `EMBD_SCALE_SQRT` / `NORM_PLUS1` / `QKV_BIAS`) + dimensions / RoPE / norm / logit params + `global_layer_mask` (u64) — a single description for **Muse-Glimmer-30B**, **Qwen 2.5/3 (32B)** and **Gemma 3 (27B)** without recompiling the engine.
+* **`gguf2glim` converter → `.glim` v2**: extracts the architecture from GGUF KV metadata (`general.architecture`, `*.embedding_length`, `*.feed_forward_length`, `*.block_count`, `*.attention.head_count[_kv]`, `*.attention.key_length`, `*.rope.freq_base`, `*.attention.sliding_window`, `*.attention.layer_norm_rms_epsilon`, `*.final_logit_softcapping`, `*.logit_scale`) and auto-builds `ModelConfig` — Qwen → all layers Global, no SWA (Qwen 3 adds `QK_NORM`); Gemma 3 → `GeGLU` + `5:1` SWA pattern (`(i%6)==5`) + norm stored as `w−1`; unknown/Muse → verified defaults. **Backward compatible** with `.glim` v1 (Muse-Glimmer).
+* **Engine**: `GlimmerEngine` now reads `.glim` v2 (`ModelConfig` loaded from the header block); the **v1 (Muse-Glimmer) path is untouched** — 100% backward compatible, all 5 targets `BUILD_EXIT=0`.
+* **Status / scope:** converter + universal config + v2-loading foundation — **done & build-verified**. The **full forward-pass dispatch** (GEMM / Attention / FFN dimensions driven by `cfg.*`, `GeGLU`, `gate==nullptr`, conditional logit soft-cap) needed to actually *run* Qwen / Gemma is **in progress** and requires on-hardware verification (2× MI50); the engine currently runs **Muse-Glimmer (v1)** exactly as before.
+
+---
+
 ### 🤖 Real-World IDE Agent Benchmark (Cline / Roo Code, Head-to-Head vs `llama-muse`)
 
 Direct comparison on a single rig (2× AMD Instinct MI50 / Radeon Pro VII, B760 without P2P) over a real two-step IDE agent loop (OpenAI SSE streaming, ~`2 519` tokens of C++20/HIP code), plus `4K–16K` agent working-window scaling:

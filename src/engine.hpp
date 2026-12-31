@@ -84,6 +84,10 @@ class GlimmerEngine {
 public:
     int num_layers = NUM_LAYERS;
     int vocab_per_shard = VOCAB_SIZE / 2;
+    // v1.00: универсальный ModelConfig (.glim v2). Для v1 (Muse-Glimmer) — проверенные
+    // дефолты (поведение побитово идентично хардкоду v0.95); для v2 — читается из файла
+    // в load_shard. Используется движком для аллокаций/сеток/KV под Qwen/Gemma/Muse.
+    glimmer::ModelConfig cfg = glimmer::ModelConfig::default_muse_glimmer();
     ShardWeights shards[2];
     PagedKVCache kv[2];  // v3.1.1: страницный KV-кэш с блочным Prefix Cache
     CommBackend comm;
@@ -183,7 +187,16 @@ public:
 
         auto& sw = shards[gpu_id];
         f.read(reinterpret_cast<char*>(&sw.header), sizeof(GlimHeader));
-        num_layers = sw.header.num_layers;
+        if (sw.header.version == 2) {
+            // v1.00: .glim v2 — блок ModelConfig (ровно 128 байт) сразу после GlimHeader,
+            // перед таблицей тензоров. num_layers берём из cfg.n_layers (истинное число
+            // слоёв модели), а не из header (конвертер пишет туда 1 для TP-шардов).
+            f.read(reinterpret_cast<char*>(&cfg), sizeof(glimmer::ModelConfig));
+            num_layers = static_cast<int>(cfg.n_layers);
+        } else {
+            // v1 (Muse-Glimmer): существующее поведение v0.95 — не изменяем.
+            num_layers = sw.header.num_layers;
+        }
         sw.layers.resize(num_layers);
 
         std::vector<GlimTensorInfo> infos(sw.header.num_tensors);

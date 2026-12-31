@@ -75,6 +75,106 @@ static_assert(sizeof(BlockQ8W64) == 68, "BlockQ8W64 must be 68 bytes");
 
 constexpr int Q4_W64_GROUP_SIZE = 64;
 
+// ============================================================================
+// 3b. VegaPulse v1.00 — универсальный ModelConfig (.glim v2)
+// ============================================================================
+// Флаги архитектуры модели. Заполняются конвертером gguf2glim из GGUF
+// general.architecture + *.attention.* метаданных; для .glim v1 (Muse-Glimmer)
+// подставляются через ModelConfig::default_muse_glimmer().
+enum ArchFlags : uint32_t {
+    ARCH_HAS_ATTN_GATE   = 1u << 0,  // Muse-Glimmer (у Qwen 3 / Gemma 3 = 0)
+    ARCH_HAS_POST_NORM   = 1u << 1,  // Muse-Glimmer, Gemma 3 (у Qwen 3 = 0)
+    ARCH_HAS_QK_NORM     = 1u << 2,  // Muse-Glimmer, Qwen 3, Gemma 3
+    ARCH_FFN_GEGLU       = 1u << 3,  // Gemma 3: gelu_tanh(gate)*up; иначе SwiGLU
+    ARCH_EMBD_RMSNORM    = 1u << 4,  // Muse-Glimmer: RMSNorm после lookup эмбеддингов
+    ARCH_EMBD_SCALE_SQRT = 1u << 5,  // Gemma 3: умножение эмбеддингов на sqrt(hidden_size)
+    ARCH_NORM_PLUS1      = 1u << 6,  // Gemma 3: веса RMSNorm хранятся как (w - 1.0)
+    ARCH_HAS_QKV_BIAS    = 1u << 7,  // Qwen 2.5: bias на Q/K/V
+};
+
+// Ровно 128 байт (выровненная POD-структура; читается/пишется побайтово из
+// .glim v2 сразу после GlimHeader). static_assert гарантирует размер.
+struct ModelConfig {
+    // --- 8 x uint32 = 32 байта (offset 0..31) ---
+    uint32_t hidden_size;        // 6656 (Muse) / 5120 (Qwen) / 5376 (Gemma3)
+    uint32_t intermediate_size;  // FFN intermediate (на весь модель, до TP-шардинга)
+    uint32_t n_layers;           // 52 (Muse) / 64 (Qwen3-32B) / 62 (Gemma3-27B)
+    uint32_t n_heads;            // Q-голов (вся модель, до TP-шардинга)
+    uint32_t n_kv_heads;         // KV-голов (GQA)
+    uint32_t head_dim;           // 128
+    uint32_t vocab_size;         // 202048 (Muse)
+    uint32_t swa_window;         // 2048 (Muse) / 0 (Qwen) / 1024 (Gemma3)
+
+    // --- 5 x float = 20 байт (offset 32..51) ---
+    float rope_theta;            // 500000.0f (Muse)
+    float rope_theta_swa;        // theta для SWA-слоёв
+    float rms_norm_eps;          // 1e-5f
+    float logit_scale;           // 0.19611613f (Muse = 26^-0.5); 1.0 = выключен
+    float logit_softcap;         // 20.0f (Muse); <= 0 = выключен
+
+    // --- uint32 = 4 байта (offset 52..55) ---
+    uint32_t arch_flags;         // битовая маска ArchFlags
+
+    // --- uint64 = 8 байт (offset 56..63, naturally aligned) ---
+    // Битовая маска слоёв: бит i = 1 -> слой i Global, 0 -> SWA.
+    // Для Qwen все биты 1 (~0ULL); Muse — SSSG x13 (биты 3,7,...,51).
+    uint64_t global_layer_mask;
+
+    // --- 5 x int32 = 20 байт (offset 64..83) ---
+    int32_t target_layers[5];    // слои цели для драфтера DFlash
+
+    // --- 2 x uint32 = 8 байт (offset 84..91) ---
+    uint32_t d2t_size;           // размер draft-to-target (число target_layers)
+    uint32_t dflash_softcap_post;// 0 = before_correction, 1 = after_correction
+
+    // --- 6 x uint32 = 24 байта (offset 92..115) ---
+    uint32_t reserved[6];
+
+    // --- 3 x uint32 = 12 байт (offset 116..127) — выравнивание до ровно 128 ---
+    uint32_t pad_to_128[3];
+
+    // Convenience-хелперы (не влияют на layout).
+    bool has(uint32_t flag) const { return (arch_flags & flag) != 0; }
+    bool has_attn_gate() const { return has(ARCH_HAS_ATTN_GATE); }
+    bool has_post_norm() const { return has(ARCH_HAS_POST_NORM); }
+    bool has_qk_norm()   const { return has(ARCH_HAS_QK_NORM); }
+    bool ffn_geglu()     const { return has(ARCH_FFN_GEGLU); }
+    bool is_global(int layer_idx) const {
+        return layer_idx >= 0 && layer_idx < 64 && ((global_layer_mask >> layer_idx) & 1ULL) != 0;
+    }
+
+    // Дефолт для Muse-Glimmer-1.5-30B — подставляется автоматически при
+    // header.version == 1 (старые .glim без блока ModelConfig).
+    static ModelConfig default_muse_glimmer() {
+        ModelConfig c{};  // zero-init (reserved/pad = 0)
+        c.hidden_size       = static_cast<uint32_t>(HIDDEN_SIZE);        // 6656
+        c.intermediate_size = static_cast<uint32_t>(INTERMEDIATE_SIZE);  // 19968
+        c.n_layers          = static_cast<uint32_t>(NUM_LAYERS);         // 52
+        c.n_heads           = static_cast<uint32_t>(NUM_HEADS);          // 32
+        c.n_kv_heads        = static_cast<uint32_t>(NUM_KV_HEADS);       // 2
+        c.head_dim          = static_cast<uint32_t>(HEAD_DIM);           // 128
+        c.vocab_size        = static_cast<uint32_t>(VOCAB_SIZE);         // 202048
+        c.swa_window        = static_cast<uint32_t>(SWA_WINDOW);         // 2048
+        c.rope_theta        = ROPE_THETA;                                // 500000.0f
+        c.rope_theta_swa    = ROPE_THETA;
+        c.rms_norm_eps      = RMS_EPS;                                   // 1e-5f
+        c.logit_scale       = LOGIT_SCALE;                               // 0.19611613f
+        c.logit_softcap     = LOGIT_SOFTCAP;                             // 20.0f
+        c.arch_flags        = ARCH_HAS_ATTN_GATE | ARCH_HAS_POST_NORM |
+                              ARCH_HAS_QK_NORM  | ARCH_EMBD_RMSNORM;
+        // Паттерн SSSG x 13: Global-слои i % 4 == 3 -> биты 3,7,...,51 (0x8888...8888)
+        uint64_t mask = 0;
+        for (uint32_t i = 0; i < c.n_layers; ++i)
+            if (is_global_layer(static_cast<int>(i))) mask |= (1ULL << i);
+        c.global_layer_mask = mask;
+        for (int i = 0; i < 5; ++i) c.target_layers[i] = DFLASH_TARGET_LAYERS[i];
+        c.d2t_size = 5;
+        c.dflash_softcap_post = 0;  // before_correction (v2.3.0)
+        return c;
+    }
+};
+static_assert(sizeof(ModelConfig) == 128, "ModelConfig must be exactly 128 bytes");
+
 struct __attribute__((packed)) GlimTensorInfo {
     char     name[64];
     uint32_t dtype;      // GlimDType
