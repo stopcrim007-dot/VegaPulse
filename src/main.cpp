@@ -591,15 +591,6 @@ int main(int argc, char** argv) {
                             srv_drafter.encode_inject_batch_dev(engine.d_hidden_snap[0] + off * 5 * glimmer::HIDDEN_SIZE, 
                                                                 static_cast<int>(i + off), static_cast<int>(sub));
                         }
-                        // v3.5.0 (f1b3edd): последний снап в начало буфера (D2D — драфтер читает
-                        // слот 0), как в PP=2: после длинного префилла первый spec-шаг читает
-                        // последний токен промпта (cnt-1), а не 0-й токен чанка.
-                        if (is_last && cnt > 1) {
-                            GLIM_HIP_CHECK(hipSetDevice(0));
-                            GLIM_HIP_CHECK(hipMemcpy(engine.d_hidden_snap[0],
-                                                     engine.d_hidden_snap[0] + (cnt - 1) * 5 * glimmer::HIDDEN_SIZE,
-                                                     5 * glimmer::HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice));
-                        }
                     }
                 }
                 engine.capture_hidden = false;
@@ -856,14 +847,6 @@ int main(int argc, char** argv) {
         next_tok = engine.forward_prefill_chunk(prompt_ids.data() + i, static_cast<int>(cnt), is_last);
         if (use_spec) {
             for (size_t off = 0; off < cnt; off += 16) { size_t sub = std::min<size_t>(16, cnt - off); drafter.encode_inject_batch_dev(engine.d_hidden_snap[0] + off * 5 * glimmer::HIDDEN_SIZE, static_cast<int>(i + off), static_cast<int>(sub)); }
-            // v3.5.0 (f1b3edd): последний снап в начало буфера (D2D — драфтер читает слот 0),
-            // как в PP=2: после длинного префилла первый spec-шаг читает последний токен промпта (cnt-1).
-            if (is_last && cnt > 1) {
-                GLIM_HIP_CHECK(hipSetDevice(0));
-                GLIM_HIP_CHECK(hipMemcpy(engine.d_hidden_snap[0],
-                                         engine.d_hidden_snap[0] + (cnt - 1) * 5 * glimmer::HIDDEN_SIZE,
-                                         5 * glimmer::HIDDEN_SIZE * sizeof(__half), hipMemcpyDeviceToDevice));
-            }
         }
     }
     engine.capture_hidden = false;
