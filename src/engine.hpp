@@ -72,6 +72,7 @@ __global__ void fused_swiglu_quantize_q8_kernel(const __half*, const __half*, Bl
 __global__ void gemm_q4_q8_2row_reg_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
 __global__ void fused_qkvg_2row_reg_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ8W64*, __half*, __half*, __half*, __half*, int, int, int, int, int);
 __global__ void swiglu_mul_f16_kernel(const __half*, const __half*, __half*, int);
+__global__ void geglu_mul_f16_kernel(const __half*, const __half*, __half*, int);  // v1.05 GeGLU (Gemma)
 __global__ void qk_norm_rope_kv_batch_kernel(__half*, __half*, const __half*, const float*, const float*, int8_t*, int8_t*, int, int, int, int, int, float, float, const int*, int);
 __global__ void gated_attn_batch_f16_kernel(const __half*, const int8_t*, const int8_t*, const __half*, __half*, int, int, int, int, const int*, int);
 __global__ void qk_norm_rope_kv_batch_ptr_kernel(__half*, __half*, const __half*, const float*, const float*, int8_t*, int8_t*, const int*, int, int, int, float, float);
@@ -261,8 +262,9 @@ public:
     }
 
     int* d_cur_pos[2] = {nullptr, nullptr};
-    hipGraphExec_t g_attn_exec[8][52][2] = {{{nullptr}}};
-    hipGraphExec_t g_ffn_exec[8][52][2] = {{{nullptr}}};
+    // v1.05: MAX_LAYERS = 64 (Gemma 4 31B имеет 60 слоёв; Muse-Glimmer — 52).
+    hipGraphExec_t g_attn_exec[8][64][2] = {{{nullptr}}};
+    hipGraphExec_t g_ffn_exec[8][64][2] = {{{nullptr}}};
     hipGraphExec_t g_head_exec[8][2] = {{nullptr}};
     // HIP Graph для 52-слойного цикла forward_speculative при batch_size == 4.
     // v1.7.0: два независимых одноплатных графа (один на каждый GPU) для захвата без hipEventRecord.

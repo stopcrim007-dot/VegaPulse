@@ -3,6 +3,7 @@
 // Supports TP=2 (main_shard0/1.glim) and PP=2 (pp_shard0/1.glim) modes, optional DFlash-2 drafter.
 
 #include <atomic>
+#include <filesystem>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -503,7 +504,8 @@ struct GGUFFile {
     uint32_t attention_key_length     = 0;    // <arch>.attention.key_length
     float    rope_freq_base          = 0.0f;  // <arch>.rope.freq_base
     uint32_t sliding_window          = 0;     // <arch>.attention.sliding_window
-    std::vector<uint32_t> sliding_window_pattern;  // <arch>.attention.sliding_window_pattern
+    std::vector<uint32_t> sliding_window_pattern;  // <arch>.attention.sliding_window_pattern (0/1 per layer)
+    std::vector<uint32_t> head_count_kv_arr;       // v1.05 gemma4: per-layer n_kv_heads (array form)
     float    layer_norm_rms_epsilon  = 0.0f;  // <arch>.attention.layer_norm_rms_epsilon
     float    final_logit_softcapping = 0.0f;  // <arch>.final_logit_softcapping
     float    logit_scale_kv          = 0.0f;  // <arch>.logit_scale
@@ -536,9 +538,10 @@ static glimmer::ModelConfig build_model_config(const GGUFFile& g) {
     const bool is_qwen   = (arch.find("qwen3") != std::string::npos) ||
                            (arch.find("qwen2") != std::string::npos);
     const bool is_gemma3 = (arch.find("gemma3") != std::string::npos);
+    const bool is_gemma4 = (arch.find("gemma4") != std::string::npos);
 
     ModelConfig cfg{};
-    if (is_qwen || is_gemma3) {
+    if (is_qwen || is_gemma3 || is_gemma4) {
         cfg.hidden_size       = g.embedding_length;
         cfg.intermediate_size = g.feed_forward_length;
         cfg.n_layers          = g.block_count;
@@ -564,6 +567,36 @@ static glimmer::ModelConfig build_model_config(const GGUFFile& g) {
             cfg.swa_window = 0;
             // spec: "для qwen3 выставить ARCH_HAS_QK_NORM"; qwen2 QK-norm не имеет.
             cfg.arch_flags = (arch.find("qwen3") != std::string::npos) ? ARCH_HAS_QK_NORM : 0u;
+        } else if (is_gemma4) {
+            // v1.05 gemma4 (31B): Global 512/4 @ theta=1e6; SWA 256/16 @ theta=1e4;
+            // softcap=30, swa_window=1024. Per-layer n_kv_heads/mask — из массивов
+            // (head_count_kv, sliding_window_pattern); fallback — дамп + паттерн 5:1.
+            cfg.arch_flags = ARCH_FFN_GEGLU | ARCH_EMBD_SCALE_SQRT |
+                             ARCH_HAS_POST_NORM | ARCH_HAS_QK_NORM;
+            cfg.swa_window = g.sliding_window > 0 ? g.sliding_window : 1024u;
+            if (cfg.logit_softcap <= 0.0f) cfg.logit_softcap = 30.0f;
+            cfg.head_dim_swa   = 256u;     // gemma4-31B дамп: head_dim SWA-слоёв.
+            cfg.rope_theta_swa = 10000.0f; // gemma4-31B дамп: rope_theta SWA-слоёв.
+            const uint32_t nl = cfg.n_layers;
+            const bool have_pat = (g.sliding_window_pattern.size() >= nl && nl > 0);
+            uint64_t mask = 0;
+            for (uint32_t i = 0; i < nl && i < 64; ++i) {
+                const bool is_swa = have_pat ? (g.sliding_window_pattern[i] != 0u) : ((i % 6) != 5);
+                if (!is_swa) mask |= (1ULL << i);   // Global -> бит 1
+            }
+            cfg.global_layer_mask = mask;
+            cfg.n_kv_heads_swa = 0;
+            if (g.head_count_kv_arr.size() >= nl && nl > 0) {
+                for (uint32_t i = 0; i < nl; ++i) {
+                    const bool is_swa = have_pat ? (g.sliding_window_pattern[i] != 0u) : ((i % 6) != 5);
+                    if (!is_swa) { cfg.n_kv_heads = g.head_count_kv_arr[i]; break; }
+                }
+                for (uint32_t i = 0; i < nl; ++i) {
+                    const bool is_swa = have_pat ? (g.sliding_window_pattern[i] != 0u) : ((i % 6) != 5);
+                    if (is_swa) { cfg.n_kv_heads_swa = g.head_count_kv_arr[i]; break; }
+                }
+            }
+            if (cfg.n_kv_heads_swa == 0) cfg.n_kv_heads_swa = 16u;  // fallback дампа.
         } else {  // gemma3
             cfg.arch_flags = ARCH_FFN_GEGLU | ARCH_EMBD_SCALE_SQRT | ARCH_NORM_PLUS1 |
                              ARCH_HAS_POST_NORM | ARCH_HAS_QK_NORM;
@@ -762,7 +795,27 @@ static bool parse_gguf(const std::string& path, GGUFFile& gguf) {
             kv_get_u32(value, type, gguf.block_count);
         }
         else if (kv_ends_with(key, ".attention.head_count_kv")) {
-            kv_get_u32(value, type, gguf.attention_head_count_kv);
+            if (type == 9) {
+                // v1.05 gemma4: per-layer array (4-byte elements). Сохраняем массив + скалярный fallback.
+                gguf.head_count_kv_arr.clear();
+                for (size_t p = 0; p + 4 <= value.size(); p += 4) {
+                    uint32_t v; std::memcpy(&v, value.data() + p, 4);
+                    gguf.head_count_kv_arr.push_back(v);
+                }
+                if (!gguf.head_count_kv_arr.empty())
+                    gguf.attention_head_count_kv = gguf.head_count_kv_arr.front();
+            } else {
+                kv_get_u32(value, type, gguf.attention_head_count_kv);
+            }
+        }
+        else if (kv_ends_with(key, ".attention.sliding_window_pattern")) {
+            if (type == 9) {
+                // v1.05 gemma4: per-layer bool array (1 byte / элемент, 0/1).
+                gguf.sliding_window_pattern.clear();
+                gguf.sliding_window_pattern.reserve(value.size());
+                for (size_t p = 0; p < value.size(); ++p)
+                    gguf.sliding_window_pattern.push_back(value[p] ? 1u : 0u);
+            }
         }
         else if (kv_ends_with(key, ".attention.head_count")) {
             kv_get_u32(value, type, gguf.attention_head_count);
@@ -912,6 +965,17 @@ int main(int argc, char** argv) {
     if (input_path.empty() || out_dir.empty()) {
         std::cerr << "ERROR: --input and --out-dir are required\n";
         return 1;
+    }
+
+    // v1.05: автоматически создать выходную директорию, если её ещё нет.
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(out_dir, ec);
+        if (ec) {
+            std::cerr << "[gguf2glim] ERROR: cannot create out-dir '" << out_dir
+                      << "': " << ec.message() << "\n";
+            return 1;
+        }
     }
 
     std::cout << "[gguf2glim] Input: " << input_path << "\n";

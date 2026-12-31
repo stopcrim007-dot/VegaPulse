@@ -188,23 +188,36 @@ __global__ void fused_post_res_pre_norm_f16_kernel(
     __shared__ float s_sum[4];
     int tid = threadIdx.x, wave_id = tid >> 6, lane_id = tid & 63;
 
-    float sq1 = 0.0f;
-    for (int i = tid; i < hidden_size; i += blockDim.x) {
-        float v = __half2float(branch_out[i]);
-        sq1 += v * v;
+    // v1.05: post_weight == nullptr (без post-attention norm, напр. Qwen) ->
+    // обычное сложение r = residual + branch_out, без RMSNorm branch_out и post_weight.
+    float inv_rms1 = 0.0f;
+    if (post_weight != nullptr) {
+        float sq1 = 0.0f;
+        for (int i = tid; i < hidden_size; i += blockDim.x) {
+            float v = __half2float(branch_out[i]);
+            sq1 += v * v;
+        }
+        for (int offset = 32; offset > 0; offset >>= 1) sq1 += __shfl_down(sq1, offset, 64);
+        if (lane_id == 0) s_sum[wave_id] = sq1;
+        __syncthreads();
+        if (tid == 0) s_sum[0] = rsqrtf((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / hidden_size + eps);
+        __syncthreads();
+        inv_rms1 = s_sum[0];
     }
-    for (int offset = 32; offset > 0; offset >>= 1) sq1 += __shfl_down(sq1, offset, 64);
-    if (lane_id == 0) s_sum[wave_id] = sq1;
-    __syncthreads();
-    if (tid == 0) s_sum[0] = rsqrtf((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / hidden_size + eps);
-    __syncthreads();
-    float inv_rms1 = s_sum[0];
 
     float sq2 = 0.0f;
-    for (int i = tid; i < hidden_size; i += blockDim.x) {
-        float r = __half2float(residual[i]) + __half2float(branch_out[i]) * inv_rms1 * post_weight[i];
-        residual[i] = __float2half(r);
-        sq2 += r * r;
+    if (post_weight != nullptr) {
+        for (int i = tid; i < hidden_size; i += blockDim.x) {
+            float r = __half2float(residual[i]) + __half2float(branch_out[i]) * inv_rms1 * post_weight[i];
+            residual[i] = __float2half(r);
+            sq2 += r * r;
+        }
+    } else {
+        for (int i = tid; i < hidden_size; i += blockDim.x) {
+            float r = __half2float(residual[i]) + __half2float(branch_out[i]);
+            residual[i] = __float2half(r);
+            sq2 += r * r;
+        }
     }
     for (int offset = 32; offset > 0; offset >>= 1) sq2 += __shfl_down(sq2, offset, 64);
     if (lane_id == 0) s_sum[wave_id] = sq2;
@@ -779,6 +792,18 @@ __global__ void swiglu_mul_f16_kernel(const __half* __restrict__ g, const __half
         float gv = __half2float(g[i]);
         float uv = __half2float(u[i]);
         out[i] = __float2half((gv / (1.0f + expf(-gv))) * uv);
+    }
+}
+
+// v1.05: GeGLU (ARCH_FFN_GEGLU, Gemma 3/4): gelu_tanh(g) * u вместо SwiGLU.
+// gelu_tanh(g) = 0.5*g*(1+tanh(0.7978845608*(g+0.044715*g^3))). VGPR как у swiglu.
+__global__ void geglu_mul_f16_kernel(const __half* __restrict__ g, const __half* __restrict__ u, __half* __restrict__ out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float gv = __half2float(g[i]);
+        float uv = __half2float(u[i]);
+        float inner = 0.7978845608f * (gv + 0.044715f * gv * gv * gv);
+        out[i] = __float2half(0.5f * gv * (1.0f + tanhf(inner)) * uv);
     }
 }
 

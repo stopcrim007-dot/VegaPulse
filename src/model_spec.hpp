@@ -128,7 +128,11 @@ struct ModelConfig {
     uint32_t dflash_softcap_post;// 0 = before_correction, 1 = after_correction
 
     // --- 6 x uint32 = 24 байта (offset 92..115) ---
-    uint32_t reserved[6];
+    // v1.05: head_dim / n_kv_heads для SWA-слоёв (Gemma 4: global 512/4, SWA 256/16).
+    // 0 = совпадает с head_dim / n_kv_heads (Muse, Qwen, Gemma 3 — однородны).
+    uint32_t head_dim_swa;
+    uint32_t n_kv_heads_swa;
+    uint32_t reserved[4];
 
     // --- 3 x uint32 = 12 байт (offset 116..127) — выравнивание до ровно 128 ---
     uint32_t pad_to_128[3];
@@ -141,6 +145,14 @@ struct ModelConfig {
     bool ffn_geglu()     const { return has(ARCH_FFN_GEGLU); }
     bool is_global(int layer_idx) const {
         return layer_idx >= 0 && layer_idx < 64 && ((global_layer_mask >> layer_idx) & 1ULL) != 0;
+    }
+    // v1.05: эффективные head_dim / n_kv_heads слоя с учётом SWA-варианта.
+    // head_dim_swa / n_kv_heads_swa == 0 -> совпадает с базовым (Muse/Qwen/Gemma3).
+    uint32_t eff_head_dim(int layer_idx) const {
+        return (!is_global(layer_idx) && head_dim_swa) ? head_dim_swa : head_dim;
+    }
+    uint32_t eff_n_kv_heads(int layer_idx) const {
+        return (!is_global(layer_idx) && n_kv_heads_swa) ? n_kv_heads_swa : n_kv_heads;
     }
 
     // Дефолт для Muse-Glimmer-1.5-30B — подставляется автоматически при
