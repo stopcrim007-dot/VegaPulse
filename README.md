@@ -275,6 +275,20 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 
 ---
 
+### 🤖 Verified IDE Agent Loop Benchmark (Cline / Roo Code — OpenAI SSE, `--port 8088 --spec --max-draft 3`)
+
+Live measurement of the OpenAI-compatible HTTP/SSE server against **real C++20/HIP repository source code** (`2 519`-token corpus), 2× MI50, `TP=2` + DFlash-2:
+
+| Agent Step | Prompt | TTFT | Block Prefix Cache | Response Speedup |
+| :--- | :--- | :---: | :--- | :---: |
+| **Step 1 — Cold Prefill** | `2 477 tok` | **`11 629.5 ms`** (`11.63 s`) | `pages_reused = 0/155` (`0.0%`) | — |
+| **Step 2 — Warm Block Prefix Cache Hit** | `2 519 tok` | **`351.7 ms`** (`0.35 s`) | hit `2 477 / 2 519` (**`98.3%`**), `pages_reused = 154/158` | **`33.1×`** (**−97.0%** latency) |
+
+* **`33.1×` TTFT speedup on the second agent step** — the block `PagedKVCache` (`Scales-in-Page` `2112 B`) reuses `154/158` pages (`98.3%` token hit), while SSE streaming keeps the `reasoning_content` / `content` split intact for IDE agents.
+* **Agent working window:** in multi-step agent scenarios (Cline, Roo Code, Continue, OpenCode) the main `4K–16K`-token window runs at **`33.71–46.62 tok/s`** (**+11.6% .. +48.4% faster than `llama-muse`**), and the block prefix cache delivers a **~0.35 s** response on every subsequent dialogue step.
+
+---
+
 ### 🛠 Build & Run (Podman / ROCm)
 
 ```bash
