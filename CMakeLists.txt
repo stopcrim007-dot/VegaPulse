@@ -14,6 +14,9 @@ target_include_directories(test_layer0 PRIVATE src)
 add_executable(test_dflash tests/test_dflash.cpp src/kernels_wave64.hip src/kernels_dflash.hip)
 target_include_directories(test_dflash PRIVATE src)
 
+add_executable(test_prefill_bitidentity tests/test_prefill_bitidentity.cpp src/kernels_wave64.hip)
+target_include_directories(test_prefill_bitidentity PRIVATE src)
+
 add_executable(vegapulse-cli src/main.cpp src/kernels_wave64.hip src/kernels_dflash.hip)
 target_include_directories(vegapulse-cli PRIVATE src)
 
