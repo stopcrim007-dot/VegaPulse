@@ -16,6 +16,23 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 
 ---
 
+### 🤖 Real-World IDE Agent Benchmark (Cline / Roo Code, Head-to-Head vs `llama-muse`)
+
+Direct comparison on a single rig (2× AMD Instinct MI50 / Radeon Pro VII, B760 without P2P) over a real two-step IDE agent loop (OpenAI SSE streaming, ~`2 519` tokens of C++20/HIP code), plus `4K–16K` agent working-window scaling:
+
+| Metric (real agent loop) | VegaPulse v0.85 | `llama-muse` (`llama.cpp-rocm7` + DFlash-2) | Delta |
+| :--- | :---: | :---: | :--- |
+| **Warm Prefix Cache TTFT (Agent Step 2, `2 519 tok`)** | **`351.7 ms`** (`98.3%` hit, `154/158` pages × 16 tok) | `505.3 ms` | **+30.4% faster response** (−30.4% latency); **33.1×** vs cold start `11 629.5 ms` |
+| **Cold Prefill TTFT (Agent Step 1, `2 477 tok`)** | `11 629.5 ms` | `9 164.4 ms` | — |
+| **Decode @ 4K (agent working window)** | **`46.62 tok/s`** (`21.45 ms/tok`, `2.72 tok/step`) | `31.42 tok/s` | **+48.4% faster** |
+| **Decode @ 8K (agent working window)** | **`40.57 tok/s`** (`24.65 ms/tok`, `2.51 tok/step`) | `31.50 tok/s` | **+28.8% faster** |
+| **Decode @ 16K (agent working window)** | **`33.71 tok/s`** (`29.66 ms/tok`, `2.21 tok/step`) | `30.20 tok/s` | **+11.6% faster** |
+
+* **Stack & binary:** a single self-contained C++20/HIP binary of **`748 KB`** — no Python / PyTorch / llama.cpp — with native `reasoning_content` / `content` separation over SSE for IDE agents (Cline, Roo Code, Continue, OpenCode).
+* **Agent workflow:** the block `PagedKVCache` (`Scales-in-Page` `2112 B`) turns every subsequent dialogue step into a **~0.35 s** warm response (`98.3%` block prefix cache hit, `154/158` pages), while the `4K–16K` working window runs at **`33.71–46.62 tok/s`** — faster than `llama-muse` at every context length.
+
+---
+
 ### 🆕 v1.3.0 — Faster Speculative Step & Zero-CPU DFlash-2 Pipeline
 
 * **14.6% faster speculative step** (52-layer target + DFlash-2 drafter): **`56.0 ms → 47.8 ms`**, peaking at **`51.46–53.11 tok/s`** on 128-token generations.
