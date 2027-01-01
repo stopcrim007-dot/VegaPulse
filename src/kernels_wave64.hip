@@ -399,7 +399,7 @@ __global__ void fused_qkvg_q4_w64_kernel(
 __global__ void fused_gate_up_swiglu_q4_w64_kernel(
     const BlockQ4W64* __restrict__ w_gate, const BlockQ4W64* __restrict__ w_up,
     const __half* __restrict__ x, __half* __restrict__ y_act,
-    int rows, int cols, int batch_size
+    int rows, int cols, int batch_size, int act_mode
 ) {
     int tid = threadIdx.x, wave_id = tid >> 6, lane_id = tid & 63;
     int row = blockIdx.x * 4 + wave_id;
@@ -410,9 +410,13 @@ __global__ void fused_gate_up_swiglu_q4_w64_kernel(
     const BlockQ4W64* u_ptr = w_up   + static_cast<size_t>(row) * num_blocks;
     int sub_blk = lane_id >> 3, sub_lane = lane_id & 7, byte_off = sub_lane * 4;
 
-    for (int m_base = 0; m_base < batch_size; m_base += 8) {
-        int m_cnt = min(8, batch_size - m_base);
-        float g[8] = {0.0f}, u[8] = {0.0f};
+    // v1.10: chunk 8 -> 4 токена (g[4]/u[4] вместо g[8]/u[8]) — снимает pre-existing spill
+    // (v0.95: VGPRs Spill=4, ScratchSize=20 от пикового давления g[8]+u[8]+wg/wu[4]).
+    // Битовая идентичность: block/byte-назначение (sub_blk/sub_lane) не зависит от m_base,
+    // порядок накопления g[m]/u[m] на токен не меняется — меняется только шаг цикла.
+    for (int m_base = 0; m_base < batch_size; m_base += 4) {
+        int m_cnt = min(4, batch_size - m_base);
+        float g[4] = {0.0f}, u[4] = {0.0f};
 
         for (int b = sub_blk; b < num_blocks; b += 8) {
             int col0 = (b << 6) + byte_off, col1 = col0 + 32;
@@ -452,7 +456,19 @@ __global__ void fused_gate_up_swiglu_q4_w64_kernel(
         for (int m = 0; m < 16; ++m) {
             if (m < m_cnt) {
                 for (int o = 32; o > 0; o >>= 1) { g[m] += __shfl_down(g[m], o, 64); u[m] += __shfl_down(u[m], o, 64); }
-                if (lane_id == 0) y_act[static_cast<size_t>(m_base + m) * rows + row] = __float2half((g[m] / (1.0f + expf(-g[m]))) * u[m]);
+                if (lane_id == 0) {
+                    // v1.10: act_mode 0 = SwiGLU (Muse/Qwen, побитово идентично v0.95);
+                    // 1 = GeGLU gelu_tanh (Gemma 3, ARCH_FFN_GEGLU) — формула идентична geglu_mul_f16_kernel.
+                    float val;
+                    if (act_mode == 0) {
+                        val = (g[m] / (1.0f + expf(-g[m]))) * u[m];
+                    } else {
+                        float gm = g[m];
+                        float inner = 0.7978845608f * (gm + 0.044715f * gm * gm * gm);
+                        val = 0.5f * gm * (1.0f + tanhf(inner)) * u[m];
+                    }
+                    y_act[static_cast<size_t>(m_base + m) * rows + row] = __float2half(val);
+                }
             }
         }
     }
@@ -953,8 +969,13 @@ __global__ void gated_attn_batch_f16_kernel(
         #pragma unroll
         for (int w = 0; w < 8; ++w) if (s_sum[w] > 0.0f) { float c = exp2f((s_max[w] - m_all) * 1.44269504f); ts += s_sum[w] * c; f0 += s_out[w][lane].x * c; f1 += s_out[w][lane].y * c; }
         float inv = (ts > 0.0f) ? (1.0f / ts) : 0.0f;
-        float2 gf = __half22float2(reinterpret_cast<const __half2*>(gate)[q_off2 + lane]);
-        reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn((f0 * inv) / (1.0f + expf(-gf.x)), (f1 * inv) / (1.0f + expf(-gf.y)));
+        // v1.10: gate == nullptr (Qwen 3 / Qwen 2.5 — без attn gate) -> пропуск sigmoid(gate).
+        if (gate) {
+            float2 gf = __half22float2(reinterpret_cast<const __half2*>(gate)[q_off2 + lane]);
+            reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn((f0 * inv) / (1.0f + expf(-gf.x)), (f1 * inv) / (1.0f + expf(-gf.y)));
+        } else {
+            reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn(f0 * inv, f1 * inv);
+        }
     }
 }
 
@@ -1507,10 +1528,14 @@ __global__ void gated_attn_splitk_stage2_kernel(
 
     float inv_sum = (total_sum > 0.0f) ? (1.0f / total_sum) : 0.0f;
     size_t out_off = (static_cast<size_t>(b) * n_q_heads + q_h) * 128 + d;
-    float g_val = __half2float(gate[out_off]);
-    float sigmoid = 1.0f / (1.0f + expf(-g_val));
-
-    out[out_off] = __float2half(acc_val * inv_sum * sigmoid);
+    // v1.10: gate == nullptr (Qwen 3 / Qwen 2.5 — без attn gate) -> пропуск sigmoid(gate).
+    if (gate) {
+        float g_val = __half2float(gate[out_off]);
+        float sigmoid = 1.0f / (1.0f + expf(-g_val));
+        out[out_off] = __float2half(acc_val * inv_sum * sigmoid);
+    } else {
+        out[out_off] = __float2half(acc_val * inv_sum);
+    }
 }
 
 // ============================================================================
@@ -1608,8 +1633,14 @@ __global__ void gated_attn_batch_f16_ptr_kernel(
         #pragma unroll
         for (int w = 0; w < 8; ++w) if (s_sum[w] > 0.0f) { float c = exp2f((s_max[w] - m_all) * 1.44269504f); ts += s_sum[w] * c; f0 += s_out[w][lane].x * c; f1 += s_out[w][lane].y * c; }
         float inv = (ts > 0.0f) ? (1.0f / ts) : 0.0f;
-        float2 gf = __half22float2(reinterpret_cast<const __half2*>(gate)[q_off2 + lane]);
-        reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn((f0 * inv) / (1.0f + expf(-gf.x)), (f1 * inv) / (1.0f + expf(-gf.y)));
+        // v1.10: gate == nullptr (Qwen 3 / Qwen 2.5 — без attn gate) -> пропуск sigmoid(gate).
+        // Sibling-фикс: этот ptr-керн запускается в TP=2 decode-пути engine.hpp (use_ptr_kernels).
+        if (gate) {
+            float2 gf = __half22float2(reinterpret_cast<const __half2*>(gate)[q_off2 + lane]);
+            reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn((f0 * inv) / (1.0f + expf(-gf.x)), (f1 * inv) / (1.0f + expf(-gf.y)));
+        } else {
+            reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn(f0 * inv, f1 * inv);
+        }
     }
 }
 // ============================================================================
@@ -1797,25 +1828,38 @@ __global__ void fused_post_res_pre_norm_q8_kernel(
     __shared__ float s_sum[4];
     int tid = threadIdx.x, wave_id = tid >> 6, lane_id = tid & 63;
 
-    // Проход 1: RMSNorm по branch_out
-    float sq1 = 0.0f;
-    for (int i = tid; i < hidden_size; i += blockDim.x) {
-        float v = __half2float(branch_out[i]);
-        sq1 += v * v;
+    // v1.10: post_weight == nullptr (без post-attention norm, напр. Qwen) ->
+    // обычное сложение r = residual + branch_out, пропуская RMSNorm branch_out и post_weight.
+    float inv_rms1 = 0.0f;
+    if (post_weight != nullptr) {
+        // Проход 1: RMSNorm по branch_out
+        float sq1 = 0.0f;
+        for (int i = tid; i < hidden_size; i += blockDim.x) {
+            float v = __half2float(branch_out[i]);
+            sq1 += v * v;
+        }
+        for (int offset = 32; offset > 0; offset >>= 1) sq1 += __shfl_down(sq1, offset, 64);
+        if (lane_id == 0) s_sum[wave_id] = sq1;
+        __syncthreads();
+        if (tid == 0) s_sum[0] = rsqrtf((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / hidden_size + eps);
+        __syncthreads();
+        inv_rms1 = s_sum[0];
     }
-    for (int offset = 32; offset > 0; offset >>= 1) sq1 += __shfl_down(sq1, offset, 64);
-    if (lane_id == 0) s_sum[wave_id] = sq1;
-    __syncthreads();
-    if (tid == 0) s_sum[0] = rsqrtf((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / hidden_size + eps);
-    __syncthreads();
-    float inv_rms1 = s_sum[0];
 
-    // Проход 2: residual + branch_out * inv_rms1 * post_weight, затем RMSNorm по результату
+    // Проход 2: residual + branch_out (с post_weight-масштабом при наличии), затем RMSNorm по результату
     float sq2 = 0.0f;
-    for (int i = tid; i < hidden_size; i += blockDim.x) {
-        float r = __half2float(residual[i]) + __half2float(branch_out[i]) * inv_rms1 * post_weight[i];
-        residual[i] = __float2half(r);
-        sq2 += r * r;
+    if (post_weight != nullptr) {
+        for (int i = tid; i < hidden_size; i += blockDim.x) {
+            float r = __half2float(residual[i]) + __half2float(branch_out[i]) * inv_rms1 * post_weight[i];
+            residual[i] = __float2half(r);
+            sq2 += r * r;
+        }
+    } else {
+        for (int i = tid; i < hidden_size; i += blockDim.x) {
+            float r = __half2float(residual[i]) + __half2float(branch_out[i]);
+            residual[i] = __float2half(r);
+            sq2 += r * r;
+        }
     }
     for (int offset = 32; offset > 0; offset >>= 1) sq2 += __shfl_down(sq2, offset, 64);
     if (lane_id == 0) s_sum[wave_id] = sq2;
@@ -1864,7 +1908,7 @@ __global__ void fused_post_res_pre_norm_q8_kernel(
 // Слияние SwiGLU(gate, up) + квантование в BlockQ8W64 (1 волна = 1 блок из 64 элементов, 0 промежуточной памяти!)
 __global__ void fused_swiglu_quantize_q8_kernel(
     const __half* __restrict__ gate, const __half* __restrict__ up,
-    BlockQ8W64* __restrict__ out_q8, int cols
+    BlockQ8W64* __restrict__ out_q8, int cols, int act_mode
 ) {
     int tid = threadIdx.x;
     int wave_id = tid >> 6;
@@ -1877,7 +1921,14 @@ __global__ void fused_swiglu_quantize_q8_kernel(
     size_t off = (static_cast<size_t>(b) * num_blocks + blk) * 64 + lane;
     float g = __half2float(gate[off]);
     float u = __half2float(up[off]);
-    float val = (g / (1.0f + expf(-g))) * u;
+    // v1.10: act_mode 0 = SwiGLU (Muse/Qwen); 1 = GeGLU gelu_tanh (Gemma 3, ARCH_FFN_GEGLU).
+    float val;
+    if (act_mode == 0) {
+        val = (g / (1.0f + expf(-g))) * u;
+    } else {
+        float inner = 0.7978845608f * (g + 0.044715f * g * g * g);
+        val = 0.5f * g * (1.0f + tanhf(inner)) * u;
+    }
 
     float amax = fabsf(val);
     for (int o = 32; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_down(amax, o, 64));
@@ -2203,6 +2254,39 @@ __global__ void embed_lookup_rmsnorm_kernel(
     __syncthreads();
     float rms = s_red[0];
     for (int i = tid; i < cols; i += 256) dst[i] = __float2half(__half2float(src[i]) * rms);
+}
+
+// v1.10: ARCH_EMBD_SCALE_SQRT (Gemma 3) — lookup эмбеддингов без RMSNorm:
+// каждый элемент умножается на sqrt(hidden_size) (cols == hidden_size).
+__global__ void embed_scale_f16_kernel(
+    const __half* __restrict__ emb0, const __half* __restrict__ emb1,
+    const int* __restrict__ toks, __half* __restrict__ out,
+    int vocab_per_shard, int cols
+) {
+    int b = blockIdx.x, tid = threadIdx.x;
+    int tok = toks[b];
+    const __half* src = (tok < vocab_per_shard)
+        ? (emb0 + static_cast<size_t>(tok) * cols)
+        : (emb1 + static_cast<size_t>(tok - vocab_per_shard) * cols);
+    __half* dst = out + static_cast<size_t>(b) * cols;
+    float scale = sqrtf(static_cast<float>(cols));
+    for (int i = tid; i < cols; i += 256)
+        dst[i] = __float2half(__half2float(src[i]) * scale);
+}
+
+// v1.10: Qwen 2.5/3 — lookup эмбеддингов без нормализации/масштабирования (raw).
+__global__ void embed_lookup_raw_kernel(
+    const __half* __restrict__ emb0, const __half* __restrict__ emb1,
+    const int* __restrict__ toks, __half* __restrict__ out,
+    int vocab_per_shard, int cols
+) {
+    int b = blockIdx.x, tid = threadIdx.x;
+    int tok = toks[b];
+    const __half* src = (tok < vocab_per_shard)
+        ? (emb0 + static_cast<size_t>(tok) * cols)
+        : (emb1 + static_cast<size_t>(tok - vocab_per_shard) * cols);
+    __half* dst = out + static_cast<size_t>(b) * cols;
+    for (int i = tid; i < cols; i += 256) dst[i] = src[i];
 }
 
 // 2-Row High-Occupancy sdot4 GEMM: 1 wave64 = 2 строки W x до 4 токенов X (43.16 tok/s!)

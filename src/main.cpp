@@ -288,7 +288,11 @@ int main(int argc, char** argv) {
     }
 
     glimmer::GlimmerEngine engine;
-    engine.init(weights_dir, ctx_len);
+    // v1.10: init возвращает false при неудачной загрузке шардов (напр. head_dim != 128 — Gemma 4).
+    if (!engine.init(weights_dir, ctx_len)) {
+        fprintf(stderr, "[main] FATAL: engine init failed\n");
+        return 1;
+    }
 
     // === Server mode (OpenAI-compatible JSON + SSE streaming, поддержка --spec) ===
     if (port > 0) {

@@ -30,7 +30,7 @@ __global__ void fused_qkvg_2row_reg_kernel(const BlockQ4W64*, const BlockQ4W64*,
 
 __global__ void gemm_q4_q8_2row_reg_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
 __global__ void fused_qkvg_2row_reg_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ8W64*, __half*, __half*, __half*, __half*, int, int, int, int, int);
-__global__ void fused_swiglu_quantize_q8_kernel(const __half*, const __half*, BlockQ8W64*, int);
+__global__ void fused_swiglu_quantize_q8_kernel(const __half*, const __half*, BlockQ8W64*, int, int);  // v1.10: + act_mode (0=SwiGLU, 1=GeGLU); PP=2 всегда 0
 
 __global__ void gemm_q4_q8_sdot4_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
 __global__ void gemm_q4_q8_mmq_32x32_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
@@ -563,7 +563,7 @@ public:
                 hipLaunchKernelGGL(gemm_q4_q8_2row_pf8_kernel, dim3((INTERMEDIATE_SIZE + 7) / 8, (batch_size + 7) / 8), dim3(256), 0, streams[gpu],
                                    L.ffn_up, d_x_q8[gpu], d_up_mlp[gpu], INTERMEDIATE_SIZE, HIDDEN_SIZE, batch_size);
                 hipLaunchKernelGGL(fused_swiglu_quantize_q8_kernel, dim3((INTERMEDIATE_SIZE / 64 + 3) / 4, batch_size), dim3(256), 0, streams[gpu],
-                                   d_fact[gpu], d_up_mlp[gpu], d_fact_q8[gpu], INTERMEDIATE_SIZE);
+                                   d_fact[gpu], d_up_mlp[gpu], d_fact_q8[gpu], INTERMEDIATE_SIZE, 0);  // v1.10: act_mode=0 (SwiGLU, PP=2 Muse-only)
                 hipLaunchKernelGGL(gemm_q4_q8_2row_pf8_kernel, dim3((HIDDEN_SIZE + 7) / 8, (batch_size + 7) / 8), dim3(256), 0, streams[gpu],
                                    L.ffn_down, d_fact_q8[gpu], d_branch[gpu], HIDDEN_SIZE, INTERMEDIATE_SIZE, batch_size);
             } else {

@@ -140,8 +140,16 @@ public:
     }
 
     void init(int dev_id, int n_layers, int global_ctx_len) {
+        // v1.10: backward-compatible wrapper — использует дефолтный Muse-Glimmer cfg.
+        init(dev_id, n_layers, global_ctx_len, ModelConfig::default_muse_glimmer());
+    }
+
+    // v1.10: динамическая инициализация с явным ModelConfig (Qwen/Gemma/Muse).
+    void init(int dev_id, int n_layers, int global_ctx_len, const ModelConfig& cfg) {
         gpu_id = dev_id;
         max_global_ctx = global_ctx_len;
+        // v1.10: kv_heads_per_shard из cfg (Muse: 2/2=1, Qwen3-32B: 8/2=4, Gemma3-27B: 16/2=8).
+        kv_heads_per_shard = static_cast<int>(cfg.n_kv_heads) / 2;
         layers.resize(n_layers);
 
         GLIM_HIP_CHECK(hipSetDevice(gpu_id));
@@ -149,19 +157,18 @@ public:
 
         // Вычисляем количество страниц
         int max_pages_global = (max_global_ctx + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
-        int max_pages_swa = (SWA_WINDOW + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;  // 128 страниц
+        int swa_window = static_cast<int>(cfg.swa_window);  // v1.10: из cfg (Muse: 2048, Qwen: 0, Gemma3: 1024)
+        int max_pages_swa = (swa_window + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
 
         for (int i = 0; i < n_layers; ++i) {
-            layers[i].is_global = is_global_layer(i);
+            // v1.10: is_global из cfg.global_layer_mask (Muse: SSSG x13, Qwen: все global, Gemma3: смешанный).
+            layers[i].is_global = cfg.is_global(i);
             layers[i].max_pages_per_seq = layers[i].is_global ? max_pages_global : max_pages_swa;
-            layers[i].num_pages = layers[i].max_pages_per_seq;  // аллоцируем ровно столько
-            layers[i].max_slots = layers[i].is_global ? max_global_ctx : SWA_WINDOW;
-            // page_mask для ring-safe индексации: (1 << log2(max_pages_per_seq)) - 1.
-            // max_pages_per_seq всегда степень двойки (global: 8192 при 128K, swa: 128).
+            layers[i].num_pages = layers[i].max_pages_per_seq;
+            layers[i].max_slots = layers[i].is_global ? max_global_ctx : swa_window;
             layers[i].page_mask = layers[i].max_pages_per_seq - 1;
             layers[i].h_block_table.assign(layers[i].max_pages_per_seq, 0);
 
-            // v3.1.2: Per-layer page pool — инициализация свободных страниц [0, num_pages).
             layers[i].free_pages.clear();
             layers[i].ref_count.assign(layers[i].num_pages, 0);
             layers[i].lru_order.clear();
@@ -178,15 +185,12 @@ public:
             // одна смежная запись. Stride на (страницу, голову):
             //   16 слотов * 128 B (K int8) + 16 слотов * sizeof(__half2) (scales)
             //   = 2048 + 64 = 2112 байт.
-            // K и scales одной страницы лежат в смежной 2112-байтной записи
-            // (~4 КБ TLB на две соседние страницы) вместо scales в конце всего
-            // пула (десятки МБ от d_k_pool → TLB-промахи при чтении KV на 8K-128K).
             constexpr size_t PAGE_HEAD_STRIDE = 16 * HEAD_DIM + 16 * sizeof(__half2);  // 2112
             size_t bytes_kv_combined = static_cast<size_t>(layers[i].num_pages) * kv_heads_per_shard * PAGE_HEAD_STRIDE;
             int8_t* kv_combined = nullptr;
             GLIM_HIP_CHECK(hipMalloc(&kv_combined, bytes_kv_combined));
             layers[i].d_k_pool = kv_combined;
-            layers[i].d_scales = nullptr;  // v3.2.0: scales вплотную внутри страницы, отдельный указатель не нужен
+            layers[i].d_scales = nullptr;
             size_t bytes_v = static_cast<size_t>(layers[i].num_pages) * kv_heads_per_shard * KV_PAGE_SIZE * HEAD_DIM;
             GLIM_HIP_CHECK(hipMalloc(&layers[i].d_v_pool, bytes_v));
             GLIM_HIP_CHECK(hipMalloc(&layers[i].d_block_table, layers[i].max_pages_per_seq * sizeof(int)));
@@ -194,8 +198,8 @@ public:
             total_bytes += bytes_kv_combined + bytes_v;
         }
 
-        printf("[paged_kv] GPU%d allocated %.2f MB for %d layers (global_ctx=%d, swa=%d, page_size=%d)\n",
-               gpu_id, total_bytes / (1024.0 * 1024.0), n_layers, max_global_ctx, SWA_WINDOW, KV_PAGE_SIZE);
+        printf("[paged_kv] GPU%d allocated %.2f MB for %d layers (global_ctx=%d, swa=%d, page_size=%d, kv_heads=%d)\n",
+               gpu_id, total_bytes / (1024.0 * 1024.0), n_layers, max_global_ctx, swa_window, KV_PAGE_SIZE, kv_heads_per_shard);
     }
 
     inline int get_attn_len(int layer_idx) const {
