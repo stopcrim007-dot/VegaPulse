@@ -98,6 +98,7 @@ int main(int argc, char** argv) {
     bool use_spec = false;
     bool use_pp = false;
     int max_draft = 3;  // --max-draft <N>: окно DFlash-2 драфта (1..15), A/B без перекомпиляции
+    bool debug_nan = false;  // v1.40: --debug-nan — CPU-диагностика NaN/Inf в forward (embed/layer0/layer5/pre-LM-head)
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--weights") == 0 && i + 1 < argc) weights_dir = argv[++i];
@@ -108,6 +109,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--spec") == 0) use_spec = true;
         else if (std::strcmp(argv[i], "--pp") == 0) use_pp = true;
         else if (std::strcmp(argv[i], "--max-draft") == 0 && i + 1 < argc) max_draft = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--debug-nan") == 0) debug_nan = true;
     }
 
     if (max_draft < 1 || max_draft > 15) {
@@ -293,6 +295,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[main] FATAL: engine init failed\n");
         return 1;
     }
+    engine.debug_nan = debug_nan;  // v1.40: --debug-nan — CPU-диагностика NaN/Inf
 
     // === Server mode (OpenAI-compatible JSON + SSE streaming, поддержка --spec) ===
     if (port > 0) {

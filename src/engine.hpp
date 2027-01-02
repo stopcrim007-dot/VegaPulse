@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <cmath>
 #include "model_spec.hpp"
 #include "comm_b760.hpp"
 #include "kv_cache.hpp"
@@ -506,6 +507,28 @@ public:
         hipLaunchKernelGGL(gemv_q4_w64_kernel, dim3((rows + 3) / 4), dim3(256), 0, s, w, x, y, rows, cols);
     }
 
+    // v1.40: --debug-nan — CPU-диагностика NaN/Inf (первые 16 элементов hidden state
+    // на ключевых стадиях forward: embed / layer0 / layer5 / pre-LM-head). Включается
+    // флагом --debug-nan в vegapulse-cli; по умолчанию выключен (нулевой оверхед).
+    bool debug_nan = false;
+    void debug_check_nan(const char* stage, int d, const __half* buf, int n, hipStream_t stream) {
+        if (!debug_nan) return;
+        GLIM_HIP_CHECK(hipSetDevice(d));
+        GLIM_HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<__half> host(static_cast<size_t>(n));
+        GLIM_HIP_CHECK(hipMemcpy(host.data(), buf, n * sizeof(__half), hipMemcpyDeviceToHost));
+        int nan_cnt = 0, inf_cnt = 0;
+        float mn = 1e30f, mx = -1e30f;
+        for (int i = 0; i < n; ++i) {
+            float v = __half2float(host[static_cast<size_t>(i)]);
+            if (std::isnan(v)) ++nan_cnt;
+            else if (std::isinf(v)) ++inf_cnt;
+            else { if (v < mn) mn = v; if (v > mx) mx = v; }
+        }
+        fprintf(stderr, "[debug] stage=%s gpu=%d n=%d min=%.6g max=%.6g nan_cnt=%d inf_cnt=%d\n",
+                stage, d, n, mn, mx, nan_cnt, inf_cnt);
+    }
+
     int forward_token(int token_id) {
         // v1.7.2: begin_step — увеличивает host_gen на 104 и копирует step_base в d_step_gen
         comm.begin_step(streams);
@@ -553,6 +576,8 @@ public:
             GLIM_HIP_CHECK(hipSetDevice(d));
             GLIM_HIP_CHECK(hipMemcpyAsync(d_x[d], emb_buf.data(), hidden * sizeof(__half), hipMemcpyHostToDevice, streams[d]));
         }
+        // v1.40: --debug-nan — проверка эмбеддинга после embed_lookup.
+        debug_check_nan("embed", 0, d_x[0], 16, streams[0]);
 
         // v3.1.2: PagedKV — гарантировать страницы под позицию pos на ОБЕИХ GPU.
         // mapped_pages — член каждого инстанса (общий для prefill/decode/spec).
@@ -657,8 +682,16 @@ public:
                 hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(1), dim3(256), 0, streams[d],
                     d_ffn_sum[d], L.post_ffw_norm, d_x[d], nullptr, nullptr, hidden, eps, L.layer_output_scale);
             }
+            // v1.40: --debug-nan — проверка после слоя 0 (SWA) и слоя 5 (Global).
+            if (i == 0 || i == 5) {
+                char stage[32];
+                snprintf(stage, sizeof(stage), "layer%d_hd%d", i, cfg.eff_head_dim(i));
+                debug_check_nan(stage, 0, d_x[0], 16, streams[0]);
+            }
 
         }
+        // v1.40: --debug-nan — проверка финального residual перед LM Head.
+        debug_check_nan("pre_lmhead", 0, d_x[0], 16, streams[0]);
 
         for (int d = 0; d < 2; ++d) {
             GLIM_HIP_CHECK(hipSetDevice(d));

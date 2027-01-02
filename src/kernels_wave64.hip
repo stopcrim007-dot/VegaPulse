@@ -902,11 +902,19 @@ __global__ void qk_norm_rope_kv_batch_kernel(
             if (rope_pos < 32768) {
                 // v1.30: Gemma 4 rope_freqs — делитель inv_freq для Global-слоёв (nullptr = стандартный theta).
                 float inv_freq = powf(theta, -static_cast<float>(sub + lane * 2) / static_cast<float>(head_dim));
-                if (rope_freqs != nullptr) inv_freq /= rope_freqs[(sub + lane * 2) >> 1];
+                // v1.40: защита от 0/NaN/Inf в rope_freqs.weight (Gemma 4) — inv_freq/0 = Inf -> cosf(Inf) = NaN.
+                if (rope_freqs != nullptr) {
+                    float rf = rope_freqs[(sub + lane * 2) >> 1];
+                    inv_freq = (isfinite(rf) && rf > 0.0f) ? (inv_freq / rf) : 0.0f;
+                }
                 ang = static_cast<float>(rope_pos) * inv_freq;
             } else {
                 double inv_freq = pow(static_cast<double>(theta), -static_cast<double>(sub + lane * 2) / static_cast<double>(head_dim));
-                if (rope_freqs != nullptr) inv_freq /= static_cast<double>(rope_freqs[(sub + lane * 2) >> 1]);
+                // v1.40: защита от 0/NaN/Inf в rope_freqs.weight (Gemma 4).
+                if (rope_freqs != nullptr) {
+                    double rf = static_cast<double>(rope_freqs[(sub + lane * 2) >> 1]);
+                    inv_freq = (isfinite(rf) && rf > 0.0) ? (inv_freq / rf) : 0.0;
+                }
                 double ang_d = remainder(static_cast<double>(rope_pos) * inv_freq, 6.283185307179586);
                 ang = static_cast<float>(ang_d);
             }
@@ -1765,11 +1773,19 @@ __global__ void qk_norm_rope_kv_batch_ptr_kernel(
             if (rope_pos < 32768) {
                 // v1.30: Gemma 4 rope_freqs — делитель inv_freq для Global-слоёв (nullptr = стандартный theta).
                 float inv_freq = powf(theta, -static_cast<float>(sub + lane * 2) / static_cast<float>(head_dim));
-                if (rope_freqs != nullptr) inv_freq /= rope_freqs[(sub + lane * 2) >> 1];
+                // v1.40: защита от 0/NaN/Inf в rope_freqs.weight (Gemma 4) — inv_freq/0 = Inf -> cosf(Inf) = NaN.
+                if (rope_freqs != nullptr) {
+                    float rf = rope_freqs[(sub + lane * 2) >> 1];
+                    inv_freq = (isfinite(rf) && rf > 0.0f) ? (inv_freq / rf) : 0.0f;
+                }
                 ang = static_cast<float>(rope_pos) * inv_freq;
             } else {
                 double inv_freq = pow(static_cast<double>(theta), -static_cast<double>(sub + lane * 2) / static_cast<double>(head_dim));
-                if (rope_freqs != nullptr) inv_freq /= static_cast<double>(rope_freqs[(sub + lane * 2) >> 1]);
+                // v1.40: защита от 0/NaN/Inf в rope_freqs.weight (Gemma 4).
+                if (rope_freqs != nullptr) {
+                    double rf = static_cast<double>(rope_freqs[(sub + lane * 2) >> 1]);
+                    inv_freq = (isfinite(rf) && rf > 0.0) ? (inv_freq / rf) : 0.0;
+                }
                 double ang_d = remainder(static_cast<double>(rope_pos) * inv_freq, 6.283185307179586);
                 ang = static_cast<float>(ang_d);
             }
