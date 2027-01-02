@@ -40,13 +40,19 @@ enum GGMLTypeIDs {
     GGML_TYPE_F16 = 1,
     GGML_TYPE_Q4_0 = 2,
     GGML_TYPE_Q4_1 = 3,
-    GGML_TYPE_Q5_0 = 8,
-    GGML_TYPE_Q5_1 = 9,
-    GGML_TYPE_Q8_0 = 11,
-    GGML_TYPE_Q4_K = 14,
-    GGML_TYPE_Q5_K = 15,
-    GGML_TYPE_Q6_K = 16,
-    GGML_TYPE_BF16 = 29,
+    // v1.35: значения приведены в соответствие со спецификацией GGML (ggml.h,
+    // llama.cpp): Q5_0=6, Q5_1=7, Q8_0=8, Q4_K=12, Q5_K=13, Q6_K=14, BF16=30.
+    // Раньше здесь были неверные id (Q5_0=8, Q5_1=9, Q8_0=11, Q4_K=14, Q5_K=15,
+    // Q6_K=16, BF16=29) -> реальные Q4_K-матрицы (type 12) не совпадали с
+    // case GGML_TYPE_Q4_K и падали в default ("filling with zeros"), а type 11
+    // (настоящий Q3_K) ошибочно матчил case Q8_0.
+    GGML_TYPE_Q5_0 = 6,
+    GGML_TYPE_Q5_1 = 7,
+    GGML_TYPE_Q8_0 = 8,
+    GGML_TYPE_Q4_K = 12,
+    GGML_TYPE_Q5_K = 13,
+    GGML_TYPE_Q6_K = 14,
+    GGML_TYPE_BF16 = 30,
 };
 
 // v2.3.0: точный размер tensor-блока в GGUF по типу квантования.
