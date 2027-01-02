@@ -183,8 +183,8 @@ int main(int argc, char** argv) {
         printf("[perf] Prefill %zu tokens in %.2f ms -> %.2f tok/s\n", prompt_ids.size(), pf_ms, (prompt_ids.size() * 1000.0) / pf_ms);
         pp_engine.capture_hidden = false;
 
-        printf("\n=== Generating %d tokens (PP=2, 52 layers, %s) ===\n",
-               gen_tokens, use_spec ? "Speculative DFlash-2" : "bs=1");
+        printf("\n=== Generating %d tokens (PP=2, %d layers, %s) ===\n",
+               gen_tokens, glimmer::NUM_LAYERS, use_spec ? "Speculative DFlash-2" : "bs=1");
         double decode_ms = 0.0;
         int generated = 0, spec_steps = 0;
 
@@ -861,8 +861,8 @@ int main(int argc, char** argv) {
     printf("[perf] Prefill %zu tokens in %.2f ms -> %.2f tok/s\n", prompt_ids.size(), pf_ms, prompt_ids.size() * 1000.0 / pf_ms);
 
     // 2. Decode генерация (bs=1 или Speculative DFlash-2)
-    printf("\n=== Generating %d tokens (TP=2, 52 layers, %s) ===\n",
-           gen_tokens, use_spec ? "Speculative DFlash-2" : "bs=1");
+    printf("\n=== Generating %d tokens (TP=2, %d layers, %s) ===\n",
+           gen_tokens, engine.num_layers, use_spec ? "Speculative DFlash-2" : "bs=1");
     double decode_ms = 0.0;
     int generated = 0;
     int spec_steps = 0;

@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v1.40](https://img.shields.io/badge/Release-v1.40-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.40) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v1.45](https://img.shields.io/badge/Release-v1.45-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.45) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -16,15 +16,13 @@ Built in the paradigm of **AI-assisted systems engineering**: strict architectur
 
 ---
 
-### 🆕 v1.00 — Universal `ModelConfig` (`.glim` v2): infrastructure for Qwen 2.5/3 & Gemma 3
+### 🛠 v1.45 — Gemma 4 31B: template gated_attn_batch_f16<NSUB> for full 256/512 head_dim & clean up README changelog order
 
-* **Universal `ModelConfig`** (exactly **128 bytes**, `.glim` v2, `static_assert`-verified): `ArchFlags` (8 architecture flags — `ATTN_GATE` / `POST_NORM` / `QK_NORM` / `FFN_GEGLU` / `EMBD_RMSNORM` / `EMBD_SCALE_SQRT` / `NORM_PLUS1` / `QKV_BIAS`) + dimensions / RoPE / norm / logit params + `global_layer_mask` (u64) — a single description for **Muse-Glimmer-30B**, **Qwen 2.5/3 (32B)** and **Gemma 3 (27B)** without recompiling the engine.
-* **`gguf2glim` converter → `.glim` v2**: extracts the architecture from GGUF KV metadata (`general.architecture`, `*.embedding_length`, `*.feed_forward_length`, `*.block_count`, `*.attention.head_count[_kv]`, `*.attention.key_length`, `*.rope.freq_base`, `*.attention.sliding_window`, `*.attention.layer_norm_rms_epsilon`, `*.final_logit_softcapping`, `*.logit_scale`) and auto-builds `ModelConfig` — Qwen → all layers Global, no SWA (Qwen 3 adds `QK_NORM`); Gemma 3 → `GeGLU` + `5:1` SWA pattern (`(i%6)==5`) + norm stored as `w−1`; unknown/Muse → verified defaults. **Backward compatible** with `.glim` v1 (Muse-Glimmer).
-* **Engine**: `GlimmerEngine` now reads `.glim` v2 (`ModelConfig` loaded from the header block); the **v1 (Muse-Glimmer) path is untouched** — 100% backward compatible, all 5 targets `BUILD_EXIT=0`.
-* **Status / scope:** converter + universal config + v2-loading foundation — **done & build-verified**. The **full forward-pass dispatch** (GEMM / Attention / FFN dimensions driven by `cfg.*`, `GeGLU`, `gate==nullptr`, conditional logit soft-cap) needed to actually *run* Qwen / Gemma is **in progress** and requires on-hardware verification (2× MI50); the engine currently runs **Muse-Glimmer (v1)** exactly as before.
+* **Fix:** Templated `gated_attn_batch_f16_kernel` and `gated_attn_batch_f16_ptr_kernel` to support `head_dim = 256 / 512` (NSUB=2/4). Replaced scalar `a0/a1` accumulators with `float[NSUB]` and LDS `s_out[8][64]` with `s_out[8][NSUB*64]` to prevent uninitialized activations for `seq_max <= 2048`. Fixed host-side dispatchers and updated calls in `engine.hpp` and `pp_engine.hpp`.
+* **Docs:** Cleaned up changelog for chronological order and fixed versioning.
+* **Build:** 5 targets `BUILD_EXIT=0`. Muse-Glimmer bit-identical to v1.40.
 
 ---
-
 ### 🤖 Real-World IDE Agent Benchmark (Cline / Roo Code, Head-to-Head vs `llama-muse`)
 
 Direct comparison on a single rig (2× AMD Instinct MI50 / Radeon Pro VII, B760 without P2P) over a real two-step IDE agent loop (OpenAI SSE streaming, ~`2 519` tokens of C++20/HIP code), plus `4K–16K` agent working-window scaling:
@@ -39,33 +37,6 @@ Direct comparison on a single rig (2× AMD Instinct MI50 / Radeon Pro VII, B760 
 
 * **Stack & binary:** a single self-contained C++20/HIP binary of **`748 KB`** — no Python / PyTorch / llama.cpp — with native `reasoning_content` / `content` separation over SSE for IDE agents (Cline, Roo Code, Continue, OpenCode).
 * **Agent workflow:** the block `PagedKVCache` (`Scales-in-Page` `2112 B`) turns every subsequent dialogue step into a **~0.35 s** warm response (`98.3%` block prefix cache hit, `154/158` pages), while the `4K–16K` working window runs at **`33.71–46.62 tok/s`** — faster than `llama-muse` at every context length.
-
----
-
-### 🆕 v1.3.0 — Faster Speculative Step & Zero-CPU DFlash-2 Pipeline
-
-* **14.6% faster speculative step** (52-layer target + DFlash-2 drafter): **`56.0 ms → 47.8 ms`**, peaking at **`51.46–53.11 tok/s`** on 128-token generations.
-* **Zero-CPU DFlash-2 pipeline, fully in VRAM:** `anchor_on_dev` (device-resident anchor embedding, no host `memcpy`), `encode_inject_dev` (fused encode+inject on-GPU, no `hipStreamSynchronize`), and batched `encode_inject_batch_dev` for accepted drafts — the same zero-CPU path now drives the HTTP server (`--port`).
-* **Prefill & FFN speedups:** `rocBLAS` FP16 GEMM on prefill chunks (`count >= 32`), the fused `fused_swiglu_quantize_q8_kernel`, and bitwise slot masks (`t & (max_slots-1)`) in Flash-Decoding attention.
-* **Hard-won invariants:** avoid `-funsafe-math-optimizations` (inexact `expf`/`rsqrtf` collapse DFlash-2 acceptance from `3.00` to ~`2.10` tok/step); stay within the `batch_size = 4` `2row_reg` tile on `gfx906` (larger tiles spill VGPRs and regress); cross-device HIP Graph capture stays off on ROCm 6.0 (single-`hipGraphExec_t` memory faults) in favor of direct kernel launch.
-
----
-
-### 🆕 v1.4.0 — 56.58 tok/s, 36B Aligned Q4_W64, Fused Inter-Layer Norm+Q8, Single-GPU DFlash HIP Graph
-
-* **New peak decode record: `56.58 tok/s`** (`17.67 ms/tok`, `2.61 tok/step`, **+49.3% faster** than baseline `llama.cpp` @ `37.9 tok/s`).
-* **36-byte aligned `BlockQ4W64` in VRAM** during `.glim` load: disk format stays 34 bytes (`BlockQ4W64Disk`), but weights are unpacked to 36-byte `BlockQ4W64` with `uint16_t pad` for single `global_load_dword` (32-bit) reads instead of paired 16-bit `global_load_ushort` — better HBM2 coalescing on `gfx906`.
-* **Fused inter-layer Norm+Q8 (`fused_post_res_pre_norm_q8_kernel`):** merges `post_attn_norm + ffn_norm + Q8` within a layer and `post_ffw_norm(i) + attn_norm(i+1) + Q8` across layers `0..50` — saves **154 kernel launches** and **154 HBM2 passes** per speculative step.
-* **Accelerated `DFlash-2` drafter on `GPU0`:** offline quantization of conv matrices (`attn_conv_proj`, `ffn_conv_proj`) and `selector_hidden` to `Q8_W64` (`sdot4`), plus single-GPU `HIP Graph` capture for 5 drafter layers (`g_draft_exec[17]` cache, `d_pos_info` on GPU0).
-
----
-
-### 🆕 v0.20 — Dynamic Verify Batch (No `bs=1` Fallback Stall) + Scales-in-Page TLB Locality
-
-* **Soft dynamic verification batch (`Dynamic Verify Batch`, `src/main.cpp`):** the hard `fallback_rem = 16` branch (full drafter disable for 16 steps of `bs=1` + a separate `encode_inject_dev`, which sharply dropped `tok/step` on long contexts) is removed from the `TP=2` speculative loops (server and CLI). Instead, the adaptive draft depth `cur_max_draft` is computed every step from the EMA efficiency `acc_ema`: `< 1.35f → 1` (`batch = 2`), `< 1.75f → min(max_draft, 2)` (`batch = 3`), otherwise `max_draft` (`batch = 4`); `acc_ema = 0.85f·acc_ema + 0.15f·n_acc` is updated continuously with no reset to `bs=1`. On `gfx906`, `batch = 2, 3, 4` use the same 1-tile `2row_reg` kernel, but under low predictability compute is spent only on the first draft token while still allowing 2 tokens to be accepted per step.
-* **`Scales-in-Page` — scales locality at the 4 KB page boundary (`src/kv_cache.hpp`, `src/kernels_wave64.hip`):** in `PagedKVCache`, K and the scales of each physical page are merged into one contiguous record — per-(page, head) stride = `16·128 B (K int8) + 16·sizeof(__half2) (scales) = 2048 + 64 = 2112 bytes`. The kernels `qk_norm_rope_kv_batch_kernel`, `gated_attn_batch_f16_kernel`, and `gated_attn_splitk_uint2_stage1_kernel` read K at `k_cache + (phys_page·n_kv_heads + kv_h)·2112 + slot·128` and the scale (`__half2`) at `... + 2048 + slot·4` when `block_table != nullptr`; the legacy `PP=2` path (`block_table == nullptr`) keeps the old formula (`k_cache + th·128`). The `d_v_pool` layout is unchanged. K and scales of one page now sit in a contiguous ~2 KB record (two adjacent pages ≈ 4 KB TLB) instead of scales living at the very end of the whole pool (tens of MB from `d_k_pool`) — eliminating TLB misses on KV reads at 8K–128K contexts.
-* **Hardware-confirmed numbers (v0.20, 2× AMD Instinct MI50 / Radeon Pro VII, B760 `PCIe x16 + x4`, owner run):** Decode peak (ctx=17) — **53.97–56.58 tok/s** (`17.67–18.53 ms/tok`, spec step `45.7 ms`, **+48% faster** than baseline `llama.cpp` @ `37.9 tok/s`); Decode @ 4K — **30.64–33.21 tok/s** (`32.64 ms/tok`, `Scales-in-Page` + `Dynamic Verify Batch`); Decode @ 8K — **32.06 tok/s** (`31.19 ms/tok`, `uint2 FP32-Q Split-K` + `Scales-in-Page` — **faster than `llama-muse` @ `31.50 tok/s`** on the same rig); Prefill @ 4K — **208.95 tok/s** (`19.60 s`, `32×32 LDS MMQ sdot4`); Prefill @ 8K — **181.96 tok/s** (`45.02 s`). `PagedKVCache` + Block Prefix Cache: 16-token pages with `Scales-in-Page` (`2112` B/head/page), **97.2%** hit rate (`22/23` pages reused).
-* **All 5 targets: BUILD_EXIT=0**, kernels **VGPR ≤ 52, ScratchSize = 0, 0 spill** (`qk_norm_rope_kv_batch` — 33 VGPR, `gated_attn_batch_f16` — 35 VGPR, `gated_attn_splitk_uint2_stage1` — 51 VGPR; the splitk kernel uses 32-bit paged offsets to stay within the register budget).
 
 ---
 
@@ -135,13 +106,16 @@ Direct comparison on a single rig (2× AMD Instinct MI50 / Radeon Pro VII, B760 
 
 ### 🛠 v1.05 — ModelConfig v2 SWA/Global Head Dims, Gemma 4 Parser, GeGLU Kernel
 
-* **`ModelConfig` v2:** `head_dim_swa`/`n_kv_heads_swa` (sizeof=128 kept) + `eff_head_dim()`/`eff_n_kv_heads()`; `gguf2glim` Gemma 4 branch (head_dim 256/516 — deferred to v1.15); `geglu_mul_f16_kernel`; `MAX_LAYERS` 52→64. All 5 targets BUILD_EXIT=0, 0 spill.
+* **`ModelConfig` v2:** `head_dim_swa`/`n_kv_heads_swa` (sizeof=128 kept) + `eff_head_dim()`/`eff_n_kv_heads()`; `gguf2glim` Gemma 4 branch (head_dim 256/512 — deferred to v1.15); `geglu_mul_f16_kernel`; `MAX_LAYERS` 52→64. All 5 targets BUILD_EXIT=0, 0 spill.
 
 ---
 
-### 🛠 v1.00 — Universal ModelConfig (`.glim` v2) + gguf2glim for Qwen 2.5/3, Gemma 3, Muse-Glimmer
+### 🆕 v1.00 — Universal `ModelConfig` (`.glim` v2): infrastructure for Qwen 2.5/3 & Gemma 3
 
-* **`ModelConfig` exactly 128 B** (`enum ArchFlags` + `static_assert`) + `default_muse_glimmer()`; `gguf2glim` writes `.glim` v2 (ModelConfig after GlimHeader); `engine.hpp` reads cfg when `header.version==2` (v1 path unchanged — Muse compatible). All 5 targets BUILD_EXIT=0.
+* **Universal `ModelConfig`** (exactly **128 bytes**, `.glim` v2, `static_assert`-verified): `ArchFlags` (8 architecture flags — `ATTN_GATE` / `POST_NORM` / `QK_NORM` / `FFN_GEGLU` / `EMBD_RMSNORM` / `EMBD_SCALE_SQRT` / `NORM_PLUS1` / `QKV_BIAS`) + dimensions / RoPE / norm / logit params + `global_layer_mask` (u64) — a single description for **Muse-Glimmer-30B**, **Qwen 2.5/3 (32B)** and **Gemma 3 (27B)** without recompiling the engine.
+* **`gguf2glim` converter → `.glim` v2**: extracts the architecture from GGUF KV metadata (`general.architecture`, `*.embedding_length`, `*.feed_forward_length`, `*.block_count`, `*.attention.head_count[_kv]`, `*.attention.key_length`, `*.rope.freq_base`, `*.attention.sliding_window`, `*.attention.layer_norm_rms_epsilon`, `*.final_logit_softcapping`, `*.logit_scale`) and auto-builds `ModelConfig` — Qwen → all layers Global, no SWA (Qwen 3 adds `QK_NORM`); Gemma 3 → `GeGLU` + `5:1` SWA pattern (`(i%6)==5`) + norm stored as `w−1`; unknown/Muse → verified defaults. **Backward compatible** with `.glim` v1 (Muse-Glimmer).
+* **Engine**: `GlimmerEngine` now reads `.glim` v2 (`ModelConfig` loaded from the header block); the **v1 (Muse-Glimmer) path is untouched** — 100% backward compatible, all 5 targets `BUILD_EXIT=0`.
+* **Status / scope:** converter + universal config + v2-loading foundation — done & build-verified. The initial foundation `.glim v2` from `v1.00` is fully completed in `v1.10–v1.45` (support for Qwen 2.5/3 32B, Gemma 3 27B, Gemma 4 31B and Muse-Glimmer-30B).
 
 ---
 
@@ -278,6 +252,33 @@ Direct comparison on a single rig (2× AMD Instinct MI50 / Radeon Pro VII, B760 
 
 ---
 
+### 🆕 v1.4.0 — 56.58 tok/s, 36B Aligned Q4_W64, Fused Inter-Layer Norm+Q8, Single-GPU DFlash HIP Graph
+
+* **New peak decode record: `56.58 tok/s`** (`17.67 ms/tok`, `2.61 tok/step`, **+49.3% faster** than baseline `llama.cpp` @ `37.9 tok/s`).
+* **36-byte aligned `BlockQ4W64` in VRAM** during `.glim` load: disk format stays 34 bytes (`BlockQ4W64Disk`), but weights are unpacked to 36-byte `BlockQ4W64` with `uint16_t pad` for single `global_load_dword` (32-bit) reads instead of paired 16-bit `global_load_ushort` — better HBM2 coalescing on `gfx906`.
+* **Fused inter-layer Norm+Q8 (`fused_post_res_pre_norm_q8_kernel`):** merges `post_attn_norm + ffn_norm + Q8` within a layer and `post_ffw_norm(i) + attn_norm(i+1) + Q8` across layers `0..50` — saves **154 kernel launches** and **154 HBM2 passes** per speculative step.
+* **Accelerated `DFlash-2` drafter on `GPU0`:** offline quantization of conv matrices (`attn_conv_proj`, `ffn_conv_proj`) and `selector_hidden` to `Q8_W64` (`sdot4`), plus single-GPU `HIP Graph` capture for 5 drafter layers (`g_draft_exec[17]` cache, `d_pos_info` on GPU0).
+
+---
+
+### 🆕 v1.3.0 — Faster Speculative Step & Zero-CPU DFlash-2 Pipeline
+
+* **14.6% faster speculative step** (52-layer target + DFlash-2 drafter): **`56.0 ms → 47.8 ms`**, peaking at **`51.46–53.11 tok/s`** on 128-token generations.
+* **Zero-CPU DFlash-2 pipeline, fully in VRAM:** `anchor_on_dev` (device-resident anchor embedding, no host `memcpy`), `encode_inject_dev` (fused encode+inject on-GPU, no `hipStreamSynchronize`), and batched `encode_inject_batch_dev` for accepted drafts — the same zero-CPU path now drives the HTTP server (`--port`).
+* **Prefill & FFN speedups:** `rocBLAS` FP16 GEMM on prefill chunks (`count >= 32`), the fused `fused_swiglu_quantize_q8_kernel`, and bitwise slot masks (`t & (max_slots-1)`) in Flash-Decoding attention.
+* **Hard-won invariants:** avoid `-funsafe-math-optimizations` (inexact `expf`/`rsqrtf` collapse DFlash-2 acceptance from `3.00` to ~`2.10` tok/step); stay within the `batch_size = 4` `2row_reg` tile on `gfx906` (larger tiles spill VGPRs and regress); cross-device HIP Graph capture stays off on ROCm 6.0 (single-`hipGraphExec_t` memory faults) in favor of direct kernel launch.
+
+---
+
+### 🆕 v0.20 — Dynamic Verify Batch (No `bs=1` Fallback Stall) + Scales-in-Page TLB Locality
+
+* **Soft dynamic verification batch (`Dynamic Verify Batch`, `src/main.cpp`):** the hard `fallback_rem = 16` branch (full drafter disable for 16 steps of `bs=1` + a separate `encode_inject_dev`, which sharply dropped `tok/step` on long contexts) is removed from the `TP=2` speculative loops (server and CLI). Instead, the adaptive draft depth `cur_max_draft` is computed every step from the EMA efficiency `acc_ema`: `< 1.35f → 1` (`batch = 2`), `< 1.75f → min(max_draft, 2)` (`batch = 3`), otherwise `max_draft` (`batch = 4`); `acc_ema = 0.85f·acc_ema + 0.15f·n_acc` is updated continuously with no reset to `bs=1`. On `gfx906`, `batch = 2, 3, 4` use the same 1-tile `2row_reg` kernel, but under low predictability compute is spent only on the first draft token while still allowing 2 tokens to be accepted per step.
+* **`Scales-in-Page` — scales locality at the 4 KB page boundary (`src/kv_cache.hpp`, `src/kernels_wave64.hip`):** in `PagedKVCache`, K and the scales of each physical page are merged into one contiguous record — per-(page, head) stride = `16·128 B (K int8) + 16·sizeof(__half2) (scales) = 2048 + 64 = 2112 bytes`. The kernels `qk_norm_rope_kv_batch_kernel`, `gated_attn_batch_f16_kernel`, and `gated_attn_splitk_uint2_stage1_kernel` read K at `k_cache + (phys_page·n_kv_heads + kv_h)·2112 + slot·128` and the scale (`__half2`) at `... + 2048 + slot·4` when `block_table != nullptr`; the legacy `PP=2` path (`block_table == nullptr`) keeps the old formula (`k_cache + th·128`). The `d_v_pool` layout is unchanged. K and scales of one page now sit in a contiguous ~2 KB record (two adjacent pages ≈ 4 KB TLB) instead of scales living at the very end of the whole pool (tens of MB from `d_k_pool`) — eliminating TLB misses on KV reads at 8K–128K contexts.
+* **Hardware-confirmed numbers (v0.20, 2× AMD Instinct MI50 / Radeon Pro VII, B760 `PCIe x16 + x4`, owner run):** Decode peak (ctx=17) — **53.97–56.58 tok/s** (`17.67–18.53 ms/tok`, spec step `45.7 ms`, **+48% faster** than baseline `llama.cpp` @ `37.9 tok/s`); Decode @ 4K — **30.64–33.21 tok/s** (`32.64 ms/tok`, `Scales-in-Page` + `Dynamic Verify Batch`); Decode @ 8K — **32.06 tok/s** (`31.19 ms/tok`, `uint2 FP32-Q Split-K` + `Scales-in-Page` — **faster than `llama-muse` @ `31.50 tok/s`** on the same rig); Prefill @ 4K — **208.95 tok/s** (`19.60 s`, `32×32 LDS MMQ sdot4`); Prefill @ 8K — **181.96 tok/s** (`45.02 s`). `PagedKVCache` + Block Prefix Cache: 16-token pages with `Scales-in-Page` (`2112` B/head/page), **97.2%** hit rate (`22/23` pages reused).
+* **All 5 targets: BUILD_EXIT=0**, kernels **VGPR ≤ 52, ScratchSize = 0, 0 spill** (`qk_norm_rope_kv_batch` — 33 VGPR, `gated_attn_batch_f16` — 35 VGPR, `gated_attn_splitk_uint2_stage1` — 51 VGPR; the splitk kernel uses 32-bit paged offsets to stay within the register budget).
+
+---
+
 ### v3.1.3 — Register-Cached `phys_page` in Paged Attention Loops, Correct `rollback` for `mapped_pages`
 
 * **Register cache for `phys_page` in paged attention:** `gated_attn_batch_f16_kernel` (step `t += 8` with 16-token pages → `logical_page` changes only every 2 iterations) and `gated_attn_splitk_uint2_stage1_kernel` (4 consecutive wave slots share page `t_base >> 4` in 75% of cases) now cache `block_table[logical_page]` in two registers (`cached_lp`/`cached_phys`) — repeated global-memory reads in the inner KV loop are replaced by register hits.
@@ -386,7 +387,7 @@ Direct comparison on a single rig (2× AMD Instinct MI50 / Radeon Pro VII, B760 
 
 ### 📊 Reproducible Benchmarks (Dual AMD Radeon Pro VII, `gfx906`, 32 GB HBM2)
 
-| Mode / Workload | Baseline (`v0.1`) | Current Release (`v0.85`) | Speedup / Notes |
+| Mode / Workload | Baseline (`v0.1`) | Muse-Glimmer Baseline (`v0.85` / `v1.45`) | Speedup / Notes |
 | :--- | :---: | :---: | :--- |
 | **Decode (`TP=2` + DFlash-2 `--spec`, peak ctx=17)** | `19.25 tok/s` | **`51.62–56.58 tok/s`** (`17.67–19.37 ms/tok`) | **+48%** faster than baseline `llama.cpp` @ `37.9 tok/s` |
 | **Decode @ 4K (`4 096 tok`)** | — | **`46.62 tok/s`** (`21.45 ms/tok`, `2.72 tok/step`) | **+48.4%** faster than `llama-muse` (`31.42 tok/s`) on same rig |
@@ -488,6 +489,8 @@ g++ -O3 -std=c++20 -pthread tools/gguf2glim.cpp -o build/gguf2glim
 - **Tokenizer export** — Writes `vocab.bin` and `merges.bin` in exact format expected by `GlimmerTokenizer::load`
 - **TP=2 / PP=2 support** — Splits tensors for tensor or pipeline parallelism
 - **Multithreaded** — Parallel dequantization and quantization with `std::thread`
+- **`.glim` v2 header generation** — writes the 128-byte `ModelConfig` header (architecture, per-layer QKV/FFN dims, SWA/Global pattern, quantization metadata)
+- **Gemma 4 support** — `Unified KV` (attn_k→attn_v duplication for Global layers), `Q4_K`/`Q5_K`/`Q6_K` dequantization, per-layer QKV dims (256/512), `layer_output_scale`
 
 ### Limitations
 

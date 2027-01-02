@@ -21,9 +21,9 @@ namespace glimmer {
 // ============================================================================
 
 __global__ void swiglu_mul_f16_kernel(const __half*, const __half*, __half*, int);
-// v1.15: qk_norm_rope_kv_batch_kernel теперь шаблон (NSUB) — лонч через диспетчер
-// glimmer_launch_qk_norm_rope_kv_batch / _ptr (объявлены в engine.hpp).
-__global__ void gated_attn_batch_f16_kernel(const __half*, const int8_t*, const int8_t*, const __half*, __half*, int, int, int, int, const int*, int, int, int);
+// v1.15/v1.45: qk_norm_rope_kv_batch_kernel и gated_attn_batch_f16_kernel теперь шаблоны (NSUB) —
+// лонч через диспетчеры glimmer_launch_qk_norm_rope_kv_batch / _ptr и
+// glimmer_launch_gated_attn_batch_f16 / _ptr (объявлены в engine.hpp).
 
 __global__ void quantize_f16_to_q8_w64_kernel(const __half*, BlockQ8W64*, int);
 __global__ void gemm_q4_q8_2row_reg_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
@@ -412,7 +412,7 @@ public:
             return e != nullptr && std::atoi(e) == 1;
         }();
         if (no_splitk || batch_size >= 32 || seq_max <= 2048) {
-            hipLaunchKernelGGL(gated_attn_batch_f16_kernel,
+            glimmer_launch_gated_attn_batch_f16(
                 dim3(NUM_HEADS, batch_size), dim3(512), 0, stream,
                 q, k_cache, v_cache, gate, out, NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots, nullptr, 0, HEAD_DIM, 16 * HEAD_DIM + 16 * static_cast<int>(sizeof(__half2)));
             return;
@@ -498,7 +498,7 @@ public:
                 glimmer_launch_qk_norm_rope_kv_batch_ptr(dim3(NUM_HEADS + NUM_KV_HEADS, batch_size), dim3(64), 0, streams[gpu],
                                   d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, reinterpret_cast<int8_t*>(K.layers[li].d_k), reinterpret_cast<int8_t*>(K.layers[li].d_v),
                                   d_pos_pp[gpu], NUM_HEADS, NUM_KV_HEADS, max_slots, ROPE_THETA, RMS_EPS, HEAD_DIM, 16 * HEAD_DIM + 16 * static_cast<int>(sizeof(__half2)), HEAD_DIM, nullptr, false);  // v1.30: Muse — rope_freqs/V-Norm выкл
-                hipLaunchKernelGGL(gated_attn_batch_f16_ptr_kernel, dim3(NUM_HEADS, batch_size), dim3(512), 0, streams[gpu],
+                glimmer_launch_gated_attn_batch_f16_ptr(dim3(NUM_HEADS, batch_size), dim3(512), 0, streams[gpu],
                                    d_q[gpu], reinterpret_cast<const int8_t*>(K.layers[li].d_k), reinterpret_cast<const int8_t*>(K.layers[li].d_v), d_gate[gpu], d_attn_act[gpu],
                                    d_pos_pp[gpu], NUM_HEADS, NUM_KV_HEADS, max_slots, HEAD_DIM, 16 * HEAD_DIM + 16 * static_cast<int>(sizeof(__half2)));
             } else {

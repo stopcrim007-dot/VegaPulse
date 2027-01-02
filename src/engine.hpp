@@ -85,9 +85,10 @@ __global__ void swiglu_mul_f16_kernel(const __half*, const __half*, __half*, int
 __global__ void geglu_mul_f16_kernel(const __half*, const __half*, __half*, int);  // v1.05 GeGLU (Gemma)
 // v1.15: шаблонные ядра внимания лончатся через хост-диспетчеры по head_dim (NSUB=1/2/4).
 void glimmer_launch_qk_norm_rope_kv_batch(dim3, dim3, size_t, hipStream_t, __half*, __half*, const __half*, const float*, const float*, int8_t*, int8_t*, int, int, int, int, int, float, float, const int*, int, int, int, int, const float*, bool);
-__global__ void gated_attn_batch_f16_kernel(const __half*, const int8_t*, const int8_t*, const __half*, __half*, int, int, int, int, const int*, int, int, int);
+// v1.45: gated_attn_batch_f16_kernel/_ptr_kernel — шаблоны по NSUB (head_dim/128); лонч через диспетчеры по head_dim.
+void glimmer_launch_gated_attn_batch_f16(dim3, dim3, size_t, hipStream_t, const __half*, const int8_t*, const int8_t*, const __half*, __half*, int, int, int, int, const int*, int, int, int);
 void glimmer_launch_qk_norm_rope_kv_batch_ptr(dim3, dim3, size_t, hipStream_t, __half*, __half*, const __half*, const float*, const float*, int8_t*, int8_t*, const int*, int, int, int, float, float, int, int, int, const float*, bool);
-__global__ void gated_attn_batch_f16_ptr_kernel(const __half*, const int8_t*, const int8_t*, const __half*, __half*, const int*, int, int, int, int, int);
+void glimmer_launch_gated_attn_batch_f16_ptr(dim3, dim3, size_t, hipStream_t, const __half*, const int8_t*, const int8_t*, const __half*, __half*, const int*, int, int, int, int, int);
 __global__ void gated_attn_splitk_sdot4_stage1_kernel(const __half*, const __half*, const __half*, float*, float*, float*, int, int, int, int, int);
 void glimmer_launch_gated_attn_splitk_uint2_stage1(dim3, dim3, size_t, hipStream_t, const __half*, const int8_t*, const int8_t*, float*, float*, float*, int, int, int, int, int, const int*, int, int, int);
 __global__ void gated_attn_splitk_stage2_kernel(const float*, const float*, const float*, const __half*, __half*, int, int, int);
@@ -182,7 +183,7 @@ public:
         // для Prefill (batch_size >= 32) и короткого контекста / всех 39 SWA-слоёв (seq_max <= 2048).
         // v2.0.2: A/B тест на 5146 токенах кода доказал, что sdot4 Split-K быстрее char2 на +14% (22.70 vs 19.93 tok/s)
         if (no_splitk || batch_size >= 32 || seq_max <= 2048) {
-            hipLaunchKernelGGL(gated_attn_batch_f16_kernel,
+            glimmer_launch_gated_attn_batch_f16(
                 dim3(n_q, batch_size), dim3(512), 0, stream,
                 q, k_cache, v_cache, gate, out, n_q, n_kv, attn_len_base, max_slots, block_table, page_mask, head_dim, page_head_stride);
             return;
@@ -1148,7 +1149,7 @@ public:
                         // v1.15: head_dim/page_head_stride из cfg (суб-блочное внимание 128/256/512).
                         // v1.20: rd — Proportional RoPE (вращение только sub < rd).
                         glimmer_launch_qk_norm_rope_kv_batch_ptr(dim3(n_q + n_kv_i, batch_size), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, d_cur_pos[d], n_q, n_kv_i, max_slots, cfg.is_global(i) ? cfg.rope_theta : cfg.rope_theta_swa, eps, hd, phs, rd, cfg.is_global(i) ? shards[d].rope_freqs : nullptr, cfg.has(ARCH_V_NORM));
-                        hipLaunchKernelGGL(gated_attn_batch_f16_ptr_kernel, dim3(n_q, batch_size), dim3(512), 0, streams[d], d_q_batch[d], kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, has_gate ? d_gate_batch[d] : nullptr, d_attn_act_batch[d], d_cur_pos[d], n_q, n_kv_i, max_slots, hd, phs);
+                        glimmer_launch_gated_attn_batch_f16_ptr(dim3(n_q, batch_size), dim3(512), 0, streams[d], d_q_batch[d], kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, has_gate ? d_gate_batch[d] : nullptr, d_attn_act_batch[d], d_cur_pos[d], n_q, n_kv_i, max_slots, hd, phs);
                     } else {
                         glimmer_launch_qk_norm_rope_kv_batch(dim3(n_q + n_kv_i, batch_size), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, n_q, n_kv_i, verify_pos, write_slot_base, max_slots, cfg.is_global(i) ? cfg.rope_theta : cfg.rope_theta_swa, eps, bt, pm, hd, phs, rd, cfg.is_global(i) ? shards[d].rope_freqs : nullptr, cfg.has(ARCH_V_NORM));
                         // Split-K Flash-Decoding для batch_size < 32 (else-ветка без ptr-ядер)

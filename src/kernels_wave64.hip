@@ -983,11 +983,12 @@ void glimmer_launch_qk_norm_rope_kv_batch(
     }
 }
 // ============================================================================
-// Восстановленный скоростной 1-головый 8-волновой Flash-Decoding (из 48390fb).
+// v1.45: шаблонизирован по NSUB (head_dim/128) для корректной работы с 256/512.
 // gridDim.x = n_q_heads (по блоку на Q-голову), blockDim.x = 512 (8 волн по 64).
 // Все 64 потока волны активны через char2 (2 int8 на поток, 64*2 = 128 = HEAD_DIM),
 // 0 лишнего LDS. Совместим с TP=2 (n_q_heads=16) и PP=2 (NUM_HEADS=32).
 // ============================================================================
+template<int NSUB>
 __global__ void gated_attn_batch_f16_kernel(
     const __half* __restrict__ q, const int8_t* __restrict__ k_cache, const int8_t* __restrict__ v_cache,
     const __half* __restrict__ gate, __half* __restrict__ out, int n_q_heads, int n_kv_heads, int attn_len_base, int max_slots,
@@ -1000,7 +1001,9 @@ __global__ void gated_attn_batch_f16_kernel(
     int kvh = qh / (n_q_heads / n_kv_heads);
     // v1.15: Q/out indexed by head_dim/2 half2-elements per head (was hardcoded 64 = 128/2).
     size_t q_off2 = (static_cast<size_t>(b) * n_q_heads + qh) * (head_dim >> 1);
-    float scale = rsqrtf(static_cast<float>(head_dim)), max_s = -1e30f, sum_e = 0.0f, a0 = 0.0f, a1 = 0.0f;
+    // v1.45: a0/a1 — массивы по NSUB суб-блокам (ранее скаляры, что ломало 256/512).
+    float scale = rsqrtf(static_cast<float>(head_dim)), max_s = -1e30f, sum_e = 0.0f;
+    float a0[NSUB] = {0.0f}, a1[NSUB] = {0.0f};
     int seq_len = attn_len_base + b + 1;
     const char2* kb = reinterpret_cast<const char2*>(k_cache);
     const char2* vb = reinterpret_cast<const char2*>(v_cache);
@@ -1018,11 +1021,13 @@ __global__ void gated_attn_batch_f16_kernel(
         // v3.2.0: Scales-in-Page — paged-путь читает K и scales из смежной
         // записи на (страница, голова); v1.15: head_dim/page_head_stride вместо 128/2112.
         float dot = 0.0f;
-        float v0_acc = 0.0f, v1_acc = 0.0f;  // per-sub V contributions (summed over sub-blocks)
+        // v1.45: per-sub V-аккумуляторы (ранее суммировались в один float2, теряя 128..head_dim-1).
+        float v0[NSUB], v1[NSUB];
         // v1.15: sub-block loop over head_dim (1 iteration for 128, 2 for 256, 4 for 512).
         // For head_dim == 128 the body is identical to v1.10 (sub=0 offsets, single dot term).
-        #pragma unroll 1
-        for (int sub = 0; sub < head_dim; sub += 128) {
+        #pragma unroll
+        for (int si = 0; si < NSUB; ++si) {
+            int sub = si * 128;
             float2 s2;
             char2 kc, vc;
             if (block_table) {
@@ -1046,33 +1051,63 @@ __global__ void gated_attn_batch_f16_kernel(
             // Q element for this sub-block: q_off2 + (sub>>1) + lane (half2 index).
             float2 qf = __half22float2(reinterpret_cast<const __half2*>(q)[q_off2 + (sub >> 1) + lane]);
             dot += (qf.x * kc.x + qf.y * kc.y) * s2.x;
-            v0_acc += vc.x * s2.y;
-            v1_acc += vc.y * s2.y;
+            v0[si] = vc.x * s2.y;
+            v1[si] = vc.y * s2.y;
         }
         dot *= scale;
         for (int o = 32; o > 0; o >>= 1) dot += __shfl_down(dot, o, 64);
         float s = __shfl(dot, 0, 64), nm = fmaxf(max_s, s), ed = exp2f((max_s - nm) * 1.44269504f), p = exp2f((s - nm) * 1.44269504f);
-        sum_e = sum_e * ed + p; a0 = a0 * ed + p * v0_acc; a1 = a1 * ed + p * v1_acc; max_s = nm;
+        sum_e = sum_e * ed + p;
+        // v1.45: online-softmax update для каждого суб-блока.
+        #pragma unroll
+        for (int si = 0; si < NSUB; ++si) {
+            a0[si] = a0[si] * ed + p * v0[si];
+            a1[si] = a1[si] * ed + p * v1[si];
+        }
+        max_s = nm;
     }
-    __shared__ float s_max[8], s_sum[8]; __shared__ float2 s_out[8][64];
+    // v1.45: s_out — [8][NSUB*64] для всех суб-блоков (ранее [8][64], терялись 128..head_dim-1).
+    __shared__ float s_max[8], s_sum[8]; __shared__ float2 s_out[8][NSUB * 64];
     if (lane == 0) { s_max[wave_id] = max_s; s_sum[wave_id] = sum_e; }
-    s_out[wave_id][lane] = make_float2(a0, a1); __syncthreads();
+    // v1.45: запись всех NSUB суб-блоков в LDS.
+    #pragma unroll
+    for (int si = 0; si < NSUB; ++si) s_out[wave_id][si * 64 + lane] = make_float2(a0[si], a1[si]);
+    __syncthreads();
     if (wave_id == 0) {
         float m_all = -1e30f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, s_max[w]);
-        float ts = 0.0f, f0 = 0.0f, f1 = 0.0f;
+        // v1.45: финальная редукция для каждого суб-блока.
         #pragma unroll
-        for (int w = 0; w < 8; ++w) if (s_sum[w] > 0.0f) { float c = exp2f((s_max[w] - m_all) * 1.44269504f); ts += s_sum[w] * c; f0 += s_out[w][lane].x * c; f1 += s_out[w][lane].y * c; }
-        float inv = (ts > 0.0f) ? (1.0f / ts) : 0.0f;
-        // v1.10: gate == nullptr (Qwen 3 / Qwen 2.5 — без attn gate) -> пропуск sigmoid(gate).
-        // v1.15: out indexed by head_dim/2 (half2) per head.
-        if (gate) {
-            float2 gf = __half22float2(reinterpret_cast<const __half2*>(gate)[q_off2 + lane]);
-            reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn((f0 * inv) / (1.0f + expf(-gf.x)), (f1 * inv) / (1.0f + expf(-gf.y)));
-        } else {
-            reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn(f0 * inv, f1 * inv);
+        for (int si = 0; si < NSUB; ++si) {
+            float ts = 0.0f, f0 = 0.0f, f1 = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) if (s_sum[w] > 0.0f) { float c = exp2f((s_max[w] - m_all) * 1.44269504f); ts += s_sum[w] * c; f0 += s_out[w][si * 64 + lane].x * c; f1 += s_out[w][si * 64 + lane].y * c; }
+            float inv = (ts > 0.0f) ? (1.0f / ts) : 0.0f;
+            // v1.10: gate == nullptr (Qwen 3 / Qwen 2.5 — без attn gate) -> пропуск sigmoid(gate).
+            // v1.15: out indexed by head_dim/2 (half2) per head.
+            // v1.45: gate/out индексы смещены на si*64 (суб-блок).
+            if (gate) {
+                float2 gf = __half22float2(reinterpret_cast<const __half2*>(gate)[q_off2 + si * 64 + lane]);
+                reinterpret_cast<__half2*>(out)[q_off2 + si * 64 + lane] = __floats2half2_rn((f0 * inv) / (1.0f + expf(-gf.x)), (f1 * inv) / (1.0f + expf(-gf.y)));
+            } else {
+                reinterpret_cast<__half2*>(out)[q_off2 + si * 64 + lane] = __floats2half2_rn(f0 * inv, f1 * inv);
+            }
         }
+    }
+}
+
+// v1.45: хост-диспетчер шаблонного gated_attn_batch_f16_kernel по head_dim.
+void glimmer_launch_gated_attn_batch_f16(
+        dim3 grid, dim3 block, size_t shmem, hipStream_t stream,
+        const __half* q, const int8_t* k_cache, const int8_t* v_cache,
+        const __half* gate, __half* out, int n_q_heads, int n_kv_heads, int attn_len_base, int max_slots,
+        const int* block_table, int page_mask, int head_dim, int page_head_stride) {
+    switch (head_dim) {
+        case 128: hipLaunchKernelGGL((gated_attn_batch_f16_kernel<1>), grid, block, shmem, stream, q, k_cache, v_cache, gate, out, n_q_heads, n_kv_heads, attn_len_base, max_slots, block_table, page_mask, head_dim, page_head_stride); break;
+        case 256: hipLaunchKernelGGL((gated_attn_batch_f16_kernel<2>), grid, block, shmem, stream, q, k_cache, v_cache, gate, out, n_q_heads, n_kv_heads, attn_len_base, max_slots, block_table, page_mask, head_dim, page_head_stride); break;
+        case 512: hipLaunchKernelGGL((gated_attn_batch_f16_kernel<4>), grid, block, shmem, stream, q, k_cache, v_cache, gate, out, n_q_heads, n_kv_heads, attn_len_base, max_slots, block_table, page_mask, head_dim, page_head_stride); break;
+        default: fprintf(stderr, "[glimmer] gated_attn_batch_f16: unsupported head_dim=%d\n", head_dim); break;
     }
 }
 
@@ -1837,6 +1872,8 @@ void glimmer_launch_qk_norm_rope_kv_batch_ptr(
 // gated_attn_batch_f16_kernel, но attn_len_base вычисляется внутри из *d_pos.
 // Совпадает с HybridKVCache::get_attn_len(i): global -> cur_seq_len; SWA -> min(cur_seq_len, SWA_WINDOW).
 // v1.15: head_dim/page_head_stride + суб-цикл по 128 (как gated_attn_batch_f16_kernel).
+// v1.45: шаблонизирован по NSUB (head_dim/128) — те же фиксы аккумуляторов, что и в основном ядре.
+template<int NSUB>
 __global__ void gated_attn_batch_f16_ptr_kernel(
     const __half* __restrict__ q, const int8_t* __restrict__ k_cache, const int8_t* __restrict__ v_cache,
     const __half* __restrict__ gate, __half* __restrict__ out, const int* __restrict__ d_pos,
@@ -1851,7 +1888,9 @@ __global__ void gated_attn_batch_f16_ptr_kernel(
     int kvh = qh / (n_q_heads / n_kv_heads);
     // v1.15: Q/out indexed by head_dim/2 half2-elements per head (was hardcoded 64).
     size_t q_off2 = (static_cast<size_t>(b) * n_q_heads + qh) * (head_dim >> 1);
-    float scale = rsqrtf(static_cast<float>(head_dim)), max_s = -1e30f, sum_e = 0.0f, a0 = 0.0f, a1 = 0.0f;
+    // v1.45: a0/a1 — массивы по NSUB суб-блокам (ранее скаляры, что ломало 256/512).
+    float scale = rsqrtf(static_cast<float>(head_dim)), max_s = -1e30f, sum_e = 0.0f;
+    float a0[NSUB] = {0.0f}, a1[NSUB] = {0.0f};
     int seq_len = attn_len_base + b + 1;
     size_t th = static_cast<size_t>(max_slots) * n_kv_heads;
     const char2* kb = reinterpret_cast<const char2*>(k_cache);
@@ -1862,40 +1901,73 @@ __global__ void gated_attn_batch_f16_ptr_kernel(
     for (int t = wave_id; t < seq_len; t += 8) {
         size_t hidx = static_cast<size_t>(t & (max_slots - 1)) * n_kv_heads + kvh;
         float2 s2 = __half22float2(sc[hidx]);
-        float dot = 0.0f, v0_acc = 0.0f, v1_acc = 0.0f;
-        #pragma unroll 1
-        for (int sub = 0; sub < head_dim; sub += 128) {
+        float dot = 0.0f;
+        // v1.45: per-sub V-аккумуляторы (ранее суммировались в один float2, теряя 128..head_dim-1).
+        float v0[NSUB], v1[NSUB];
+        #pragma unroll
+        for (int si = 0; si < NSUB; ++si) {
+            int sub = si * 128;
             char2 kc = kb[hidx * (head_dim >> 1) + (sub >> 1) + lane];
             char2 vc = vb[hidx * (head_dim >> 1) + (sub >> 1) + lane];
             float2 qf = __half22float2(reinterpret_cast<const __half2*>(q)[q_off2 + (sub >> 1) + lane]);
             dot += (qf.x * kc.x + qf.y * kc.y) * s2.x;
-            v0_acc += vc.x * s2.y;
-            v1_acc += vc.y * s2.y;
+            v0[si] = vc.x * s2.y;
+            v1[si] = vc.y * s2.y;
         }
         dot *= scale;
         for (int o = 32; o > 0; o >>= 1) dot += __shfl_down(dot, o, 64);
         float s = __shfl(dot, 0, 64), nm = fmaxf(max_s, s), ed = exp2f((max_s - nm) * 1.44269504f), p = exp2f((s - nm) * 1.44269504f);
-        sum_e = sum_e * ed + p; a0 = a0 * ed + p * v0_acc; a1 = a1 * ed + p * v1_acc; max_s = nm;
+        sum_e = sum_e * ed + p;
+        // v1.45: online-softmax update для каждого суб-блока.
+        #pragma unroll
+        for (int si = 0; si < NSUB; ++si) {
+            a0[si] = a0[si] * ed + p * v0[si];
+            a1[si] = a1[si] * ed + p * v1[si];
+        }
+        max_s = nm;
     }
-    __shared__ float s_max[8], s_sum[8]; __shared__ float2 s_out[8][64];
+    // v1.45: s_out — [8][NSUB*64] для всех суб-блоков (ранее [8][64], терялись 128..head_dim-1).
+    __shared__ float s_max[8], s_sum[8]; __shared__ float2 s_out[8][NSUB * 64];
     if (lane == 0) { s_max[wave_id] = max_s; s_sum[wave_id] = sum_e; }
-    s_out[wave_id][lane] = make_float2(a0, a1); __syncthreads();
+    // v1.45: запись всех NSUB суб-блоков в LDS.
+    #pragma unroll
+    for (int si = 0; si < NSUB; ++si) s_out[wave_id][si * 64 + lane] = make_float2(a0[si], a1[si]);
+    __syncthreads();
     if (wave_id == 0) {
         float m_all = -1e30f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, s_max[w]);
-        float ts = 0.0f, f0 = 0.0f, f1 = 0.0f;
+        // v1.45: финальная редукция для каждого суб-блока.
         #pragma unroll
-        for (int w = 0; w < 8; ++w) if (s_sum[w] > 0.0f) { float c = exp2f((s_max[w] - m_all) * 1.44269504f); ts += s_sum[w] * c; f0 += s_out[w][lane].x * c; f1 += s_out[w][lane].y * c; }
-        float inv = (ts > 0.0f) ? (1.0f / ts) : 0.0f;
-        // v1.10: gate == nullptr (Qwen 3 / Qwen 2.5 — без attn gate) -> пропуск sigmoid(gate).
-        // Sibling-фикс: этот ptr-керн запускается в TP=2 decode-пути engine.hpp (use_ptr_kernels).
-        if (gate) {
-            float2 gf = __half22float2(reinterpret_cast<const __half2*>(gate)[q_off2 + lane]);
-            reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn((f0 * inv) / (1.0f + expf(-gf.x)), (f1 * inv) / (1.0f + expf(-gf.y)));
-        } else {
-            reinterpret_cast<__half2*>(out)[q_off2 + lane] = __floats2half2_rn(f0 * inv, f1 * inv);
+        for (int si = 0; si < NSUB; ++si) {
+            float ts = 0.0f, f0 = 0.0f, f1 = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) if (s_sum[w] > 0.0f) { float c = exp2f((s_max[w] - m_all) * 1.44269504f); ts += s_sum[w] * c; f0 += s_out[w][si * 64 + lane].x * c; f1 += s_out[w][si * 64 + lane].y * c; }
+            float inv = (ts > 0.0f) ? (1.0f / ts) : 0.0f;
+            // v1.10: gate == nullptr (Qwen 3 / Qwen 2.5 — без attn gate) -> пропуск sigmoid(gate).
+            // Sibling-фикс: этот ptr-керн запускается в TP=2 decode-пути engine.hpp (use_ptr_kernels).
+            // v1.45: gate/out индексы смещены на si*64 (суб-блок).
+            if (gate) {
+                float2 gf = __half22float2(reinterpret_cast<const __half2*>(gate)[q_off2 + si * 64 + lane]);
+                reinterpret_cast<__half2*>(out)[q_off2 + si * 64 + lane] = __floats2half2_rn((f0 * inv) / (1.0f + expf(-gf.x)), (f1 * inv) / (1.0f + expf(-gf.y)));
+            } else {
+                reinterpret_cast<__half2*>(out)[q_off2 + si * 64 + lane] = __floats2half2_rn(f0 * inv, f1 * inv);
+            }
         }
+    }
+}
+
+// v1.45: хост-диспетчер шаблонного gated_attn_batch_f16_ptr_kernel по head_dim.
+void glimmer_launch_gated_attn_batch_f16_ptr(
+        dim3 grid, dim3 block, size_t shmem, hipStream_t stream,
+        const __half* q, const int8_t* k_cache, const int8_t* v_cache,
+        const __half* gate, __half* out, const int* d_pos,
+        int n_q_heads, int n_kv_heads, int max_slots, int head_dim, int page_head_stride) {
+    switch (head_dim) {
+        case 128: hipLaunchKernelGGL((gated_attn_batch_f16_ptr_kernel<1>), grid, block, shmem, stream, q, k_cache, v_cache, gate, out, d_pos, n_q_heads, n_kv_heads, max_slots, head_dim, page_head_stride); break;
+        case 256: hipLaunchKernelGGL((gated_attn_batch_f16_ptr_kernel<2>), grid, block, shmem, stream, q, k_cache, v_cache, gate, out, d_pos, n_q_heads, n_kv_heads, max_slots, head_dim, page_head_stride); break;
+        case 512: hipLaunchKernelGGL((gated_attn_batch_f16_ptr_kernel<4>), grid, block, shmem, stream, q, k_cache, v_cache, gate, out, d_pos, n_q_heads, n_kv_heads, max_slots, head_dim, page_head_stride); break;
+        default: fprintf(stderr, "[glimmer] gated_attn_batch_f16_ptr: unsupported head_dim=%d\n", head_dim); break;
     }
 }
 // ============================================================================

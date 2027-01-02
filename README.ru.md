@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v1.40](https://img.shields.io/badge/Release-v1.40-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.40) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v1.45](https://img.shields.io/badge/Release-v1.45-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.45) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -13,15 +13,13 @@
 
 ---
 
-### 🆕 v1.00 — Универсальный `ModelConfig` (`.glim` v2): инфраструктура для Qwen 2.5/3 и Gemma 3
+### 🛠 v1.45 — Gemma 4 31B: шаблон gated_attn_batch_f16<NSUB> для полного 256/512 head_dim и вычистка changelog
 
-* **Универсальный `ModelConfig`** (ровно **128 байт**, `.glim` v2, проверено `static_assert`): `ArchFlags` (8 флагов архитектуры — `ATTN_GATE` / `POST_NORM` / `QK_NORM` / `FFN_GEGLU` / `EMBD_RMSNORM` / `EMBD_SCALE_SQRT` / `NORM_PLUS1` / `QKV_BIAS`) + размеры / RoPE / norm / logit-параметры + `global_layer_mask` (u64) — единое описание для **Muse-Glimmer-30B**, **Qwen 2.5/3 (32B)** и **Gemma 3 (27B)** без перекомпиляции движка.
-* **Конвертер `gguf2glim` → `.glim` v2**: извлекает архитектуру из GGUF KV-метаданных (`general.architecture`, `*.embedding_length`, `*.feed_forward_length`, `*.block_count`, `*.attention.head_count[_kv]`, `*.attention.key_length`, `*.rope.freq_base`, `*.attention.sliding_window`, `*.attention.layer_norm_rms_epsilon`, `*.final_logit_softcapping`, `*.logit_scale`) и автоматически строит `ModelConfig` — Qwen → все слои Global, без SWA (Qwen 3 добавляет `QK_NORM`); Gemma 3 → `GeGLU` + SWA-паттерн `5:1` (`(i%6)==5`) + norm хранится как `w−1`; неизвестная/Muse → проверенные дефолты. **Обратная совместимость** с `.glim` v1 (Muse-Glimmer) сохранена.
-* **Движок**: `GlimmerEngine` теперь читает `.glim` v2 (`ModelConfig` загружается из блока заголовка); путь **v1 (Muse-Glimmer) не тронут** — 100% обратная совместимость, все 5 целей `BUILD_EXIT=0`.
-* **Статус / объём:** конвертер + универсальный конфиг + фундамент v2-загрузки — **готово и проверено сборкой**. **Полная forward-диспетчеризация** (размеры GEMM / Attention / FFN от `cfg.*`, `GeGLU`, `gate==nullptr`, условный logit soft-cap), необходимая для фактического *запуска* Qwen / Gemma, — **в работе** и требует верификации на реальном железе (2× MI50); сейчас движок запускает **Muse-Glimmer (v1)** как прежде.
+* **Fix:** Шаблонизированы `gated_attn_batch_f16_kernel` и `gated_attn_batch_f16_ptr_kernel` для поддержки `head_dim = 256 / 512` (NSUB=2/4). Скалярные аккумуляторы `a0/a1` заменены на `float[NSUB]`, LDS `s_out[8][64]` → `s_out[8][NSUB*64]` для предотвращения неинициализированных активаций при `seq_max <= 2048`. Исправлены хост-диспетчеры и вызовы в `engine.hpp` и `pp_engine.hpp`.
+* **Docs:** Вычистка changelog для хронологического порядка и исправление версионирования.
+* **Build:** 5 целей `BUILD_EXIT=0`. Muse-Glimmer битового-идентичен v1.40.
 
 ---
-
 ### 🤖 Бенчмарк реального агентского цикла IDE (Cline / Roo Code, лоб в лоб vs `llama-muse`)
 
 Прямое сравнение на одном стенде (2× AMD Instinct MI50 / Radeon Pro VII, B760 без P2P) на реальном двухшаговом агентском цикле (OpenAI SSE streaming, ~`2 519` токенов C++20/HIP кода) + масштабирование рабочего окна агента `4K–16K`:
@@ -36,33 +34,6 @@
 
 * **Стек и бинарник:** единый автономный C++20/HIP бинарник **`748 КБ`** — без Python / PyTorch / llama.cpp — с нативным разделением `reasoning_content` / `content` по SSE для IDE-агентов (Cline, Roo Code, Continue, OpenCode).
 * **Агентский workflow:** блочный `PagedKVCache` (`Scales-in-Page` `2112 B`) превращает каждый следующий шаг диалога в тёплый отклик **~0.35 с** (`98.3%` попадание блочного prefix cache, `154/158` страниц), а рабочее окно `4K–16K` работает на **`33.71–46.62 tok/s`** — быстрее `llama-muse` на любой длине контекста.
-
----
-
-### 🆕 v1.3.0 — Ускоренный спекулятивный шаг и без-CPU конвейер DFlash-2
-
-* **Ускорение спекулятивного шага на 14.6%** (52 слоя + драфтер DFlash-2): **`56.0 мс → 47.8 мс`**, пик **`51.46–53.11 tok/s`** на генерациях в 128 токенов.
-* **Без-CPU конвейер DFlash-2, полностью в VRAM:** `anchor_on_dev` (якорь на устройстве, без хостового `memcpy`), `encode_inject_dev` (слитые encode+inject на GPU, без `hipStreamSynchronize`) и батчевый `encode_inject_batch_dev` для принятых черновиков — тот же без-CPU путь теперь управляет и HTTP-сервером (`--port`).
-* **Ускорение prefill и FFN:** `rocBLAS` FP16 GEMM на prefill-чанках (`count >= 32`), слитное ядро `fused_swiglu_quantize_q8_kernel` и побитовые маски слотов (`t & (max_slots-1)`) во внимании Flash-Decoding.
-* **Зафиксированные инварианты:** не включать `-funsafe-math-optimizations` (неточные `expf`/`rsqrtf` роняют принятие DFlash-2 с `3.00` до ~`2.10` tok/step); оставаться в тайле `batch_size = 4` (`2row_reg`) на `gfx906` (большие тайлы дают VGPR spill и деградацию); межкартный захват HIP Graph отключён на ROCm 6.0 (memory faults единого `hipGraphExec_t`) — вместо него прямой запуск ядер.
-
----
-
-### 🆕 v1.4.0 — 56.58 tok/s, 36B выравнивание Q4_W64, слитные межслойные Norm+Q8, одноплатный DFlash HIP Graph
-
-* **Новый рекорд пиковой генерации: `56.58 tok/s`** (`17.67 мс/ток`, `2.61 tok/step`, **+49.3% быстрее** базового `llama.cpp` @ `37.9 tok/s`).
-* **36-байтное выравнивание `BlockQ4W64` в VRAM** при загрузке `.glim`: дисковый формат остаётся 34 байта (`BlockQ4W64Disk`), но веса распаковываются в 36-байтный `BlockQ4W64` с `uint16_t pad` для одиночных 32-битных `global_load_dword` вместо парных 16-битных `global_load_ushort` — лучший коалесинг HBM2 на `gfx906`.
-* **Сквозное слияние нормализаций и квантования (`fused_post_res_pre_norm_q8_kernel`):** объединение `post_attn_norm + ffn_norm + Q8` внутри слоя и `post_ffw_norm(i) + attn_norm(i+1) + Q8` между слоями `0..50` — экономия **154 запусков ядер** и **154 проходов по HBM2** на каждый спекулятивный шаг.
-* **Ускорение драфтера `DFlash-2` на `GPU0`:** офлайн-квантование матриц свёртки (`attn_conv_proj`, `ffn_conv_proj`) и `selector_hidden` в `Q8_W64` (`sdot4`), плюс одноплатный `HIP Graph` для 5 слоёв драфтера (кэш `g_draft_exec[17]`, `d_pos_info` на GPU0).
-
----
-
-### 🆕 v0.20 — Мягкий динамический батч верификации (без `bs=1`-простоя) + Scales-in-Page локальность TLB
-
-* **Мягкий динамический батч верификации (`Dynamic Verify Batch`, `src/main.cpp`):** из спекулятивных циклов `TP=2` (серверный и CLI) удалена жёсткая ветка `fallback_rem = 16` (полное отключение драфтера на 16 шагов `bs=1` + отдельный `encode_inject_dev`, резко ронявшая `tok/step` на длинном контексте). Вместо неё на каждом шаге вычисляется адаптивная глубина черновика `cur_max_draft` по EMA-эффективности `acc_ema`: `< 1.35f → 1` (`batch = 2`), `< 1.75f → min(max_draft, 2)` (`batch = 3`), иначе `max_draft` (`batch = 4`); `acc_ema = 0.85f·acc_ema + 0.15f·n_acc` обновляется непрерывно, без сброса в `bs=1`. На `gfx906` `batch = 2, 3, 4` используют одно и то же 1-тайловое ядро `2row_reg`, но при низкой предсказуемости вычисления тратятся только на 1-й черновой токен, при этом сохраняется возможность принять 2 токена за шаг.
-* **`Scales-in-Page` — локальность scales на границе 4-КБ страниц (`src/kv_cache.hpp`, `src/kernels_wave64.hip`):** в `PagedKVCache` K и scales каждой физической страницы объединены в одну смежную запись — stride на (страницу, голову) = `16·128 B (K int8) + 16·sizeof(__half2) (scales) = 2048 + 64 = 2112 байт`. Ядра `qk_norm_rope_kv_batch_kernel`, `gated_attn_batch_f16_kernel` и `gated_attn_splitk_uint2_stage1_kernel` при `block_table != nullptr` читают K по адресу `k_cache + (phys_page·n_kv_heads + kv_h)·2112 + slot·128`, а scale (`__half2`) по `... + 2048 + slot·4`; legacy-путь `PP=2` (`block_table == nullptr`) сохраняет прежнюю формулу (`k_cache + th·128`). Раскладка `d_v_pool` не изменена. K и scales одной страницы лежат в смежной ~2-КБ записи (две соседние страницы ≈ 4 КБ TLB) вместо scales в самом конце всего пула (десятки МБ от `d_k_pool`) — устранены TLB-промахи при чтении KV на контекстах 8K–128K.
-* **Подтверждённые замеры (v0.20, 2× AMD Instinct MI50 / Radeon Pro VII, B760 `PCIe x16 + x4`, прогон владельца):** Decode пик (ctx=17) — **53.97–56.58 tok/s** (`17.67–18.53 мс/ток`, spec step `45.7 мс`, **+48% быстрее** базового `llama.cpp` @ `37.9 tok/s`); Decode @ 4K — **30.64–33.21 tok/s** (`32.64 мс/ток`, `Scales-in-Page` + `Dynamic Verify Batch`); Decode @ 8K — **32.06 tok/s** (`31.19 мс/ток`, `uint2 FP32-Q Split-K` + `Scales-in-Page` — **быстрее `llama-muse` @ `31.50 tok/s`** на том же стенде); Prefill @ 4K — **208.95 tok/s** (`19.60 с`, `32×32 LDS MMQ sdot4`); Prefill @ 8K — **181.96 tok/s** (`45.02 с`). `PagedKVCache` + Block Prefix Cache: 16-токенные страницы с `Scales-in-Page` (`2112` байт на голову/страницу), hit rate **97.2%** (`22/23` страниц переиспользовано).
-* **Все 5 целей: BUILD_EXIT=0**, ядра **VGPR ≤ 52, ScratchSize = 0, 0 spill** (`qk_norm_rope_kv_batch` — 33 VGPR, `gated_attn_batch_f16` — 35 VGPR, `gated_attn_splitk_uint2_stage1` — 51 VGPR; splitk-ядро использует 32-битные paged-смещения для удержания в регистровом бюджете).
 
 ---
 
@@ -132,13 +103,16 @@
 
 ### 🛠 v1.05 — ModelConfig v2 SWA/Global head dims, парсер Gemma 4, GeGLU-ядро
 
-* **`ModelConfig` v2:** `head_dim_swa`/`n_kv_heads_swa` (sizeof=128 сохранён) + `eff_head_dim()`/`eff_n_kv_heads()`; ветка Gemma 4 в `gguf2glim` (head_dim 256/516 — отложено на v1.15); `geglu_mul_f16_kernel`; `MAX_LAYERS` 52→64. Все 5 целей BUILD_EXIT=0, 0 spill.
+* **`ModelConfig` v2:** `head_dim_swa`/`n_kv_heads_swa` (sizeof=128 сохранён) + `eff_head_dim()`/`eff_n_kv_heads()`; ветка Gemma 4 в `gguf2glim` (head_dim 256/512 — отложено на v1.15); `geglu_mul_f16_kernel`; `MAX_LAYERS` 52→64. Все 5 целей BUILD_EXIT=0, 0 spill.
 
 ---
 
-### 🛠 v1.00 — Универсальный ModelConfig (`.glim` v2) + gguf2glim для Qwen 2.5/3, Gemma 3, Muse-Glimmer
+### 🆕 v1.00 — Универсальный `ModelConfig` (`.glim` v2): инфраструктура для Qwen 2.5/3 и Gemma 3
 
-* **`ModelConfig` ровно 128 B** (`enum ArchFlags` + `static_assert`) + `default_muse_glimmer()`; `gguf2glim` пишет `.glim` v2 (ModelConfig после GlimHeader); `engine.hpp` читает cfg при `header.version==2` (v1-путь не изменён — совместимость с Muse). Все 5 целей BUILD_EXIT=0.
+* **Универсальный `ModelConfig`** (ровно **128 байт**, `.glim` v2, проверено `static_assert`): `ArchFlags` (8 флагов архитектуры — `ATTN_GATE` / `POST_NORM` / `QK_NORM` / `FFN_GEGLU` / `EMBD_RMSNORM` / `EMBD_SCALE_SQRT` / `NORM_PLUS1` / `QKV_BIAS`) + размеры / RoPE / norm / logit-параметры + `global_layer_mask` (u64) — единое описание для **Muse-Glimmer-30B**, **Qwen 2.5/3 (32B)** и **Gemma 3 (27B)** без перекомпиляции движка.
+* **Конвертер `gguf2glim` → `.glim` v2**: извлекает архитектуру из GGUF KV-метаданных (`general.architecture`, `*.embedding_length`, `*.feed_forward_length`, `*.block_count`, `*.attention.head_count[_kv]`, `*.attention.key_length`, `*.rope.freq_base`, `*.attention.sliding_window`, `*.attention.layer_norm_rms_epsilon`, `*.final_logit_softcapping`, `*.logit_scale`) и автоматически строит `ModelConfig` — Qwen → все слои Global, без SWA (Qwen 3 добавляет `QK_NORM`); Gemma 3 → `GeGLU` + SWA-паттерн `5:1` (`(i%6)==5`) + norm хранится как `w−1`; неизвестная/Muse → проверенные дефолты. **Обратная совместимость** с `.glim` v1 (Muse-Glimmer) сохранена.
+* **Движок**: `GlimmerEngine` теперь читает `.glim` v2 (`ModelConfig` загружается из блока заголовка); путь **v1 (Muse-Glimmer) не тронут** — 100% обратная совместимость, все 5 целей `BUILD_EXIT=0`.
+* **Статус / объём:** конвертер + универсальный конфиг + фундамент v2-загрузки — готово и проверено сборкой. Начальный фундамент `.glim v2` из `v1.00` полностью завершён в `v1.10–v1.45` (поддержка Qwen 2.5/3 32B, Gemma 3 27B, Gemma 4 31B и Muse-Glimmer-30B).
 
 ---
 
@@ -275,6 +249,33 @@
 
 ---
 
+### 🆕 v1.4.0 — 56.58 tok/s, 36B выравнивание Q4_W64, слитные межслойные Norm+Q8, одноплатный DFlash HIP Graph
+
+* **Новый рекорд пиковой генерации: `56.58 tok/s`** (`17.67 мс/ток`, `2.61 tok/step`, **+49.3% быстрее** базового `llama.cpp` @ `37.9 tok/s`).
+* **36-байтное выравнивание `BlockQ4W64` в VRAM** при загрузке `.glim`: дисковый формат остаётся 34 байта (`BlockQ4W64Disk`), но веса распаковываются в 36-байтный `BlockQ4W64` с `uint16_t pad` для одиночных 32-битных `global_load_dword` вместо парных 16-битных `global_load_ushort` — лучший коалесинг HBM2 на `gfx906`.
+* **Сквозное слияние нормализаций и квантования (`fused_post_res_pre_norm_q8_kernel`):** объединение `post_attn_norm + ffn_norm + Q8` внутри слоя и `post_ffw_norm(i) + attn_norm(i+1) + Q8` между слоями `0..50` — экономия **154 запусков ядер** и **154 проходов по HBM2** на каждый спекулятивный шаг.
+* **Ускорение драфтера `DFlash-2` на `GPU0`:** офлайн-квантование матриц свёртки (`attn_conv_proj`, `ffn_conv_proj`) и `selector_hidden` в `Q8_W64` (`sdot4`), плюс одноплатный `HIP Graph` для 5 слоёв драфтера (кэш `g_draft_exec[17]`, `d_pos_info` на GPU0).
+
+---
+
+### 🆕 v1.3.0 — Ускоренный спекулятивный шаг и без-CPU конвейер DFlash-2
+
+* **Ускорение спекулятивного шага на 14.6%** (52 слоя + драфтер DFlash-2): **`56.0 мс → 47.8 мс`**, пик **`51.46–53.11 tok/s`** на генерациях в 128 токенов.
+* **Без-CPU конвейер DFlash-2, полностью в VRAM:** `anchor_on_dev` (якорь на устройстве, без хостового `memcpy`), `encode_inject_dev` (слитые encode+inject на GPU, без `hipStreamSynchronize`) и батчевый `encode_inject_batch_dev` для принятых черновиков — тот же без-CPU путь теперь управляет и HTTP-сервером (`--port`).
+* **Ускорение prefill и FFN:** `rocBLAS` FP16 GEMM на prefill-чанках (`count >= 32`), слитное ядро `fused_swiglu_quantize_q8_kernel` и побитовые маски слотов (`t & (max_slots-1)`) во внимании Flash-Decoding.
+* **Зафиксированные инварианты:** не включать `-funsafe-math-optimizations` (неточные `expf`/`rsqrtf` роняют принятие DFlash-2 с `3.00` до ~`2.10` tok/step); оставаться в тайле `batch_size = 4` (`2row_reg`) на `gfx906` (большие тайлы дают VGPR spill и деградацию); межкартный захват HIP Graph отключён на ROCm 6.0 (memory faults единого `hipGraphExec_t`) — вместо него прямой запуск ядер.
+
+---
+
+### 🆕 v0.20 — Мягкий динамический батч верификации (без `bs=1`-простоя) + Scales-in-Page локальность TLB
+
+* **Мягкий динамический батч верификации (`Dynamic Verify Batch`, `src/main.cpp`):** из спекулятивных циклов `TP=2` (серверный и CLI) удалена жёсткая ветка `fallback_rem = 16` (полное отключение драфтера на 16 шагов `bs=1` + отдельный `encode_inject_dev`, резко ронявшая `tok/step` на длинном контексте). Вместо неё на каждом шаге вычисляется адаптивная глубина черновика `cur_max_draft` по EMA-эффективности `acc_ema`: `< 1.35f → 1` (`batch = 2`), `< 1.75f → min(max_draft, 2)` (`batch = 3`), иначе `max_draft` (`batch = 4`); `acc_ema = 0.85f·acc_ema + 0.15f·n_acc` обновляется непрерывно, без сброса в `bs=1`. На `gfx906` `batch = 2, 3, 4` используют одно и то же 1-тайловое ядро `2row_reg`, но при низкой предсказуемости вычисления тратятся только на 1-й черновой токен, при этом сохраняется возможность принять 2 токена за шаг.
+* **`Scales-in-Page` — локальность scales на границе 4-КБ страниц (`src/kv_cache.hpp`, `src/kernels_wave64.hip`):** в `PagedKVCache` K и scales каждой физической страницы объединены в одну смежную запись — stride на (страницу, голову) = `16·128 B (K int8) + 16·sizeof(__half2) (scales) = 2048 + 64 = 2112 байт`. Ядра `qk_norm_rope_kv_batch_kernel`, `gated_attn_batch_f16_kernel` и `gated_attn_splitk_uint2_stage1_kernel` при `block_table != nullptr` читают K по адресу `k_cache + (phys_page·n_kv_heads + kv_h)·2112 + slot·128`, а scale (`__half2`) по `... + 2048 + slot·4`; legacy-путь `PP=2` (`block_table == nullptr`) сохраняет прежнюю формулу (`k_cache + th·128`). Раскладка `d_v_pool` не изменена. K и scales одной страницы лежат в смежной ~2-КБ записи (две соседние страницы ≈ 4 КБ TLB) вместо scales в самом конце всего пула (десятки МБ от `d_k_pool`) — устранены TLB-промахи при чтении KV на контекстах 8K–128K.
+* **Подтверждённые замеры (v0.20, 2× AMD Instinct MI50 / Radeon Pro VII, B760 `PCIe x16 + x4`, прогон владельца):** Decode пик (ctx=17) — **53.97–56.58 tok/s** (`17.67–18.53 мс/ток`, spec step `45.7 мс`, **+48% быстрее** базового `llama.cpp` @ `37.9 tok/s`); Decode @ 4K — **30.64–33.21 tok/s** (`32.64 мс/ток`, `Scales-in-Page` + `Dynamic Verify Batch`); Decode @ 8K — **32.06 tok/s** (`31.19 мс/ток`, `uint2 FP32-Q Split-K` + `Scales-in-Page` — **быстрее `llama-muse` @ `31.50 tok/s`** на том же стенде); Prefill @ 4K — **208.95 tok/s** (`19.60 с`, `32×32 LDS MMQ sdot4`); Prefill @ 8K — **181.96 tok/s** (`45.02 с`). `PagedKVCache` + Block Prefix Cache: 16-токенные страницы с `Scales-in-Page` (`2112` байт на голову/страницу), hit rate **97.2%** (`22/23` страниц переиспользовано).
+* **Все 5 целей: BUILD_EXIT=0**, ядра **VGPR ≤ 52, ScratchSize = 0, 0 spill** (`qk_norm_rope_kv_batch` — 33 VGPR, `gated_attn_batch_f16` — 35 VGPR, `gated_attn_splitk_uint2_stage1` — 51 VGPR; splitk-ядро использует 32-битные paged-смещения для удержания в регистровом бюджете).
+
+---
+
 ### v3.1.3 — Регистровый кэш `phys_page` в циклах страницного внимания, корректный `rollback` для `mapped_pages`
 
 * **Регистровый кэш `phys_page` в страницном внимании:** `gated_attn_batch_f16_kernel` (шаг `t += 8` при страницах по 16 токенов → `logical_page` меняется только каждые 2 итерации) и `gated_attn_splitk_uint2_stage1_kernel` (4 последовательных слота волны в 75% случаев делят страницу `t_base >> 4`) теперь кэшируют `block_table[logical_page]` в двух регистрах (`cached_lp`/`cached_phys`) — повторные чтения из глобальной памяти во внутреннем цикле KV заменяются регистровыми хитами.
@@ -383,7 +384,7 @@
 
 ### 📊 Воспроизводимые бенчмарки (2× AMD Radeon Pro VII, `gfx906`, 32 ГБ HBM2)
 
-| Режим / Нагрузка | Базовая версия (`v0.1`) | Текущий релиз (`v0.85`) | Ускорение / Примечание |
+| Режим / Нагрузка | Базовая версия (`v0.1`) | Muse-Glimmer Baseline (`v0.85` / `v1.45`) | Ускорение / Примечание |
 | :--- | :---: | :---: | :--- |
 | **Генерация (`TP=2` + DFlash-2 `--spec`, пик ctx=17)** | `19.25 tok/s` | **`51.62–56.58 tok/s`** (`17.67–19.37 мс/ток`) | **+48%** быстрее базового `llama.cpp` @ `37.9 tok/s` |
 | **Генерация @ 4K (`4 096 tok`)** | — | **`46.62 tok/s`** (`21.45 мс/ток`, `2.72 tok/step`) | **+48.4%** быстрее `llama-muse` (`31.42 tok/s`) на том же стенде |
@@ -428,12 +429,6 @@ podman run -d --name vegapulse-srv --device=/dev/kfd --device=/dev/dri --securit
   -v ~/VegaPulse:/work:Z ghcr.io/g0ldd1/ruby-gfx906:2.2.2 \
   /work/build/vegapulse-cli --weights /work/weights --port 8080 --spec --max-draft 3
 ```
-
----
-
-### 📬 Contacts / Контакты
-* **Author:** [stopcrim007-dot](https://github.com)
-* **Live Station Telemetry & R&D Inquiries:** `@aurora_devbot`
 
 ---
 
@@ -489,6 +484,8 @@ g++ -O3 -std=c++20 -pthread tools/gguf2glim.cpp -o build/gguf2glim
 - **Экспорт токенизатора** — Записывает `vocab.bin` и `merges.bin` в точном формате, ожидаемом `GlimmerTokenizer::load`
 - **Поддержка TP=2 / PP=2** — Разрезка тензоров для tensor или pipeline parallelism
 - **Многопоточность** — Параллельное деквантование и квантование через `std::thread`
+- **Генерация заголовка `.glim` v2** — пишет 128-байтовый заголовок `ModelConfig` (архитектура, послойные размеры QKV/FFN, SWA/Global-паттерн, метаданные квантования)
+- **Поддержка Gemma 4** — `Unified KV` (дублирование attn_k→attn_v для Global-слоёв), деквантование `Q4_K`/`Q5_K`/`Q6_K`, послойные размеры QKV (256/512), `layer_output_scale`
 
 ### Ограничения
 
