@@ -54,6 +54,10 @@ struct ShardWeights {
     GlimHeader header{};
     std::vector<LayerDevicePtrs> layers;
     const __half* token_embd = nullptr;
+    // v1.25: квантованный token_embd.weight (Q4_W64 в .glim v2, конвертер gguf2glim;
+    // Gemma 4 31B — Q3_K в GGUF -> Q4_W64). После цикла чтения load_shard распаковывается
+    // в FP16 (dequant_q4_w64_to_f16_kernel) и подставляется в token_embd.
+    const BlockQ4W64* token_embd_q4 = nullptr;
     const float* output_norm = nullptr;
     const BlockQ4W64* output_head = nullptr;
     std::vector<void*> all_allocs;
@@ -229,6 +233,8 @@ public:
         f.read(reinterpret_cast<char*>(infos.data()), infos.size() * sizeof(GlimTensorInfo));
 
         std::vector<uint8_t> buf;
+        // v1.25: число блоков квантованного token_embd (Q4_W64) для распаковки в FP16 после цикла.
+        size_t token_embd_q4_blocks = 0;
         for (const auto& info : infos) {
             buf.resize(info.size_bytes);
             f.seekg(info.offset, std::ios::beg);
@@ -271,7 +277,17 @@ public:
             sw.all_allocs.push_back(d_ptr);
 
             std::string name(info.name);
-            if (name == "token_embd.weight") sw.token_embd = (const __half*)d_ptr;
+            if (name == "token_embd.weight") {
+                // v1.25: .glim v2 (gguf2glim) пишет token_embd.weight как Q4_W64
+                // (Gemma 4 31B: Q3_K в GGUF -> Q4_W64). Держим Q4-указатель — после
+                // цикла распаковываем в FP16 на GPU. Muse .glim v1 — F16 (без изменений).
+                if (info.dtype == static_cast<uint32_t>(GlimDType::Q4_W64)) {
+                    sw.token_embd_q4 = (const BlockQ4W64*)d_ptr;
+                    token_embd_q4_blocks = info.size_bytes / sizeof(BlockQ4W64Disk);
+                } else {
+                    sw.token_embd = (const __half*)d_ptr;
+                }
+            }
             else if (name == "output_norm.weight") sw.output_norm = (const float*)d_ptr;
             else if (name == "output.weight") sw.output_head = (const BlockQ4W64*)d_ptr;
             else if (name.rfind("blk.", 0) == 0) {
@@ -294,6 +310,30 @@ public:
                 else if (suf == "ffn_up.weight") L.ffn_up = (const BlockQ4W64*)d_ptr;
                 else if (suf == "ffn_down.weight") L.ffn_down = (const BlockQ4W64*)d_ptr;
             }
+        }
+        // v1.25: квантованный token_embd (Q4_W64, .glim v2) — распаковка в FP16 на GPU.
+        // Embedding-lookup (embed_lookup_*) и peer-копии d_emb_full в init() ожидают
+        // [vocab_per_shard, hidden] __half. Ядро dequant_q4_w64_to_f16_kernel — существующее
+        // (путь PP-prefill, gemm_prefill_rocblas); устройство уже выставлено на gpu_id.
+        if (sw.token_embd == nullptr && sw.token_embd_q4 != nullptr && token_embd_q4_blocks > 0) {
+            size_t emb_bytes = token_embd_q4_blocks * 64 * sizeof(__half);
+            __half* emb_f16 = nullptr;
+            GLIM_HIP_CHECK(hipMalloc(&emb_f16, emb_bytes));
+            sw.all_allocs.push_back(emb_f16);
+            int blocks_i = static_cast<int>(token_embd_q4_blocks);
+            hipLaunchKernelGGL(dequant_q4_w64_to_f16_kernel, dim3((blocks_i + 3) / 4), dim3(256), 0, 0,
+                               sw.token_embd_q4, emb_f16, blocks_i);
+            GLIM_HIP_CHECK(hipStreamSynchronize(0));
+            sw.token_embd = emb_f16;
+            fprintf(stderr, "[engine] GPU%d: token_embd Q4_W64 -> FP16 dequantized (%d blocks, %.0f MB)\n",
+                    gpu_id, blocks_i, emb_bytes / 1048576.0);
+        }
+        // v1.25: tied embeddings (Gemma 4 31B: output.weight ОТСУТСТВУЕТ в GGUF — 833
+        // тензора, проверено по файлу) — LM-head использует token_embd_q4
+        // ([vocab_per_shard, hidden] Q4_W64, та же раскладка, что ожидает output_head).
+        if (sw.output_head == nullptr && sw.token_embd_q4 != nullptr) {
+            sw.output_head = sw.token_embd_q4;
+            fprintf(stderr, "[engine] GPU%d: tied embeddings: output_head <- token_embd_q4\n", gpu_id);
         }
         // v1.20: Unified KV (Gemma 4 Global-слои) — safety-net: если в .glim отсутствует
         // attn_v.weight, алиасим L.attn_v = L.attn_k (без лишнего расхода VRAM).

@@ -1101,67 +1101,95 @@ int main(int argc, char** argv) {
                     break;
                 }
             }
-            
-            if (is_col_split) {
-                // Column split: left half to shard0, right half to shard1
-                uint32_t half_cols = cols / 2;
-                
-                GlimTensor gt0, gt1;
-                gt0.name = tensor_info.name;
-                gt0.dtype = 2;  // Q4_W64
-                gt0.rows = rows;
-                gt0.cols = half_cols;
-                
-                gt1.name = tensor_info.name;
-                gt1.dtype = 2;  // Q4_W64
-                gt1.rows = rows;
-                gt1.cols = cols - half_cols;
-                
-                // Quantize left half
-                std::vector<uint8_t> blocks0(rows * ((half_cols + 63) / 64) * 34);
-                for (uint32_t r = 0; r < rows; ++r) {
-                    quantize_row_q4_w64(&float_data[r * cols], blocks0.data() + r * ((half_cols + 63) / 64) * 34, half_cols);
-                }
-                gt0.data = std::move(blocks0);
-                
-                // Quantize right half
-                std::vector<uint8_t> blocks1(rows * (((cols - half_cols) + 63) / 64) * 34);
-                for (uint32_t r = 0; r < rows; ++r) {
-                    quantize_row_q4_w64(&float_data[r * cols + half_cols], blocks1.data() + r * (((cols - half_cols) + 63) / 64) * 34, cols - half_cols);
-                }
-                gt1.data = std::move(blocks1);
-                
-                shard0_tensors.push_back(gt0);
-                shard1_tensors.push_back(gt1);
-            } else if (is_row_split) {
-                // Row split: top half to shard0, bottom half to shard1
+
+            // v1.25: GGUF хранит 2D-матрицы как [in, out] (ne0 = in_features, ne1 = out_features);
+            // GEMM-ядра движка индексируют W как [rows=out, cols=in] row-major
+            // (W + row*(cols/64) + blk), embedding-lookup ожидает [vocab, hidden].
+            // Референсный конвертер (tools/convert_gguf_to_glim.py, проверен на железе
+            // Muse-Glimmer) транспонирует перед разбиением:
+            //   col_suf (attn_q/gate/k/v, ffn_gate/up): (hidden, X) -> (X, hidden), split по строкам (выходам);
+            //   row_suf (attn_output, ffn_down):        (X, hidden) -> (hidden, X), split по столбцам;
+            //   token_embd.weight:                      (hidden, vocab) -> (vocab, hidden), split по vocab.
+            // output.weight (untied, напр. Qwen3) уже (vocab, hidden) — default row-split, без транспонирования.
+            const float* src = float_data.data();
+            std::vector<float> tbuf;
+            const uint32_t hidden = model_cfg.hidden_size;
+            const bool is_token_embd = (tensor_info.name == "token_embd.weight");
+            bool do_transpose = false;
+            if (is_token_embd || is_col_split) do_transpose = (rows == hidden && cols != hidden);
+            else if (is_row_split)             do_transpose = (cols == hidden && rows != hidden);
+            if (do_transpose) {
+                tbuf.resize(float_data.size());
+                for (uint32_t i = 0; i < rows; ++i)
+                    for (uint32_t j = 0; j < cols; ++j)
+                        tbuf[j * rows + i] = float_data[i * cols + j];
+                std::swap(rows, cols);
+                src = tbuf.data();
+            }
+
+            if (is_col_split || is_token_embd) {
+                // v1.25: после транспонирования это [X_out, hidden] — split по строкам (выходам):
+                // первая половина строк (голов / vocab) — shard0, вторая — shard1.
                 uint32_t half_rows = rows / 2;
-                
+
                 GlimTensor gt0, gt1;
                 gt0.name = tensor_info.name;
                 gt0.dtype = 2;  // Q4_W64
                 gt0.rows = half_rows;
                 gt0.cols = cols;
-                
+
                 gt1.name = tensor_info.name;
                 gt1.dtype = 2;  // Q4_W64
                 gt1.rows = rows - half_rows;
                 gt1.cols = cols;
-                
+
                 // Quantize top half
                 std::vector<uint8_t> blocks0(half_rows * ((cols + 63) / 64) * 34);
                 for (uint32_t r = 0; r < half_rows; ++r) {
-                    quantize_row_q4_w64(&float_data[r * cols], blocks0.data() + r * ((cols + 63) / 64) * 34, cols);
+                    quantize_row_q4_w64(src + r * cols, blocks0.data() + r * ((cols + 63) / 64) * 34, cols);
                 }
                 gt0.data = std::move(blocks0);
-                
+
                 // Quantize bottom half
                 std::vector<uint8_t> blocks1((rows - half_rows) * ((cols + 63) / 64) * 34);
                 for (uint32_t r = 0; r < rows - half_rows; ++r) {
-                    quantize_row_q4_w64(&float_data[(half_rows + r) * cols], blocks1.data() + r * ((cols + 63) / 64) * 34, cols);
+                    quantize_row_q4_w64(src + (half_rows + r) * cols, blocks1.data() + r * ((cols + 63) / 64) * 34, cols);
                 }
                 gt1.data = std::move(blocks1);
-                
+
+                shard0_tensors.push_back(gt0);
+                shard1_tensors.push_back(gt1);
+            } else if (is_row_split) {
+                // v1.25: после транспонирования это [hidden, X_in] — split по столбцам
+                // (входная размерность): первая половина столбцов (голов / входов FFN) —
+                // shard0, вторая — shard1. Блоки Q4_W64 выровнены (X_in кратно 128).
+                uint32_t half_cols = cols / 2;
+
+                GlimTensor gt0, gt1;
+                gt0.name = tensor_info.name;
+                gt0.dtype = 2;  // Q4_W64
+                gt0.rows = rows;
+                gt0.cols = half_cols;
+
+                gt1.name = tensor_info.name;
+                gt1.dtype = 2;  // Q4_W64
+                gt1.rows = rows;
+                gt1.cols = cols - half_cols;
+
+                // Quantize left half
+                std::vector<uint8_t> blocks0(rows * ((half_cols + 63) / 64) * 34);
+                for (uint32_t r = 0; r < rows; ++r) {
+                    quantize_row_q4_w64(src + r * cols, blocks0.data() + r * ((half_cols + 63) / 64) * 34, half_cols);
+                }
+                gt0.data = std::move(blocks0);
+
+                // Quantize right half
+                std::vector<uint8_t> blocks1(rows * (((cols - half_cols) + 63) / 64) * 34);
+                for (uint32_t r = 0; r < rows; ++r) {
+                    quantize_row_q4_w64(src + r * cols + half_cols, blocks1.data() + r * (((cols - half_cols) + 63) / 64) * 34, cols - half_cols);
+                }
+                gt1.data = std::move(blocks1);
+
                 shard0_tensors.push_back(gt0);
                 shard1_tensors.push_back(gt1);
             } else {
@@ -1181,13 +1209,13 @@ int main(int argc, char** argv) {
                 
                 std::vector<uint8_t> blocks0(half_rows * ((cols + 63) / 64) * 34);
                 for (uint32_t r = 0; r < half_rows; ++r) {
-                    quantize_row_q4_w64(&float_data[r * cols], blocks0.data() + r * ((cols + 63) / 64) * 34, cols);
+                    quantize_row_q4_w64(src + r * cols, blocks0.data() + r * ((cols + 63) / 64) * 34, cols);
                 }
                 gt0.data = std::move(blocks0);
                 
                 std::vector<uint8_t> blocks1((rows - half_rows) * ((cols + 63) / 64) * 34);
                 for (uint32_t r = 0; r < rows - half_rows; ++r) {
-                    quantize_row_q4_w64(&float_data[(half_rows + r) * cols], blocks1.data() + r * ((cols + 63) / 64) * 34, cols);
+                    quantize_row_q4_w64(src + (half_rows + r) * cols, blocks1.data() + r * ((cols + 63) / 64) * 34, cols);
                 }
                 gt1.data = std::move(blocks1);
                 
