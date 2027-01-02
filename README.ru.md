@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v0.95](https://img.shields.io/badge/Release-v0.95-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v0.95) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v1.10](https://img.shields.io/badge/Release-v1.10-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.10) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -63,6 +63,27 @@
 * **`Scales-in-Page` — локальность scales на границе 4-КБ страниц (`src/kv_cache.hpp`, `src/kernels_wave64.hip`):** в `PagedKVCache` K и scales каждой физической страницы объединены в одну смежную запись — stride на (страницу, голову) = `16·128 B (K int8) + 16·sizeof(__half2) (scales) = 2048 + 64 = 2112 байт`. Ядра `qk_norm_rope_kv_batch_kernel`, `gated_attn_batch_f16_kernel` и `gated_attn_splitk_uint2_stage1_kernel` при `block_table != nullptr` читают K по адресу `k_cache + (phys_page·n_kv_heads + kv_h)·2112 + slot·128`, а scale (`__half2`) по `... + 2048 + slot·4`; legacy-путь `PP=2` (`block_table == nullptr`) сохраняет прежнюю формулу (`k_cache + th·128`). Раскладка `d_v_pool` не изменена. K и scales одной страницы лежат в смежной ~2-КБ записи (две соседние страницы ≈ 4 КБ TLB) вместо scales в самом конце всего пула (десятки МБ от `d_k_pool`) — устранены TLB-промахи при чтении KV на контекстах 8K–128K.
 * **Подтверждённые замеры (v0.20, 2× AMD Instinct MI50 / Radeon Pro VII, B760 `PCIe x16 + x4`, прогон владельца):** Decode пик (ctx=17) — **53.97–56.58 tok/s** (`17.67–18.53 мс/ток`, spec step `45.7 мс`, **+48% быстрее** базового `llama.cpp` @ `37.9 tok/s`); Decode @ 4K — **30.64–33.21 tok/s** (`32.64 мс/ток`, `Scales-in-Page` + `Dynamic Verify Batch`); Decode @ 8K — **32.06 tok/s** (`31.19 мс/ток`, `uint2 FP32-Q Split-K` + `Scales-in-Page` — **быстрее `llama-muse` @ `31.50 tok/s`** на том же стенде); Prefill @ 4K — **208.95 tok/s** (`19.60 с`, `32×32 LDS MMQ sdot4`); Prefill @ 8K — **181.96 tok/s** (`45.02 с`). `PagedKVCache` + Block Prefix Cache: 16-токенные страницы с `Scales-in-Page` (`2112` байт на голову/страницу), hit rate **97.2%** (`22/23` страниц переиспользовано).
 * **Все 5 целей: BUILD_EXIT=0**, ядра **VGPR ≤ 52, ScratchSize = 0, 0 spill** (`qk_norm_rope_kv_batch` — 33 VGPR, `gated_attn_batch_f16` — 35 VGPR, `gated_attn_splitk_uint2_stage1` — 51 VGPR; splitk-ядро использует 32-битные paged-смещения для удержания в регистровом бюджете).
+
+---
+
+### 🛠 v1.10 — Полная cfg-диспетчеризация forward-pass + фикс spill
+
+* **Полная cfg-диспетчеризация (`src/engine.hpp`):** `forward_token` / `forward_prefill_chunk` / `forward_speculative` / `init` / `load_shard` / `PagedKVCache::init` берут все размеры из `ModelConfig` (hidden/q_dim/kv_dim/gate_dim/ffn_dim/n_q/n_kv/eps/act_mode/logit_scale/softcap/vocab) вместо жёстких констант Muse — один движок запускает Muse-Glimmer-30B / Qwen3-32B / Qwen2.5-32B / Gemma3-27B.
+* **FFN `act_mode` + ветки архитектур:** `act_mode` (0=SwiGLU побитово как v0.95, 1=GeGLU `gelu_tanh`) в `fused_gate_up_swiglu_q4_w64` / `fused_swiglu_quantize_q8`; `post_weight==nullptr` (Qwen3), `gate==nullptr` (Qwen/Gemma); новые ядра `embed_scale_f16` / `embed_lookup_raw` / `geglu_mul_f16`.
+* **Фикс spill:** `fused_gate_up_swiglu_q4_w64_kernel` chunk 8→4 (`g[8]/u[8]`→`g[4]/u[4]`) — VGPR 64→63, ScratchSize 20→0, Spill 4→0 (pre-existing от v0.95). **Muse-Glimmer побитово идентичен v0.95.**
+* **Сборка:** все 5 целей BUILD_EXIT=0; все новые/изменённые ядра VGPR ≤ 64, ScratchSize = 0, Spill = 0.
+
+---
+
+### 🛠 v1.05 — ModelConfig v2 SWA/Global head dims, парсер Gemma 4, GeGLU-ядро
+
+* **`ModelConfig` v2:** `head_dim_swa`/`n_kv_heads_swa` (sizeof=128 сохранён) + `eff_head_dim()`/`eff_n_kv_heads()`; ветка Gemma 4 в `gguf2glim` (head_dim 256/516 — отложено на v1.15); `geglu_mul_f16_kernel`; `MAX_LAYERS` 52→64. Все 5 целей BUILD_EXIT=0, 0 spill.
+
+---
+
+### 🛠 v1.00 — Универсальный ModelConfig (`.glim` v2) + gguf2glim для Qwen 2.5/3, Gemma 3, Muse-Glimmer
+
+* **`ModelConfig` ровно 128 B** (`enum ArchFlags` + `static_assert`) + `default_muse_glimmer()`; `gguf2glim` пишет `.glim` v2 (ModelConfig после GlimHeader); `engine.hpp` читает cfg при `header.version==2` (v1-путь не изменён — совместимость с Muse). Все 5 целей BUILD_EXIT=0.
 
 ---
 

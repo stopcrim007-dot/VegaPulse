@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v0.95](https://img.shields.io/badge/Release-v0.95-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v0.95) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v1.10](https://img.shields.io/badge/Release-v1.10-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.10) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -66,6 +66,27 @@ Direct comparison on a single rig (2× AMD Instinct MI50 / Radeon Pro VII, B760 
 * **`Scales-in-Page` — scales locality at the 4 KB page boundary (`src/kv_cache.hpp`, `src/kernels_wave64.hip`):** in `PagedKVCache`, K and the scales of each physical page are merged into one contiguous record — per-(page, head) stride = `16·128 B (K int8) + 16·sizeof(__half2) (scales) = 2048 + 64 = 2112 bytes`. The kernels `qk_norm_rope_kv_batch_kernel`, `gated_attn_batch_f16_kernel`, and `gated_attn_splitk_uint2_stage1_kernel` read K at `k_cache + (phys_page·n_kv_heads + kv_h)·2112 + slot·128` and the scale (`__half2`) at `... + 2048 + slot·4` when `block_table != nullptr`; the legacy `PP=2` path (`block_table == nullptr`) keeps the old formula (`k_cache + th·128`). The `d_v_pool` layout is unchanged. K and scales of one page now sit in a contiguous ~2 KB record (two adjacent pages ≈ 4 KB TLB) instead of scales living at the very end of the whole pool (tens of MB from `d_k_pool`) — eliminating TLB misses on KV reads at 8K–128K contexts.
 * **Hardware-confirmed numbers (v0.20, 2× AMD Instinct MI50 / Radeon Pro VII, B760 `PCIe x16 + x4`, owner run):** Decode peak (ctx=17) — **53.97–56.58 tok/s** (`17.67–18.53 ms/tok`, spec step `45.7 ms`, **+48% faster** than baseline `llama.cpp` @ `37.9 tok/s`); Decode @ 4K — **30.64–33.21 tok/s** (`32.64 ms/tok`, `Scales-in-Page` + `Dynamic Verify Batch`); Decode @ 8K — **32.06 tok/s** (`31.19 ms/tok`, `uint2 FP32-Q Split-K` + `Scales-in-Page` — **faster than `llama-muse` @ `31.50 tok/s`** on the same rig); Prefill @ 4K — **208.95 tok/s** (`19.60 s`, `32×32 LDS MMQ sdot4`); Prefill @ 8K — **181.96 tok/s** (`45.02 s`). `PagedKVCache` + Block Prefix Cache: 16-token pages with `Scales-in-Page` (`2112` B/head/page), **97.2%** hit rate (`22/23` pages reused).
 * **All 5 targets: BUILD_EXIT=0**, kernels **VGPR ≤ 52, ScratchSize = 0, 0 spill** (`qk_norm_rope_kv_batch` — 33 VGPR, `gated_attn_batch_f16` — 35 VGPR, `gated_attn_splitk_uint2_stage1` — 51 VGPR; the splitk kernel uses 32-bit paged offsets to stay within the register budget).
+
+---
+
+### 🛠 v1.10 — Full cfg-Dispatch of the Forward Pass + Spill Fix
+
+* **Full cfg-dispatch (`src/engine.hpp`):** `forward_token` / `forward_prefill_chunk` / `forward_speculative` / `init` / `load_shard` / `PagedKVCache::init` derive all dimensions from `ModelConfig` (hidden/q_dim/kv_dim/gate_dim/ffn_dim/n_q/n_kv/eps/act_mode/logit_scale/softcap/vocab) instead of hardcoded Muse constants — one engine runs Muse-Glimmer-30B / Qwen3-32B / Qwen2.5-32B / Gemma3-27B.
+* **FFN `act_mode` + arch branches:** `act_mode` (0=SwiGLU bit-identical to v0.95, 1=GeGLU `gelu_tanh`) in `fused_gate_up_swiglu_q4_w64` / `fused_swiglu_quantize_q8`; `post_weight==nullptr` (Qwen3), `gate==nullptr` (Qwen/Gemma); new `embed_scale_f16` / `embed_lookup_raw` / `geglu_mul_f16` kernels.
+* **Spill fix:** `fused_gate_up_swiglu_q4_w64_kernel` chunk 8→4 (`g[8]/u[8]`→`g[4]/u[4]`) — VGPR 64→63, ScratchSize 20→0, Spill 4→0 (pre-existing since v0.95). **Muse-Glimmer bit-identical to v0.95.**
+* **Build:** all 5 targets BUILD_EXIT=0; every new/modified kernel VGPR ≤ 64, ScratchSize = 0, Spill = 0.
+
+---
+
+### 🛠 v1.05 — ModelConfig v2 SWA/Global Head Dims, Gemma 4 Parser, GeGLU Kernel
+
+* **`ModelConfig` v2:** `head_dim_swa`/`n_kv_heads_swa` (sizeof=128 kept) + `eff_head_dim()`/`eff_n_kv_heads()`; `gguf2glim` Gemma 4 branch (head_dim 256/516 — deferred to v1.15); `geglu_mul_f16_kernel`; `MAX_LAYERS` 52→64. All 5 targets BUILD_EXIT=0, 0 spill.
+
+---
+
+### 🛠 v1.00 — Universal ModelConfig (`.glim` v2) + gguf2glim for Qwen 2.5/3, Gemma 3, Muse-Glimmer
+
+* **`ModelConfig` exactly 128 B** (`enum ArchFlags` + `static_assert`) + `default_muse_glimmer()`; `gguf2glim` writes `.glim` v2 (ModelConfig after GlimHeader); `engine.hpp` reads cfg when `header.version==2` (v1 path unchanged — Muse compatible). All 5 targets BUILD_EXIT=0.
 
 ---
 
