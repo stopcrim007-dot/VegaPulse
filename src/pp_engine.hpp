@@ -21,8 +21,9 @@ namespace glimmer {
 // ============================================================================
 
 __global__ void swiglu_mul_f16_kernel(const __half*, const __half*, __half*, int);
-__global__ void qk_norm_rope_kv_batch_kernel(__half*, __half*, const __half*, const float*, const float*, int8_t*, int8_t*, int, int, int, int, int, float, float, const int*, int);
-__global__ void gated_attn_batch_f16_kernel(const __half*, const int8_t*, const int8_t*, const __half*, __half*, int, int, int, int, const int*, int);
+// v1.15: qk_norm_rope_kv_batch_kernel теперь шаблон (NSUB) — лонч через диспетчер
+// glimmer_launch_qk_norm_rope_kv_batch / _ptr (объявлены в engine.hpp).
+__global__ void gated_attn_batch_f16_kernel(const __half*, const int8_t*, const int8_t*, const __half*, __half*, int, int, int, int, const int*, int, int, int);
 
 __global__ void quantize_f16_to_q8_w64_kernel(const __half*, BlockQ8W64*, int);
 __global__ void gemm_q4_q8_2row_reg_kernel(const BlockQ4W64*, const BlockQ8W64*, __half*, int, int, int);
@@ -413,21 +414,21 @@ public:
         if (no_splitk || batch_size >= 32 || seq_max <= 2048) {
             hipLaunchKernelGGL(gated_attn_batch_f16_kernel,
                 dim3(NUM_HEADS, batch_size), dim3(512), 0, stream,
-                q, k_cache, v_cache, gate, out, NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots, nullptr, 0);
+                q, k_cache, v_cache, gate, out, NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots, nullptr, 0, HEAD_DIM, 16 * HEAD_DIM + 16 * static_cast<int>(sizeof(__half2)));
             return;
         }
         int num_splits = std::min(std::max((128 + 16 * batch_size - 1) / (16 * batch_size), 2), 16);
         num_splits = std::min(num_splits, (seq_max + 255) / 256);
         // stage1: gridDim.x = n_q_heads = 16 (один q-head на блок); blockDim.x = 512
         // (8 волн wave64, 4 подгруппы по 16 потоков, 4 слота KV на волну)
-        hipLaunchKernelGGL(gated_attn_splitk_uint2_stage1_kernel,
+        glimmer_launch_gated_attn_splitk_uint2_stage1(
             dim3(NUM_HEADS, batch_size, num_splits), dim3(512), 0, stream,
             q, k_cache, v_cache, split_max, split_sum, split_acc,
-            NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots, num_splits, nullptr, 0);
-        // stage2: gridDim.x = n_q_heads = 32; blockDim.x = 128 (редукция сплитов + gating)
+            NUM_HEADS, NUM_KV_HEADS, attn_len_base, max_slots, num_splits, nullptr, 0, HEAD_DIM, 16 * HEAD_DIM + 16 * static_cast<int>(sizeof(__half2)));
+        // stage2: gridDim.x = n_q_heads = 32; blockDim.x = HEAD_DIM (редукция сплитов + gating)
         hipLaunchKernelGGL(gated_attn_splitk_stage2_kernel,
-            dim3(NUM_HEADS, batch_size), dim3(128), 0, stream,
-            split_max, split_sum, split_acc, gate, out, NUM_HEADS, num_splits);
+            dim3(NUM_HEADS, batch_size), dim3(HEAD_DIM), 0, stream,
+            split_max, split_sum, split_acc, gate, out, NUM_HEADS, num_splits, HEAD_DIM);
     }
 
     // One GPU's layer range [first_layer, first_layer+n). Batch-major buffers.
@@ -494,16 +495,16 @@ public:
             // v2.2.0: ptr-ядра читают позицию из device-буфера d_pos_pp[gpu] —
             // обязательны для захвата в HIP Graph (position-independent launch).
             if (use_ptr_kernels) {
-                hipLaunchKernelGGL(qk_norm_rope_kv_batch_ptr_kernel, dim3(NUM_HEADS + NUM_KV_HEADS, batch_size), dim3(64), 0, streams[gpu],
+                glimmer_launch_qk_norm_rope_kv_batch_ptr(dim3(NUM_HEADS + NUM_KV_HEADS, batch_size), dim3(64), 0, streams[gpu],
                                    d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, reinterpret_cast<int8_t*>(K.layers[li].d_k), reinterpret_cast<int8_t*>(K.layers[li].d_v),
-                                   d_pos_pp[gpu], NUM_HEADS, NUM_KV_HEADS, max_slots, ROPE_THETA, RMS_EPS);
+                                   d_pos_pp[gpu], NUM_HEADS, NUM_KV_HEADS, max_slots, ROPE_THETA, RMS_EPS, HEAD_DIM, 16 * HEAD_DIM + 16 * static_cast<int>(sizeof(__half2)));
                 hipLaunchKernelGGL(gated_attn_batch_f16_ptr_kernel, dim3(NUM_HEADS, batch_size), dim3(512), 0, streams[gpu],
                                    d_q[gpu], reinterpret_cast<const int8_t*>(K.layers[li].d_k), reinterpret_cast<const int8_t*>(K.layers[li].d_v), d_gate[gpu], d_attn_act[gpu],
-                                   d_pos_pp[gpu], NUM_HEADS, NUM_KV_HEADS, max_slots);
+                                   d_pos_pp[gpu], NUM_HEADS, NUM_KV_HEADS, max_slots, HEAD_DIM, 16 * HEAD_DIM + 16 * static_cast<int>(sizeof(__half2)));
             } else {
-                hipLaunchKernelGGL(qk_norm_rope_kv_batch_kernel, dim3(NUM_HEADS + NUM_KV_HEADS, batch_size), dim3(64), 0, streams[gpu],
+                glimmer_launch_qk_norm_rope_kv_batch(dim3(NUM_HEADS + NUM_KV_HEADS, batch_size), dim3(64), 0, streams[gpu],
                                    d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, reinterpret_cast<int8_t*>(K.layers[li].d_k), reinterpret_cast<int8_t*>(K.layers[li].d_v),
-                                   NUM_HEADS, NUM_KV_HEADS, base_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS, nullptr, 0);
+                                   NUM_HEADS, NUM_KV_HEADS, base_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS, nullptr, 0, HEAD_DIM, 16 * HEAD_DIM + 16 * static_cast<int>(sizeof(__half2)));
                 // v2.3.0: на длинном контексте (seq_max > 2048) Global-слои PP=2
                 // переключаются на Full-Wave64 sdot4 Split-K Flash-Decoding.
                 launch_pp_gated_attn(gpu, batch_size, attn_len_base, max_slots,

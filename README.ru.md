@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v1.10](https://img.shields.io/badge/Release-v1.10-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.10) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v1.15](https://img.shields.io/badge/Release-v1.15-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.15) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-воспроизводимые-бенчмарки) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 > Кастомный C++20 / HIP движок инференса, написанный с нуля для **AMD Vega 20 (`gfx906` — Radeon Pro VII / Instinct MI50)** с нативным **Tensor Parallelism (`TP=2`)**, **Pipeline Parallelism (`PP=2`)** и спекулятивным декодированием **DFlash-2** на обычных материнских платах PCIe x4/x8 (без XGMI/NVLink).
@@ -65,6 +65,14 @@
 * **Все 5 целей: BUILD_EXIT=0**, ядра **VGPR ≤ 52, ScratchSize = 0, 0 spill** (`qk_norm_rope_kv_batch` — 33 VGPR, `gated_attn_batch_f16` — 35 VGPR, `gated_attn_splitk_uint2_stage1` — 51 VGPR; splitk-ядро использует 32-битные paged-смещения для удержания в регистровом бюджете).
 
 ---
+
+### 🧩 v1.15 — Суб-блочное внимание head_dim 128/256/512 (Gemma 4 31B) + Unified KV с переменным stride страницы
+
+* **Суб-блочное внимание (`src/kernels_wave64.hip`):** `qk_norm_rope_kv_batch_kernel`, `gated_attn_splitk_uint2_stage1_kernel`, `qk_norm_rope_kv_batch_ptr_kernel` параметризованы `head_dim`/`page_head_stride` и шаблонизированы по `NSUB = head_dim/128` (1/2/4) — компилятор аллоцирует регистровые массивы (`r_save`, `q_reg`, `acc`) ровно под `NSUB`; хост-диспетчеры `glimmer_launch_*` выбирают инстанциацию по `head_dim`.
+* **Muse-Glimmer сохранён (head_dim=128, NSUB=1):** битово идентичен v0.95/v1.10 при **ScratchSize=0** (VGPR 45–52 ≤ 64) — путь одного подблока это точная вычислительная последовательность v1.10.
+* **Unified KV переменный stride (`src/kv_cache.hpp`):** `PagedKVCache::init` выделяет пулы послойно из `eff_head_dim`/`eff_n_kv_heads`; stride страницы = `16*head_dim + 16*sizeof(__half2)` (2112 / 4160 / 8256 для 128 / 256 / 512).
+* **Послойная диспетчеризация (`src/engine.hpp`):** `launch_gated_attn_splitk` и все лончи внимания/RoPE берут `n_kv`/`head_dim` послойно из `cfg.eff_*`; stub `head_dim != 128` снят (разрешены 128/256/512, кратные 128).
+* **Сборка:** 5 целей BUILD_EXIT=0, новых spill нет. **Ограничение:** полный end-to-end Gemma 4 (QKV-GEMM с переменным `kv_dim` по слоям) требует живого железа — отложен до GPU-верификации.
 
 ### 🛠 v1.10 — Полная cfg-диспетчеризация forward-pass + фикс spill
 

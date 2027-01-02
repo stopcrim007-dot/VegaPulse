@@ -2,7 +2,7 @@
 
 ![VEGAPULSE](docs/assets/banner.svg)
 
-[![Release v1.10](https://img.shields.io/badge/Release-v1.10-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.10) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
+[![Release v1.15](https://img.shields.io/badge/Release-v1.15-1f6feb)](https://github.com/stopcrim007-dot/VegaPulse/releases/tag/v1.15) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE) [![Stack: C++20 / HIP](https://img.shields.io/badge/Stack-C%2B%2B20_%2F_HIP-00599C)](https://rocm.docs.amd.com) [![GPU: 2x gfx906](https://img.shields.io/badge/GPU-2x_gfx906-760902)](https://www.amd.com) [![Decode: 56.58 tok/s](https://img.shields.io/badge/Decode-56.58_tok%2Fs-brightgreen)](#-reproducible-benchmarks) [![Telegram: @aurora_devbot](https://img.shields.io/badge/Telegram-@aurora__devbot-2CA5E0)](https://t.me/aurora_devbot)
 # VegaPulse
 
 *formerly glimmer-gfx906 · Custom C++20/HIP Inference Engine for **Muse Glimmer** on AMD Vega 20 / gfx906*
@@ -68,6 +68,14 @@ Direct comparison on a single rig (2× AMD Instinct MI50 / Radeon Pro VII, B760 
 * **All 5 targets: BUILD_EXIT=0**, kernels **VGPR ≤ 52, ScratchSize = 0, 0 spill** (`qk_norm_rope_kv_batch` — 33 VGPR, `gated_attn_batch_f16` — 35 VGPR, `gated_attn_splitk_uint2_stage1` — 51 VGPR; the splitk kernel uses 32-bit paged offsets to stay within the register budget).
 
 ---
+
+### 🧩 v1.15 — Sub-Block Attention head_dim 128/256/512 (Gemma 4 31B) + Unified KV Variable Page Stride
+
+* **Sub-block attention (`src/kernels_wave64.hip`):** `qk_norm_rope_kv_batch_kernel`, `gated_attn_splitk_uint2_stage1_kernel`, `qk_norm_rope_kv_batch_ptr_kernel` parameterized by `head_dim`/`page_head_stride` and templated on `NSUB = head_dim/128` (1/2/4) — the compiler sizes the register arrays (`r_save`, `q_reg`, `acc`) exactly to `NSUB`; host dispatchers `glimmer_launch_*` pick the instantiation by `head_dim`.
+* **Muse-Glimmer preserved (head_dim=128, NSUB=1):** bit-identical to v0.95/v1.10 with **ScratchSize=0** (VGPR 45–52 ≤ 64) — the single-sub-block path is the exact v1.10 computation.
+* **Unified KV variable stride (`src/kv_cache.hpp`):** `PagedKVCache::init` allocates pools per layer from `eff_head_dim`/`eff_n_kv_heads`; page stride = `16*head_dim + 16*sizeof(__half2)` (2112 / 4160 / 8256 for 128 / 256 / 512).
+* **Per-layer dispatch (`src/engine.hpp`):** `launch_gated_attn_splitk` and all attention/RoPE launches take `n_kv`/`head_dim` per layer from `cfg.eff_*`; the `head_dim != 128` stub is removed (128/256/512, multiples of 128, allowed).
+* **Build:** 5 targets BUILD_EXIT=0, no new spills. **Limitation:** full end-to-end Gemma 4 (QKV-GEMM with per-layer variable `kv_dim`) needs live hardware — deferred to GPU verification.
 
 ### 🛠 v1.10 — Full cfg-Dispatch of the Forward Pass + Spill Fix
 

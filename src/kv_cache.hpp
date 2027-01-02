@@ -31,8 +31,8 @@ namespace glimmer {
 constexpr int KV_PAGE_SIZE = 16;  // токенов на страницу
 
 struct PagedKVLayer {
-    int8_t* d_k_pool = nullptr;   // v3.2.0: [num_pages, kv_heads, 2112] — K (2048 B) + scales (64 B) вплотную на (страница, голову)
-    int8_t* d_v_pool = nullptr;   // [num_pages, kv_heads, 16, 128] int8 (раскладка не изменена)
+    int8_t* d_k_pool = nullptr;   // v3.2.0: [num_pages, kv_heads, page_head_stride] — K (16*head_dim int8) + scales (16*sizeof(__half2)) вплотную на (страница, голову)
+    int8_t* d_v_pool = nullptr;   // [num_pages, kv_heads, 16, head_dim] int8
     __half2* d_scales = nullptr;  // v3.2.0: не используется — scales вплотную внутри страницы (Scales-in-Page)
     int* d_block_table = nullptr;    // [max_pages_per_seq] logical -> physical
     std::vector<int> h_block_table;  // v3.1.1: host-копия block table (для upload_block_table)
@@ -41,6 +41,10 @@ struct PagedKVLayer {
     int max_slots = 0;               // v3.1.1: unified с HybridKVCache (global_ctx или SWA_WINDOW)
     int page_mask = 0;               // v3.1.1: (1 << log2(max_pages_per_seq)) - 1 для ring-safe индексации
     bool is_global = false;
+    // v1.15: переменный размер страницы (Gemma 4: global head_dim=512, SWA=256; Muse=128).
+    int head_dim = HEAD_DIM;         // эффективный head_dim слоя (128/256/512)
+    int kv_heads = 0;                // KV-голов слоя на шард (eff_n_kv_heads / 2)
+    int page_head_stride = 0;        // 16*head_dim + 16*sizeof(__half2) (2112 / 4160 / 8256)
 
     // v3.1.2: Per-layer page pool (вместо общего пула на все слои).
     // Каждый слой имеет свой пул физических страниц [0, num_pages).
@@ -160,6 +164,9 @@ public:
         int swa_window = static_cast<int>(cfg.swa_window);  // v1.10: из cfg (Muse: 2048, Qwen: 0, Gemma3: 1024)
         int max_pages_swa = (swa_window + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
 
+        // v1.15: переменный размер страницы — per-layer head_dim/kv_heads/stride
+        // вычисляются в цикле ниже (Muse-Glimmer: 128/1/2112; Gemma 4: global 512/2/8256, SWA 256/8/4160).
+
         for (int i = 0; i < n_layers; ++i) {
             // v1.10: is_global из cfg.global_layer_mask (Muse: SSSG x13, Qwen: все global, Gemma3: смешанный).
             layers[i].is_global = cfg.is_global(i);
@@ -168,6 +175,11 @@ public:
             layers[i].max_slots = layers[i].is_global ? max_global_ctx : swa_window;
             layers[i].page_mask = layers[i].max_pages_per_seq - 1;
             layers[i].h_block_table.assign(layers[i].max_pages_per_seq, 0);
+
+            // v1.15: per-layer head_dim / kv_heads / page_head_stride.
+            layers[i].head_dim = static_cast<int>(cfg.eff_head_dim(i));
+            layers[i].kv_heads = static_cast<int>(cfg.eff_n_kv_heads(i)) / 2;
+            layers[i].page_head_stride = 16 * layers[i].head_dim + 16 * static_cast<int>(sizeof(__half2));
 
             layers[i].free_pages.clear();
             layers[i].ref_count.assign(layers[i].num_pages, 0);
@@ -182,16 +194,15 @@ public:
             }
 
             // v3.2.0: Scales-in-Page — K и scales каждой физической страницы —
-            // одна смежная запись. Stride на (страницу, голову):
-            //   16 слотов * 128 B (K int8) + 16 слотов * sizeof(__half2) (scales)
-            //   = 2048 + 64 = 2112 байт.
-            constexpr size_t PAGE_HEAD_STRIDE = 16 * HEAD_DIM + 16 * sizeof(__half2);  // 2112
-            size_t bytes_kv_combined = static_cast<size_t>(layers[i].num_pages) * kv_heads_per_shard * PAGE_HEAD_STRIDE;
+            // одна смежная запись. v1.15: stride per-layer (head_dim 128/256/512).
+            // Пул каждого слоя выделяется по его собственным kv_heads/stride
+            // (indexing в ядрах использует те же значения -> нет рассогласования).
+            size_t bytes_kv_combined = static_cast<size_t>(layers[i].num_pages) * layers[i].kv_heads * layers[i].page_head_stride;
             int8_t* kv_combined = nullptr;
             GLIM_HIP_CHECK(hipMalloc(&kv_combined, bytes_kv_combined));
             layers[i].d_k_pool = kv_combined;
             layers[i].d_scales = nullptr;
-            size_t bytes_v = static_cast<size_t>(layers[i].num_pages) * kv_heads_per_shard * KV_PAGE_SIZE * HEAD_DIM;
+            size_t bytes_v = static_cast<size_t>(layers[i].num_pages) * layers[i].kv_heads * KV_PAGE_SIZE * layers[i].head_dim;
             GLIM_HIP_CHECK(hipMalloc(&layers[i].d_v_pool, bytes_v));
             GLIM_HIP_CHECK(hipMalloc(&layers[i].d_block_table, layers[i].max_pages_per_seq * sizeof(int)));
 
