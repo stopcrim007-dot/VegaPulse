@@ -91,6 +91,7 @@ enum ArchFlags : uint32_t {
     ARCH_NORM_PLUS1      = 1u << 6,  // Gemma 3: веса RMSNorm хранятся как (w - 1.0)
     ARCH_HAS_QKV_BIAS    = 1u << 7,  // Qwen 2.5: bias на Q/K/V
     ARCH_UNIFIED_GLOBAL_KV = 1u << 8, // Gemma 4: Global-слои используют attn_k.weight и для V
+    ARCH_V_NORM          = 1u << 9,  // Gemma 4: RMSNorm(V) без веса перед квантованием в v_cache
 };
 
 // Ровно 128 байт (выровненная POD-структура; читается/пишется побайтово из

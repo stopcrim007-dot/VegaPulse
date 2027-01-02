@@ -16,7 +16,7 @@
 namespace glimmer {
 __global__ void gemv_q4_w64_kernel(const BlockQ4W64*, const __half*, __half*, int, int);
 __global__ void rmsnorm_f16_kernel(const __half*, const float*, __half*, int, float);
-__global__ void fused_post_res_pre_norm_f16_kernel(const __half*, const float*, __half*, const float*, __half*, int, float);
+__global__ void fused_post_res_pre_norm_f16_kernel(const __half*, const float*, __half*, const float*, __half*, int, float, float);
 __global__ void qk_norm_rope_kv_cache_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, int, int, int, int, float, float);
 __global__ void gated_attn_decode_f16_kernel(const __half*, const __half*, const __half*, const __half*, __half*, int, int, int, int);
 __global__ void swiglu_f16_kernel(const __half*, const __half*, __half*, int);
@@ -187,7 +187,7 @@ int main() {
             auto& p = shards[d].d_ptrs;
             hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(1), dim3(256), 0, streams[d],
                 d_attn_sum[d], (const float*)p["blk.0.post_attention_norm.weight"],
-                d_x[d], (const float*)p["blk.0.ffn_norm.weight"], d_h[d], HIDDEN_SIZE, RMS_EPS);
+                d_x[d], (const float*)p["blk.0.ffn_norm.weight"], d_h[d], HIDDEN_SIZE, RMS_EPS, 1.0f);
             launch_gemv((const BlockQ4W64*)p["blk.0.ffn_gate.weight"], d_h[d], d_fgate[d], 9984, HIDDEN_SIZE, streams[d]);
             launch_gemv((const BlockQ4W64*)p["blk.0.ffn_up.weight"], d_h[d], d_fup[d], 9984, HIDDEN_SIZE, streams[d]);
             hipLaunchKernelGGL(swiglu_f16_kernel, dim3((9984 + 255) / 256), dim3(256), 0, streams[d],
@@ -202,7 +202,7 @@ int main() {
             auto& p = shards[d].d_ptrs;
             hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(1), dim3(256), 0, streams[d],
                 d_ffn_sum[d], (const float*)p["blk.0.post_ffw_norm.weight"],
-                d_x[d], nullptr, nullptr, HIDDEN_SIZE, RMS_EPS);
+                d_x[d], nullptr, nullptr, HIDDEN_SIZE, RMS_EPS, 1.0f);
         }
 
         for (int d = 0; d < 2; ++d) {

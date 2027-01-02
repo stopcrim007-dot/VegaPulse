@@ -179,8 +179,8 @@ __global__ void rmsnorm_f16_kernel(
 __global__ void fused_post_res_pre_norm_f16_kernel(
     const __half* __restrict__ branch_out, const float* __restrict__ post_weight,
     __half* __restrict__ residual, const float* __restrict__ next_pre_weight,
-    __half* __restrict__ next_norm_out, int hidden_size, float eps
-) {
+    __half* __restrict__ next_norm_out, int hidden_size, float eps,
+    float branch_scale) {   // v1.30: Gemma 4 layer_output_scale (1.0f для Muse/Qwen — bit-identical)
     size_t off = static_cast<size_t>(blockIdx.x) * hidden_size;
     branch_out += off;
     residual += off;
@@ -208,13 +208,13 @@ __global__ void fused_post_res_pre_norm_f16_kernel(
     float sq2 = 0.0f;
     if (post_weight != nullptr) {
         for (int i = tid; i < hidden_size; i += blockDim.x) {
-            float r = __half2float(residual[i]) + __half2float(branch_out[i]) * inv_rms1 * post_weight[i];
+            float r = __half2float(residual[i]) + __half2float(branch_out[i]) * branch_scale * inv_rms1 * post_weight[i];
             residual[i] = __float2half(r);
             sq2 += r * r;
         }
     } else {
         for (int i = tid; i < hidden_size; i += blockDim.x) {
-            float r = __half2float(residual[i]) + __half2float(branch_out[i]);
+            float r = __half2float(residual[i]) + __half2float(branch_out[i]) * branch_scale;
             residual[i] = __float2half(r);
             sq2 += r * r;
         }
@@ -847,7 +847,9 @@ __global__ void qk_norm_rope_kv_batch_kernel(
     int page_mask,                         // v3.1.1: (1 << log2(num_logical_pages)) - 1; 0 = legacy
     int head_dim,                          // v1.15: 128/256/512 (Gemma 4)
     int page_head_stride,                  // v1.15: 16*head_dim + 16*sizeof(__half2)
-    int rotary_dim                         // v1.20: Proportional RoPE — вращать только суб-блоки с sub < rotary_dim
+    int rotary_dim,                        // v1.20: Proportional RoPE — вращать только суб-блоки с sub < rotary_dim
+    const float* rope_freqs,               // v1.30: Gemma 4 Global-слои — делители частот RoPE (nullptr = выкл)
+    bool apply_v_norm                      // v1.30: Gemma 4 — RMSNorm(V) без веса перед квантованием
 ) {
     int head = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
     bool is_q = (head < n_q_heads);
@@ -859,7 +861,7 @@ __global__ void qk_norm_rope_kv_batch_kernel(
     // v1.15: Pass 1 — sum-of-squares over full head_dim (RMSNorm) + V max-abs (quant scale).
     // For NSUB == 1 the loop runs once: ss = v0^2+v1^1... identical to v1.10
     // (0.0f + x == x; fmaxf(0.0f, |vv|) == |vv| since |vv| >= 0).
-    float ss = 0.0f, mv_head = 0.0f;
+    float ss = 0.0f, mv_head = 0.0f, ssv = 0.0f;   // v1.30: ssv — сумма квадратов V (V-Norm, Gemma 4)
     #pragma unroll
     for (int si = 0; si < NSUB; ++si) {
         int sub = si * 128;
@@ -868,11 +870,14 @@ __global__ void qk_norm_rope_kv_batch_kernel(
         if (!is_q) {
             float vv0 = __half2float(vb[sub + lane * 2]), vv1 = __half2float(vb[sub + lane * 2 + 1]);
             mv_head = fmaxf(mv_head, fmaxf(fabsf(vv0), fabsf(vv1)));
+            if (apply_v_norm) ssv += vv0 * vv0 + vv1 * vv1;   // v1.30: V-Norm
         }
     }
-    for (int o = 32; o > 0; o >>= 1) { ss += __shfl_down(ss, o, 64); mv_head = fmaxf(mv_head, __shfl_down(mv_head, o, 64)); }
+    for (int o = 32; o > 0; o >>= 1) { ss += __shfl_down(ss, o, 64); mv_head = fmaxf(mv_head, __shfl_down(mv_head, o, 64)); ssv += __shfl_down(ssv, o, 64); }
     float rms = rsqrtf(__shfl(ss, 0, 64) / static_cast<float>(head_dim) + eps);
-    float svv = __shfl(mv_head, 0, 64) / 127.0f;
+    // v1.30: V-Norm (Gemma 4) — RMSNorm(V) без веса; v_rms == 1.0f иначе (bit-identical Muse/Qwen).
+    float v_rms = apply_v_norm ? rsqrtf(__shfl(ssv, 0, 64) / static_cast<float>(head_dim) + eps) : 1.0f;
+    float svv = __shfl(mv_head, 0, 64) * v_rms / 127.0f;
     float isv = (svv > 0.0f) ? (1.0f / svv) : 0.0f;
     // v1.15: Pass 2 — normalize + RoPE per sub-block; save post-RoPE K values in registers
     // and track the full-head max-abs (the quant scale must match v1.10's post-RoPE max).
@@ -895,9 +900,13 @@ __global__ void qk_norm_rope_kv_batch_kernel(
             // v3.3.0: Hybrid float/double RoPE — frequency denominator is head_dim (128 for Muse).
             float ang;
             if (rope_pos < 32768) {
-                ang = static_cast<float>(rope_pos) * powf(theta, -static_cast<float>(sub + lane * 2) / static_cast<float>(head_dim));
+                // v1.30: Gemma 4 rope_freqs — делитель inv_freq для Global-слоёв (nullptr = стандартный theta).
+                float inv_freq = powf(theta, -static_cast<float>(sub + lane * 2) / static_cast<float>(head_dim));
+                if (rope_freqs != nullptr) inv_freq /= rope_freqs[(sub + lane * 2) >> 1];
+                ang = static_cast<float>(rope_pos) * inv_freq;
             } else {
                 double inv_freq = pow(static_cast<double>(theta), -static_cast<double>(sub + lane * 2) / static_cast<double>(head_dim));
+                if (rope_freqs != nullptr) inv_freq /= static_cast<double>(rope_freqs[(sub + lane * 2) >> 1]);
                 double ang_d = remainder(static_cast<double>(rope_pos) * inv_freq, 6.283185307179586);
                 ang = static_cast<float>(ang_d);
             }
@@ -941,7 +950,7 @@ __global__ void qk_norm_rope_kv_batch_kernel(
             char2* kc2 = reinterpret_cast<char2*>(k_cache + k_off);
             char2* vc2 = reinterpret_cast<char2*>(v_cache + v_off);
             kc2[lane] = make_char2(static_cast<int8_t>(rintf(r_save[si][0] * isk)), static_cast<int8_t>(rintf(r_save[si][1] * isk)));
-            vc2[lane] = make_char2(static_cast<int8_t>(rintf(vv0 * isv)), static_cast<int8_t>(rintf(vv1 * isv)));
+            vc2[lane] = make_char2(static_cast<int8_t>(rintf(vv0 * v_rms * isv)), static_cast<int8_t>(rintf(vv1 * v_rms * isv)));
             if (lane == 0 && si == 0) reinterpret_cast<__half2*>(k_cache + sc_off)[0] = __floats2half2_rn(skv, svv);
         }
     }
@@ -956,11 +965,12 @@ void glimmer_launch_qk_norm_rope_kv_batch(
         int8_t* k_cache, int8_t* v_cache,
         int n_q_heads, int n_kv_heads, int base_pos, int write_slot_base, int max_slots,
         float theta, float eps, const int* block_table, int page_mask,
-        int head_dim, int page_head_stride, int rotary_dim) {
+        int head_dim, int page_head_stride, int rotary_dim,
+        const float* rope_freqs, bool apply_v_norm) {   // v1.30
     switch (head_dim) {
-        case 128: hipLaunchKernelGGL((qk_norm_rope_kv_batch_kernel<1>), grid, block, shmem, stream, q, k, v, q_norm, k_norm, k_cache, v_cache, n_q_heads, n_kv_heads, base_pos, write_slot_base, max_slots, theta, eps, block_table, page_mask, head_dim, page_head_stride, rotary_dim); break;
-        case 256: hipLaunchKernelGGL((qk_norm_rope_kv_batch_kernel<2>), grid, block, shmem, stream, q, k, v, q_norm, k_norm, k_cache, v_cache, n_q_heads, n_kv_heads, base_pos, write_slot_base, max_slots, theta, eps, block_table, page_mask, head_dim, page_head_stride, rotary_dim); break;
-        case 512: hipLaunchKernelGGL((qk_norm_rope_kv_batch_kernel<4>), grid, block, shmem, stream, q, k, v, q_norm, k_norm, k_cache, v_cache, n_q_heads, n_kv_heads, base_pos, write_slot_base, max_slots, theta, eps, block_table, page_mask, head_dim, page_head_stride, rotary_dim); break;
+        case 128: hipLaunchKernelGGL((qk_norm_rope_kv_batch_kernel<1>), grid, block, shmem, stream, q, k, v, q_norm, k_norm, k_cache, v_cache, n_q_heads, n_kv_heads, base_pos, write_slot_base, max_slots, theta, eps, block_table, page_mask, head_dim, page_head_stride, rotary_dim, rope_freqs, apply_v_norm); break;
+        case 256: hipLaunchKernelGGL((qk_norm_rope_kv_batch_kernel<2>), grid, block, shmem, stream, q, k, v, q_norm, k_norm, k_cache, v_cache, n_q_heads, n_kv_heads, base_pos, write_slot_base, max_slots, theta, eps, block_table, page_mask, head_dim, page_head_stride, rotary_dim, rope_freqs, apply_v_norm); break;
+        case 512: hipLaunchKernelGGL((qk_norm_rope_kv_batch_kernel<4>), grid, block, shmem, stream, q, k, v, q_norm, k_norm, k_cache, v_cache, n_q_heads, n_kv_heads, base_pos, write_slot_base, max_slots, theta, eps, block_table, page_mask, head_dim, page_head_stride, rotary_dim, rope_freqs, apply_v_norm); break;
         default: fprintf(stderr, "[glimmer] qk_norm_rope_kv_batch: unsupported head_dim=%d\n", head_dim); break;
     }
 }
@@ -1705,7 +1715,9 @@ __global__ void qk_norm_rope_kv_batch_ptr_kernel(
     const int* __restrict__ d_pos, int n_q_heads, int n_kv_heads, int max_slots, float theta, float eps,
     int head_dim,                          // v1.15: 128/256/512 (Gemma 4)
     int page_head_stride,                  // v1.15: 16*head_dim + 16*sizeof(__half2)
-    int rotary_dim                         // v1.20: Proportional RoPE — вращать только суб-блоки с sub < rotary_dim
+    int rotary_dim,                        // v1.20: Proportional RoPE — вращать только суб-блоки с sub < rotary_dim
+    const float* rope_freqs,               // v1.30: Gemma 4 Global-слои — делители частот RoPE (nullptr = выкл)
+    bool apply_v_norm                      // v1.30: Gemma 4 — RMSNorm(V) без веса перед квантованием
 ) {
     (void)page_head_stride;  // v1.15: ptr-ядро использует legacy ring-layout (hidx*head_dim), stride не нужен
     int head = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
@@ -1718,7 +1730,7 @@ __global__ void qk_norm_rope_kv_batch_ptr_kernel(
     const float* nw = is_q ? q_norm : k_norm;
     const __half* vb = v + (static_cast<size_t>(b) * n_kv_heads + h_local) * head_dim;
     // v1.15: Pass 1 — sum-of-squares over full head_dim + V max-abs (bit-identical for NSUB==1).
-    float ss = 0.0f, mv_head = 0.0f;
+    float ss = 0.0f, mv_head = 0.0f, ssv = 0.0f;   // v1.30: ssv — сумма квадратов V (V-Norm, Gemma 4)
     #pragma unroll
     for (int si = 0; si < NSUB; ++si) {
         int sub = si * 128;
@@ -1727,11 +1739,14 @@ __global__ void qk_norm_rope_kv_batch_ptr_kernel(
         if (!is_q) {
             float vv0 = __half2float(vb[sub + lane * 2]), vv1 = __half2float(vb[sub + lane * 2 + 1]);
             mv_head = fmaxf(mv_head, fmaxf(fabsf(vv0), fabsf(vv1)));
+            if (apply_v_norm) ssv += vv0 * vv0 + vv1 * vv1;   // v1.30: V-Norm
         }
     }
-    for (int o = 32; o > 0; o >>= 1) { ss += __shfl_down(ss, o, 64); mv_head = fmaxf(mv_head, __shfl_down(mv_head, o, 64)); }
+    for (int o = 32; o > 0; o >>= 1) { ss += __shfl_down(ss, o, 64); mv_head = fmaxf(mv_head, __shfl_down(mv_head, o, 64)); ssv += __shfl_down(ssv, o, 64); }
     float rms = rsqrtf(__shfl(ss, 0, 64) / static_cast<float>(head_dim) + eps);
-    float svv = __shfl(mv_head, 0, 64) / 127.0f;
+    // v1.30: V-Norm (Gemma 4) — RMSNorm(V) без веса; v_rms == 1.0f иначе (bit-identical Muse/Qwen).
+    float v_rms = apply_v_norm ? rsqrtf(__shfl(ssv, 0, 64) / static_cast<float>(head_dim) + eps) : 1.0f;
+    float svv = __shfl(mv_head, 0, 64) * v_rms / 127.0f;
     float isv = (svv > 0.0f) ? (1.0f / svv) : 0.0f;
     // v1.15: Pass 2 — normalize + RoPE per sub-block; save post-RoPE K in registers.
     // v1.20: Proportional RoPE — суб-блоки с sub >= rotary_dim НЕ вращаются
@@ -1748,9 +1763,13 @@ __global__ void qk_norm_rope_kv_batch_ptr_kernel(
         if (sub < rotary_dim) {
             float ang;
             if (rope_pos < 32768) {
-                ang = static_cast<float>(rope_pos) * powf(theta, -static_cast<float>(sub + lane * 2) / static_cast<float>(head_dim));
+                // v1.30: Gemma 4 rope_freqs — делитель inv_freq для Global-слоёв (nullptr = стандартный theta).
+                float inv_freq = powf(theta, -static_cast<float>(sub + lane * 2) / static_cast<float>(head_dim));
+                if (rope_freqs != nullptr) inv_freq /= rope_freqs[(sub + lane * 2) >> 1];
+                ang = static_cast<float>(rope_pos) * inv_freq;
             } else {
                 double inv_freq = pow(static_cast<double>(theta), -static_cast<double>(sub + lane * 2) / static_cast<double>(head_dim));
+                if (rope_freqs != nullptr) inv_freq /= static_cast<double>(rope_freqs[(sub + lane * 2) >> 1]);
                 double ang_d = remainder(static_cast<double>(rope_pos) * inv_freq, 6.283185307179586);
                 ang = static_cast<float>(ang_d);
             }
@@ -1779,7 +1798,7 @@ __global__ void qk_norm_rope_kv_batch_ptr_kernel(
             char2* kc2 = reinterpret_cast<char2*>(k_cache + hidx * head_dim + sub);
             char2* vc2 = reinterpret_cast<char2*>(v_cache + hidx * head_dim + sub);
             kc2[lane] = make_char2(static_cast<int8_t>(rintf(r_save[si][0] * isk)), static_cast<int8_t>(rintf(r_save[si][1] * isk)));
-            vc2[lane] = make_char2(static_cast<int8_t>(rintf(vv0 * isv)), static_cast<int8_t>(rintf(vv1 * isv)));
+            vc2[lane] = make_char2(static_cast<int8_t>(rintf(vv0 * v_rms * isv)), static_cast<int8_t>(rintf(vv1 * v_rms * isv)));
             if (lane == 0 && si == 0) reinterpret_cast<__half2*>(k_cache + th * head_dim)[hidx] = __floats2half2_rn(skv, svv);
         }
     }
@@ -1789,11 +1808,12 @@ void glimmer_launch_qk_norm_rope_kv_batch_ptr(
         dim3 grid, dim3 block, size_t shmem, hipStream_t stream,
         __half* q, __half* k, const __half* v, const float* q_norm, const float* k_norm,
         int8_t* k_cache, int8_t* v_cache, const int* d_pos, int n_q_heads, int n_kv_heads,
-        int max_slots, float theta, float eps, int head_dim, int page_head_stride, int rotary_dim) {
+        int max_slots, float theta, float eps, int head_dim, int page_head_stride, int rotary_dim,
+        const float* rope_freqs, bool apply_v_norm) {   // v1.30
     switch (head_dim) {
-        case 128: hipLaunchKernelGGL((qk_norm_rope_kv_batch_ptr_kernel<1>), grid, block, shmem, stream, q, k, v, q_norm, k_norm, k_cache, v_cache, d_pos, n_q_heads, n_kv_heads, max_slots, theta, eps, head_dim, page_head_stride, rotary_dim); break;
-        case 256: hipLaunchKernelGGL((qk_norm_rope_kv_batch_ptr_kernel<2>), grid, block, shmem, stream, q, k, v, q_norm, k_norm, k_cache, v_cache, d_pos, n_q_heads, n_kv_heads, max_slots, theta, eps, head_dim, page_head_stride, rotary_dim); break;
-        case 512: hipLaunchKernelGGL((qk_norm_rope_kv_batch_ptr_kernel<4>), grid, block, shmem, stream, q, k, v, q_norm, k_norm, k_cache, v_cache, d_pos, n_q_heads, n_kv_heads, max_slots, theta, eps, head_dim, page_head_stride, rotary_dim); break;
+        case 128: hipLaunchKernelGGL((qk_norm_rope_kv_batch_ptr_kernel<1>), grid, block, shmem, stream, q, k, v, q_norm, k_norm, k_cache, v_cache, d_pos, n_q_heads, n_kv_heads, max_slots, theta, eps, head_dim, page_head_stride, rotary_dim, rope_freqs, apply_v_norm); break;
+        case 256: hipLaunchKernelGGL((qk_norm_rope_kv_batch_ptr_kernel<2>), grid, block, shmem, stream, q, k, v, q_norm, k_norm, k_cache, v_cache, d_pos, n_q_heads, n_kv_heads, max_slots, theta, eps, head_dim, page_head_stride, rotary_dim, rope_freqs, apply_v_norm); break;
+        case 512: hipLaunchKernelGGL((qk_norm_rope_kv_batch_ptr_kernel<4>), grid, block, shmem, stream, q, k, v, q_norm, k_norm, k_cache, v_cache, d_pos, n_q_heads, n_kv_heads, max_slots, theta, eps, head_dim, page_head_stride, rotary_dim, rope_freqs, apply_v_norm); break;
         default: fprintf(stderr, "[glimmer] qk_norm_rope_kv_batch_ptr: unsupported head_dim=%d\n", head_dim); break;
     }
 }
@@ -2037,8 +2057,8 @@ __global__ void fused_rmsnorm_quantize_q8_kernel(
 __global__ void fused_post_res_pre_norm_q8_kernel(
     const __half* __restrict__ branch_out, const float* __restrict__ post_weight,
     __half* __restrict__ residual, const float* __restrict__ next_pre_weight,
-    BlockQ8W64* __restrict__ out_q8, int hidden_size, float eps
-) {
+    BlockQ8W64* __restrict__ out_q8, int hidden_size, float eps,
+    float branch_scale) {   // v1.30: Gemma 4 layer_output_scale (1.0f для Muse/Qwen — bit-identical)
     size_t off = static_cast<size_t>(blockIdx.x) * hidden_size;
     branch_out += off;
     residual += off;
@@ -2069,13 +2089,13 @@ __global__ void fused_post_res_pre_norm_q8_kernel(
     float sq2 = 0.0f;
     if (post_weight != nullptr) {
         for (int i = tid; i < hidden_size; i += blockDim.x) {
-            float r = __half2float(residual[i]) + __half2float(branch_out[i]) * inv_rms1 * post_weight[i];
+            float r = __half2float(residual[i]) + __half2float(branch_out[i]) * branch_scale * inv_rms1 * post_weight[i];
             residual[i] = __float2half(r);
             sq2 += r * r;
         }
     } else {
         for (int i = tid; i < hidden_size; i += blockDim.x) {
-            float r = __half2float(residual[i]) + __half2float(branch_out[i]);
+            float r = __half2float(residual[i]) + __half2float(branch_out[i]) * branch_scale;
             residual[i] = __float2half(r);
             sq2 += r * r;
         }

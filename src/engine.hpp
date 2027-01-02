@@ -20,7 +20,7 @@ __global__ void gemm_q4_w64_kernel(const BlockQ4W64*, const __half*, __half*, in
 __global__ void fused_qkvg_q4_w64_kernel(const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const BlockQ4W64*, const __half*, __half*, __half*, __half*, __half*, int, int, int, int, int);
 __global__ void fused_gate_up_swiglu_q4_w64_kernel(const BlockQ4W64*, const BlockQ4W64*, const __half*, __half*, int, int, int, int);
 __global__ void rmsnorm_f16_kernel(const __half*, const float*, __half*, int, float);
-__global__ void fused_post_res_pre_norm_f16_kernel(const __half*, const float*, __half*, const float*, __half*, int, float);
+__global__ void fused_post_res_pre_norm_f16_kernel(const __half*, const float*, __half*, const float*, __half*, int, float, float);
 __global__ void qk_norm_rope_kv_cache_kernel(__half*, __half*, const __half*, const float*, const float*, __half*, __half*, int, int, int, int, float, float);
 __global__ void gated_attn_decode_f16_kernel(const __half*, const __half*, const __half*, const __half*, __half*, int, int, int, int);
 __global__ void swiglu_f16_kernel(const __half*, const __half*, __half*, int);
@@ -48,6 +48,7 @@ struct LayerDevicePtrs {
     const BlockQ4W64* ffn_gate = nullptr;
     const BlockQ4W64* ffn_up = nullptr;
     const BlockQ4W64* ffn_down = nullptr;
+    float layer_output_scale = 1.0f;   // v1.30: Gemma 4 blk.L.layer_output_scale.weight (F32 скаляр; 1.0 = выкл)
 };
 
 struct ShardWeights {
@@ -60,13 +61,14 @@ struct ShardWeights {
     const BlockQ4W64* token_embd_q4 = nullptr;
     const float* output_norm = nullptr;
     const BlockQ4W64* output_head = nullptr;
+    const float* rope_freqs = nullptr;   // v1.30: Gemma 4 rope_freqs.weight (F32 [256], Global-слои; nullptr = выкл)
     std::vector<void*> all_allocs;
 };
 
 __global__ void quantize_f16_to_q8_w64_kernel(const __half*, BlockQ8W64*, int);
 __global__ void copy_batch_rows_kernel(const __half*, __half*, int, int, int, int, int);
 __global__ void fused_rmsnorm_quantize_q8_kernel(const __half*, const float*, BlockQ8W64*, int, float);
-__global__ void fused_post_res_pre_norm_q8_kernel(const __half*, const float*, __half*, const float*, BlockQ8W64*, int, float);
+__global__ void fused_post_res_pre_norm_q8_kernel(const __half*, const float*, __half*, const float*, BlockQ8W64*, int, float, float);
 __global__ void embed_lookup_rmsnorm_kernel(const __half*, const __half*, const int*, __half*, int, int, float);
 __global__ void embed_scale_f16_kernel(const __half*, const __half*, const int*, __half*, int, int);
 __global__ void embed_lookup_raw_kernel(const __half*, const __half*, const int*, __half*, int, int);
@@ -81,9 +83,9 @@ __global__ void fused_qkvg_2row_reg_kernel(const BlockQ4W64*, const BlockQ4W64*,
 __global__ void swiglu_mul_f16_kernel(const __half*, const __half*, __half*, int);
 __global__ void geglu_mul_f16_kernel(const __half*, const __half*, __half*, int);  // v1.05 GeGLU (Gemma)
 // v1.15: шаблонные ядра внимания лончатся через хост-диспетчеры по head_dim (NSUB=1/2/4).
-void glimmer_launch_qk_norm_rope_kv_batch(dim3, dim3, size_t, hipStream_t, __half*, __half*, const __half*, const float*, const float*, int8_t*, int8_t*, int, int, int, int, int, float, float, const int*, int, int, int, int);
+void glimmer_launch_qk_norm_rope_kv_batch(dim3, dim3, size_t, hipStream_t, __half*, __half*, const __half*, const float*, const float*, int8_t*, int8_t*, int, int, int, int, int, float, float, const int*, int, int, int, int, const float*, bool);
 __global__ void gated_attn_batch_f16_kernel(const __half*, const int8_t*, const int8_t*, const __half*, __half*, int, int, int, int, const int*, int, int, int);
-void glimmer_launch_qk_norm_rope_kv_batch_ptr(dim3, dim3, size_t, hipStream_t, __half*, __half*, const __half*, const float*, const float*, int8_t*, int8_t*, const int*, int, int, int, float, float, int, int, int);
+void glimmer_launch_qk_norm_rope_kv_batch_ptr(dim3, dim3, size_t, hipStream_t, __half*, __half*, const __half*, const float*, const float*, int8_t*, int8_t*, const int*, int, int, int, float, float, int, int, int, const float*, bool);
 __global__ void gated_attn_batch_f16_ptr_kernel(const __half*, const int8_t*, const int8_t*, const __half*, __half*, const int*, int, int, int, int, int);
 __global__ void gated_attn_splitk_sdot4_stage1_kernel(const __half*, const __half*, const __half*, float*, float*, float*, int, int, int, int, int);
 void glimmer_launch_gated_attn_splitk_uint2_stage1(dim3, dim3, size_t, hipStream_t, const __half*, const int8_t*, const int8_t*, float*, float*, float*, int, int, int, int, int, const int*, int, int, int);
@@ -290,6 +292,7 @@ public:
             }
             else if (name == "output_norm.weight") sw.output_norm = (const float*)d_ptr;
             else if (name == "output.weight") sw.output_head = (const BlockQ4W64*)d_ptr;
+            else if (name == "rope_freqs.weight") sw.rope_freqs = (const float*)d_ptr;   // v1.30: Gemma 4 Global-слои
             else if (name.rfind("blk.", 0) == 0) {
                 int dot2 = name.find('.', 4);
                 int lid = std::stoi(name.substr(4, dot2 - 4));
@@ -309,6 +312,8 @@ public:
                 else if (suf == "ffn_gate.weight") L.ffn_gate = (const BlockQ4W64*)d_ptr;
                 else if (suf == "ffn_up.weight") L.ffn_up = (const BlockQ4W64*)d_ptr;
                 else if (suf == "ffn_down.weight") L.ffn_down = (const BlockQ4W64*)d_ptr;
+                else if (suf == "layer_output_scale.weight")   // v1.30: Gemma 4 layer_output_scale (F32 [1])
+                    L.layer_output_scale = reinterpret_cast<const float*>(buf.data())[0];
             }
         }
         // v1.25: квантованный token_embd (Q4_W64, .glim v2) — распаковка в FP16 на GPU.
@@ -615,7 +620,8 @@ public:
                 // v1.20: rd — Proportional RoPE (вращение только sub < rd).
                 glimmer_launch_qk_norm_rope_kv_batch(dim3(n_q + n_kv_i, 1), dim3(64), 0, streams[d],
                     d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool,
-                    n_q, n_kv_i, pos, write_slot, max_slots, cfg.is_global(i) ? cfg.rope_theta : cfg.rope_theta_swa, eps, bt, pm, hd, phs, rd);
+                    n_q, n_kv_i, pos, write_slot, max_slots, cfg.is_global(i) ? cfg.rope_theta : cfg.rope_theta_swa, eps, bt, pm, hd, phs, rd,
+                    cfg.is_global(i) ? shards[d].rope_freqs : nullptr, cfg.has(ARCH_V_NORM));
 
                 // Q8-чтение KV (int8 + per-slot scale) — 132B/слот, как в prefill и spec.
                 // Split-K Flash-Decoding для batch_size < 32 (загружает все 64 CU)
@@ -635,7 +641,7 @@ public:
                 // v1.10: post_attn_norm == nullptr для Qwen 3 (без ARCH_HAS_POST_NORM);
                 // ветка fused_post_res_pre_norm_f16_kernel обрабатывает post_weight == nullptr.
                 hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(1), dim3(256), 0, streams[d],
-                    d_attn_sum[d], L.post_attn_norm, d_x[d], L.ffn_norm, d_h[d], hidden, eps);
+                    d_attn_sum[d], L.post_attn_norm, d_x[d], L.ffn_norm, d_h[d], hidden, eps, 1.0f);
 
                 // v1.10: FFN gate/up + активация — act_mode 0=SwiGLU (Muse/Qwen), 1=GeGLU (Gemma 3).
                 hipLaunchKernelGGL(fused_gate_up_swiglu_q4_w64_kernel, dim3((ffn_dim + 3) / 4), dim3(256), 0, streams[d],
@@ -649,7 +655,7 @@ public:
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 const auto& L = shards[d].layers[i];
                 hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(1), dim3(256), 0, streams[d],
-                    d_ffn_sum[d], L.post_ffw_norm, d_x[d], nullptr, nullptr, hidden, eps);
+                    d_ffn_sum[d], L.post_ffw_norm, d_x[d], nullptr, nullptr, hidden, eps, L.layer_output_scale);
             }
 
         }
@@ -917,7 +923,7 @@ public:
                 // v1.10: сетка = n_q + n_kv_i; theta/eps из cfg (послойно для SWA).
                 // v1.15: head_dim/page_head_stride из cfg (суб-блочное внимание 128/256/512).
                 // v1.20: rd — Proportional RoPE (вращение только sub < rd).
-                glimmer_launch_qk_norm_rope_kv_batch(dim3(n_q + n_kv_i, count), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, n_q, n_kv_i, base_pos, write_slot_base, max_slots, cfg.is_global(i) ? cfg.rope_theta : cfg.rope_theta_swa, eps, bt, pm, hd, phs, rd);
+                glimmer_launch_qk_norm_rope_kv_batch(dim3(n_q + n_kv_i, count), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, n_q, n_kv_i, base_pos, write_slot_base, max_slots, cfg.is_global(i) ? cfg.rope_theta : cfg.rope_theta_swa, eps, bt, pm, hd, phs, rd, cfg.is_global(i) ? shards[d].rope_freqs : nullptr, cfg.has(ARCH_V_NORM));
                 // Единый диспетчер: fast-path (1-головый 8-волновой kernel) для count >= 32 и коротких чанков,
                 // Split-K только для Global-слоёв на длинном контексте (> 2K).
                 // v1.10: при отсутствии attn gate (Qwen/Gemma) gate=nullptr (ядро пропускает sigmoid-gating).
@@ -940,7 +946,7 @@ public:
             for (int d = 0; d < 2; ++d) {
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 const auto& L = shards[d].layers[i];
-                hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(count), dim3(256), 0, streams[d], d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_h_batch[d], hidden, eps);
+                hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(count), dim3(256), 0, streams[d], d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_h_batch[d], hidden, eps, 1.0f);
                 if (count >= 32) {
                     // v3.1.0: FFN (ffn_gate/ffn_up/ffn_down) переведены на 32×32 MMQ —
                     // тяжёлые проекции ffn_dim×hidden и hidden×ffn_dim (~80% FLOPS слоя)
@@ -965,7 +971,7 @@ public:
             for (int d = 0; d < 2; ++d) {
                 GLIM_HIP_CHECK(hipSetDevice(d));
                 const auto& L = shards[d].layers[i];
-                hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(count), dim3(256), 0, streams[d], d_ffn_sum_batch[d], L.post_ffw_norm, d_x_batch[d], nullptr, nullptr, hidden, eps);
+                hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(count), dim3(256), 0, streams[d], d_ffn_sum_batch[d], L.post_ffw_norm, d_x_batch[d], nullptr, nullptr, hidden, eps, L.layer_output_scale);
             }
         }
         kv[0].cur_seq_len += count; kv[1].cur_seq_len += count;
@@ -1108,10 +1114,10 @@ public:
                         // v1.10: сетка = n_q + n_kv_i; theta/eps из cfg; при отсутствии gate gate=nullptr.
                         // v1.15: head_dim/page_head_stride из cfg (суб-блочное внимание 128/256/512).
                         // v1.20: rd — Proportional RoPE (вращение только sub < rd).
-                        glimmer_launch_qk_norm_rope_kv_batch_ptr(dim3(n_q + n_kv_i, batch_size), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, d_cur_pos[d], n_q, n_kv_i, max_slots, cfg.is_global(i) ? cfg.rope_theta : cfg.rope_theta_swa, eps, hd, phs, rd);
+                        glimmer_launch_qk_norm_rope_kv_batch_ptr(dim3(n_q + n_kv_i, batch_size), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, d_cur_pos[d], n_q, n_kv_i, max_slots, cfg.is_global(i) ? cfg.rope_theta : cfg.rope_theta_swa, eps, hd, phs, rd, cfg.is_global(i) ? shards[d].rope_freqs : nullptr, cfg.has(ARCH_V_NORM));
                         hipLaunchKernelGGL(gated_attn_batch_f16_ptr_kernel, dim3(n_q, batch_size), dim3(512), 0, streams[d], d_q_batch[d], kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, has_gate ? d_gate_batch[d] : nullptr, d_attn_act_batch[d], d_cur_pos[d], n_q, n_kv_i, max_slots, hd, phs);
                     } else {
-                        glimmer_launch_qk_norm_rope_kv_batch(dim3(n_q + n_kv_i, batch_size), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, n_q, n_kv_i, verify_pos, write_slot_base, max_slots, cfg.is_global(i) ? cfg.rope_theta : cfg.rope_theta_swa, eps, bt, pm, hd, phs, rd);
+                        glimmer_launch_qk_norm_rope_kv_batch(dim3(n_q + n_kv_i, batch_size), dim3(64), 0, streams[d], d_q_batch[d], d_k_batch[d], d_v_batch[d], L.q_norm, L.k_norm, kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, n_q, n_kv_i, verify_pos, write_slot_base, max_slots, cfg.is_global(i) ? cfg.rope_theta : cfg.rope_theta_swa, eps, bt, pm, hd, phs, rd, cfg.is_global(i) ? shards[d].rope_freqs : nullptr, cfg.has(ARCH_V_NORM));
                         // Split-K Flash-Decoding для batch_size < 32 (else-ветка без ptr-ядер)
                         launch_gated_attn_splitk(d, batch_size, attn_len_base, max_slots,
                             d_q_batch[d], kv[d].layers[i].d_k_pool, kv[d].layers[i].d_v_pool, has_gate ? d_gate_batch[d] : nullptr, d_attn_act_batch[d],
@@ -1135,10 +1141,10 @@ public:
                     const auto& L = shards[d].layers[i];
                     if (batch_size >= 2 && batch_size <= 4) {
                         hipLaunchKernelGGL(fused_post_res_pre_norm_q8_kernel, dim3(batch_size), dim3(256), 0, streams[d],
-                            d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_x_q8_tp[d], hidden, eps);
+                            d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_x_q8_tp[d], hidden, eps, 1.0f);
                     } else {
                         hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
-                            d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_h_batch[d], hidden, eps);
+                            d_attn_sum_batch[d], L.post_attn_norm, d_x_batch[d], L.ffn_norm, d_h_batch[d], hidden, eps, 1.0f);
                     }
                 }
 
@@ -1170,10 +1176,10 @@ public:
                     if (batch_size >= 2 && batch_size <= 4 && i + 1 < num_layers) {
                         hipLaunchKernelGGL(fused_post_res_pre_norm_q8_kernel, dim3(batch_size), dim3(256), 0, streams[d],
                             d_ffn_sum_batch[d], L.post_ffw_norm, d_x_batch[d],
-                            shards[d].layers[i + 1].attn_norm, d_x_q8_tp[d], hidden, eps);
+                            shards[d].layers[i + 1].attn_norm, d_x_q8_tp[d], hidden, eps, L.layer_output_scale);
                     } else {
                         hipLaunchKernelGGL(fused_post_res_pre_norm_f16_kernel, dim3(batch_size), dim3(256), 0, streams[d],
-                            d_ffn_sum_batch[d], L.post_ffw_norm, d_x_batch[d], nullptr, nullptr, hidden, eps);
+                            d_ffn_sum_batch[d], L.post_ffw_norm, d_x_batch[d], nullptr, nullptr, hidden, eps, L.layer_output_scale);
                     }
                 }
             }

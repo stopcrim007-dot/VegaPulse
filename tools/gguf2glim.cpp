@@ -576,7 +576,7 @@ static glimmer::ModelConfig build_model_config(const GGUFFile& g) {
             // GGUF, используется attn_k.weight для K и V) + Proportional RoPE.
             cfg.arch_flags = ARCH_FFN_GEGLU | ARCH_EMBD_SCALE_SQRT |
                              ARCH_HAS_POST_NORM | ARCH_HAS_QK_NORM |
-                             ARCH_UNIFIED_GLOBAL_KV;
+                             ARCH_UNIFIED_GLOBAL_KV | ARCH_V_NORM;
             cfg.swa_window = g.sliding_window > 0 ? g.sliding_window : 1024u;
             if (cfg.logit_softcap <= 0.0f) cfg.logit_softcap = 30.0f;
             cfg.head_dim_swa   = 256u;     // gemma4-31B дамп: head_dim SWA-слоёв.
