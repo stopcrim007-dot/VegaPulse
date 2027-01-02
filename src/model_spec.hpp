@@ -90,6 +90,7 @@ enum ArchFlags : uint32_t {
     ARCH_EMBD_SCALE_SQRT = 1u << 5,  // Gemma 3: умножение эмбеддингов на sqrt(hidden_size)
     ARCH_NORM_PLUS1      = 1u << 6,  // Gemma 3: веса RMSNorm хранятся как (w - 1.0)
     ARCH_HAS_QKV_BIAS    = 1u << 7,  // Qwen 2.5: bias на Q/K/V
+    ARCH_UNIFIED_GLOBAL_KV = 1u << 8, // Gemma 4: Global-слои используют attn_k.weight и для V
 };
 
 // Ровно 128 байт (выровненная POD-структура; читается/пишется побайтово из
@@ -132,7 +133,12 @@ struct ModelConfig {
     // 0 = совпадает с head_dim / n_kv_heads (Muse, Qwen, Gemma 3 — однородны).
     uint32_t head_dim_swa;
     uint32_t n_kv_heads_swa;
-    uint32_t reserved[4];
+    // v1.20: Proportional RoPE (Gemma 4). Число координат головы, которым
+    // применяется вращение RoPE (кратность 128 — гранулярность суб-блоков).
+    // 0 = вращаются все head_dim / head_dim_swa координат (Muse/Qwen/Gemma 3).
+    uint32_t rotary_dim;       // Global-слои (gemma4: 128 из 512, partial_rotary_factor=0.25)
+    uint32_t rotary_dim_swa;   // SWA-слои (gemma4: 0 = все 256)
+    uint32_t reserved[2];
 
     // --- 3 x uint32 = 12 байт (offset 116..127) — выравнивание до ровно 128 ---
     uint32_t pad_to_128[3];
@@ -153,6 +159,14 @@ struct ModelConfig {
     }
     uint32_t eff_n_kv_heads(int layer_idx) const {
         return (!is_global(layer_idx) && n_kv_heads_swa) ? n_kv_heads_swa : n_kv_heads;
+    }
+    // v1.20: эффективное rotary_dim слоя (Proportional RoPE). 0 в cfg -> все
+    // координаты; значение больше head_dim тоже означает полное вращение.
+    // Результат всегда в [128, eff_head_dim] и кратен 128 (гранулярность суб-блоков).
+    uint32_t eff_rotary_dim(int layer_idx) const {
+        uint32_t rd = (!is_global(layer_idx) && rotary_dim_swa) ? rotary_dim_swa : rotary_dim;
+        uint32_t hd = eff_head_dim(layer_idx);
+        return (rd == 0 || rd > hd) ? hd : rd;
     }
 
     // Дефолт для Muse-Glimmer-1.5-30B — подставляется автоматически при

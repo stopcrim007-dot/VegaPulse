@@ -506,6 +506,7 @@ struct GGUFFile {
     uint32_t sliding_window          = 0;     // <arch>.attention.sliding_window
     std::vector<uint32_t> sliding_window_pattern;  // <arch>.attention.sliding_window_pattern (0/1 per layer)
     std::vector<uint32_t> head_count_kv_arr;       // v1.05 gemma4: per-layer n_kv_heads (array form)
+    float    partial_rotary_factor   = 0.0f;       // v1.20 gemma4: Proportional RoPE (доля вращаемых координат)
     float    layer_norm_rms_epsilon  = 0.0f;  // <arch>.attention.layer_norm_rms_epsilon
     float    final_logit_softcapping = 0.0f;  // <arch>.final_logit_softcapping
     float    logit_scale_kv          = 0.0f;  // <arch>.logit_scale
@@ -571,12 +572,24 @@ static glimmer::ModelConfig build_model_config(const GGUFFile& g) {
             // v1.05 gemma4 (31B): Global 512/4 @ theta=1e6; SWA 256/16 @ theta=1e4;
             // softcap=30, swa_window=1024. Per-layer n_kv_heads/mask — из массивов
             // (head_count_kv, sliding_window_pattern); fallback — дамп + паттерн 5:1.
+            // v1.20: ARCH_UNIFIED_GLOBAL_KV (Global-слои: attn_v.weight отсутствует в
+            // GGUF, используется attn_k.weight для K и V) + Proportional RoPE.
             cfg.arch_flags = ARCH_FFN_GEGLU | ARCH_EMBD_SCALE_SQRT |
-                             ARCH_HAS_POST_NORM | ARCH_HAS_QK_NORM;
+                             ARCH_HAS_POST_NORM | ARCH_HAS_QK_NORM |
+                             ARCH_UNIFIED_GLOBAL_KV;
             cfg.swa_window = g.sliding_window > 0 ? g.sliding_window : 1024u;
             if (cfg.logit_softcap <= 0.0f) cfg.logit_softcap = 30.0f;
             cfg.head_dim_swa   = 256u;     // gemma4-31B дамп: head_dim SWA-слоёв.
             cfg.rope_theta_swa = 10000.0f; // gemma4-31B дамп: rope_theta SWA-слоёв.
+            // v1.20: Proportional RoPE — Global-слои вращают только первые rotary_dim
+            // координат (gemma-4-31B-it-UD-Q4_K_XL: partial_rotary_factor=0.25 -> 128 из 512).
+            // Гранулярность 128 (суб-блоки ядра); SWA-слои вращают все head_dim_swa
+            // координат (rotary_dim_swa = 0 = full).
+            if (g.partial_rotary_factor > 0.0f && g.partial_rotary_factor < 1.0f) {
+                uint32_t rd = static_cast<uint32_t>(g.partial_rotary_factor * static_cast<float>(cfg.head_dim) + 0.5f);
+                rd = ((rd + 127u) / 128u) * 128u;  // округление вверх до кратности 128
+                if (rd > 0u && rd < cfg.head_dim) cfg.rotary_dim = rd;
+            }
             const uint32_t nl = cfg.n_layers;
             const bool have_pat = (g.sliding_window_pattern.size() >= nl && nl > 0);
             uint64_t mask = 0;
@@ -816,6 +829,11 @@ static bool parse_gguf(const std::string& path, GGUFFile& gguf) {
                 for (size_t p = 0; p < value.size(); ++p)
                     gguf.sliding_window_pattern.push_back(value[p] ? 1u : 0u);
             }
+        }
+        else if (kv_ends_with(key, ".attention.partial_rotary_factor")) {
+            // v1.20 gemma4: Proportional RoPE — доля координат головы, которым
+            // применяется вращение (gemma-4-31B-it: 0.25 -> 128 из 512 на Global-слоях).
+            kv_get_f32(value, type, gguf.partial_rotary_factor);
         }
         else if (kv_ends_with(key, ".attention.head_count")) {
             kv_get_u32(value, type, gguf.attention_head_count);
@@ -1180,6 +1198,35 @@ int main(int argc, char** argv) {
     }
 
     gguf_file.close();
+
+    // v1.20: Unified KV (Gemma 4 Global-слои 5, 11, 17, ..., 59) — в GGUF отсутствует
+    // blk.<i>.attn_v.weight (используется общий тензор blk.<i>.attn_k.weight для K и V).
+    // При ARCH_UNIFIED_GLOBAL_KV дублируем attn_k как attn_v (те же данные/размер),
+    // чтобы движок читал оба тензора без ветвлений. Движок дополнительно алиасит
+    // указатель в load_shard (safety-net для .glim без attn_v).
+    if (model_cfg.has(glimmer::ARCH_UNIFIED_GLOBAL_KV)) {
+        auto duplicate_unified_kv = [](std::vector<GlimTensor>& vec, uint32_t n_layers) {
+            for (uint32_t i = 0; i < n_layers; ++i) {
+                std::string vname = "blk." + std::to_string(i) + ".attn_v.weight";
+                std::string kname = "blk." + std::to_string(i) + ".attn_k.weight";
+                bool has_v = false;
+                const GlimTensor* kt = nullptr;
+                for (const auto& t : vec) {
+                    if (t.name == vname) { has_v = true; break; }
+                    if (t.name == kname) kt = &t;
+                }
+                if (!has_v && kt != nullptr) {
+                    GlimTensor vt = *kt;   // копия данных КВАРТИРОВАННОГО тензора
+                    vt.name = vname;
+                    vec.push_back(std::move(vt));
+                    std::cerr << "[gguf2glim] Unified KV: blk." << i
+                              << ".attn_v.weight <- attn_k.weight (copy)\n";
+                }
+            }
+        };
+        duplicate_unified_kv(shard0_tensors, model_cfg.n_layers);
+        duplicate_unified_kv(shard1_tensors, model_cfg.n_layers);
+    }
 
     // Write .glim files based on mode
     if (mode == "pp") {

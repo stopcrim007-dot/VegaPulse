@@ -496,15 +496,15 @@ public:
             // обязательны для захвата в HIP Graph (position-independent launch).
             if (use_ptr_kernels) {
                 glimmer_launch_qk_norm_rope_kv_batch_ptr(dim3(NUM_HEADS + NUM_KV_HEADS, batch_size), dim3(64), 0, streams[gpu],
-                                   d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, reinterpret_cast<int8_t*>(K.layers[li].d_k), reinterpret_cast<int8_t*>(K.layers[li].d_v),
-                                   d_pos_pp[gpu], NUM_HEADS, NUM_KV_HEADS, max_slots, ROPE_THETA, RMS_EPS, HEAD_DIM, 16 * HEAD_DIM + 16 * static_cast<int>(sizeof(__half2)));
+                                  d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, reinterpret_cast<int8_t*>(K.layers[li].d_k), reinterpret_cast<int8_t*>(K.layers[li].d_v),
+                                  d_pos_pp[gpu], NUM_HEADS, NUM_KV_HEADS, max_slots, ROPE_THETA, RMS_EPS, HEAD_DIM, 16 * HEAD_DIM + 16 * static_cast<int>(sizeof(__half2)), HEAD_DIM);  // v1.20: rotary_dim=HEAD_DIM (полное вращение, Muse)
                 hipLaunchKernelGGL(gated_attn_batch_f16_ptr_kernel, dim3(NUM_HEADS, batch_size), dim3(512), 0, streams[gpu],
                                    d_q[gpu], reinterpret_cast<const int8_t*>(K.layers[li].d_k), reinterpret_cast<const int8_t*>(K.layers[li].d_v), d_gate[gpu], d_attn_act[gpu],
                                    d_pos_pp[gpu], NUM_HEADS, NUM_KV_HEADS, max_slots, HEAD_DIM, 16 * HEAD_DIM + 16 * static_cast<int>(sizeof(__half2)));
             } else {
                 glimmer_launch_qk_norm_rope_kv_batch(dim3(NUM_HEADS + NUM_KV_HEADS, batch_size), dim3(64), 0, streams[gpu],
-                                   d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, reinterpret_cast<int8_t*>(K.layers[li].d_k), reinterpret_cast<int8_t*>(K.layers[li].d_v),
-                                   NUM_HEADS, NUM_KV_HEADS, base_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS, nullptr, 0, HEAD_DIM, 16 * HEAD_DIM + 16 * static_cast<int>(sizeof(__half2)));
+                                  d_q[gpu], d_k[gpu], d_v[gpu], L.q_norm, L.k_norm, reinterpret_cast<int8_t*>(K.layers[li].d_k), reinterpret_cast<int8_t*>(K.layers[li].d_v),
+                                  NUM_HEADS, NUM_KV_HEADS, base_pos, write_slot_base, max_slots, ROPE_THETA, RMS_EPS, nullptr, 0, HEAD_DIM, 16 * HEAD_DIM + 16 * static_cast<int>(sizeof(__half2)), HEAD_DIM);  // v1.20: rotary_dim=HEAD_DIM (полное вращение, Muse)
                 // v2.3.0: на длинном контексте (seq_max > 2048) Global-слои PP=2
                 // переключаются на Full-Wave64 sdot4 Split-K Flash-Decoding.
                 launch_pp_gated_attn(gpu, batch_size, attn_len_base, max_slots,
